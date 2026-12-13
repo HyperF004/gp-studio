@@ -1,0 +1,7 @@
+/target
+/dist
+*.log
+*.pdb
+ui-shot.png
+.DS_Store
+Thumbs.db

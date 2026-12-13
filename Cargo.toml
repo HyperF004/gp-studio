@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gp-container",
+    "crates/gp-gpif",
+    "crates/gp-cli",
+    "crates/gp-layout",
+    "crates/gp-render",
+    "crates/gp-studio",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+description = "GP Studio: a local Guitar Pro score reader and practice player"
+
+[workspace.dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+quick-xml = "0.42"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

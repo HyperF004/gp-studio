@@ -1,0 +1,25 @@
+[package]
+name = "gp-gpif"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "GPIF (Guitar Pro Interchange Format) XML -> in-memory score model"
+
+[dependencies]
+quick-xml.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+# Only for `gpif-report`'s container step: the parser itself takes XML bytes and
+# stays container-agnostic. (`serde` is not needed: the report is built straight
+# into `serde_json::Value`, so deriving `Serialize` on the model would just be
+# misleading.)
+gp-container = { path = "../gp-container" }
+
+[[bin]]
+name = "gpif-report"
+path = "src/bin/gpif-report.rs"
+
+[[bin]]
+name = "gpif-patch"
+path = "src/bin/gpif-patch.rs"

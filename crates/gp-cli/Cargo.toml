@@ -1,0 +1,23 @@
+[package]
+name = "gp-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Inspection CLI for Guitar Pro files"
+
+[[bin]]
+name = "gp"
+path = "src/main.rs"
+
+[dependencies]
+gp-container = { path = "../gp-container" }
+gp-gpif = { path = "../gp-gpif" }
+# The "gp layout ..." subcommand is the gp-layout CLI behind the same binary, so the
+# crate is a library dependency rather than a process to spawn: one build graph, one
+# target directory, and the crate owns its own argument tests.
+gp-layout = { path = "../gp-layout" }
+# Same deal for "gp render ...": the renderer is a library, the subcommand delegates.
+gp-render = { path = "../gp-render" }
+serde_json.workspace = true
+anyhow.workspace = true

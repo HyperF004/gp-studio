@@ -1,0 +1,427 @@
+//! Note-level view of a score: everything the engraver draws, straight from GPIF.
+//!
+//! [gp_layout::Score] deliberately keeps only the facts that decide *widths*
+//! (beat counts, durations, systems). Drawing needs one level more:
+//!
+//! * per note - string / fret / written pitch / accidental / tie / dead note;
+//! * per beat - rest vs notes, beam state, dots, tuplet;
+//! * per bar - clef, simile mark, repeat marks;
+//! * per track - string count and tuning (the six TAB lines).
+//!
+//! All of it comes from the same DOM that gp_layout already parses
+//! (gp_gpif::xml::Element), so there is exactly one XML parse per member and no
+//! second interpretation of the format.
+//!
+//! Units follow GPIF: Rat (quarter notes) for durations, MIDI numbers for pitch,
+//! and 0-based string indices counted from the **lowest** string. That last one is
+//! [观测] on samples/六花救场solo.gp: note id=0 carries String=1, Fret=2, Midi=47
+//! and the tuning 40 45 50 55 59 64 gives 45 + 2 = 47, i.e. index 1 = A string.
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result};
+use gp_gpif::Element;
+use gp_layout::Rat;
+
+/// One drawn note.
+#[derive(Clone, Debug, Default)]
+pub struct NoteModel {
+    /// 0-based index from the **lowest** string.
+    pub string: i32,
+    pub fret: Option<i32>,
+    /// Sounding pitch (Property name="Midi").
+    pub midi: Option<i32>,
+    /// Written pitch (Property name="TransposedPitch"): (step 0..6, octave, accidental -1/0/1).
+    pub written: Option<(i32, i32, i32)>,
+    /// Sharp / Natural / Flat from Property name="Element"; None = nothing drawn.
+    pub accidental: Option<String>,
+    pub tie_origin: bool,
+    pub tie_destination: bool,
+    /// Ghost / Dead (x notehead).
+    pub ghost: bool,
+}
+
+/// One beat of one voice.
+#[derive(Clone, Debug, Default)]
+pub struct BeatModel {
+    pub rhythm: Option<i64>,
+    pub duration: Rat,
+    pub dots: i64,
+    pub tuplet: Option<(i64, i64)>,
+    pub rest: bool,
+    pub notes: Vec<NoteModel>,
+    /// Beam text: "Begin" / "Continue" / "End" / absent.
+    pub beam: Option<String>,
+    /// `<TransposedPitchStemOrientation>`: `Upward` / `Downward` / `Undefined`.
+    /// This is GP8's own engraving choice, preferred over the staff-position
+    /// heuristic when it is present.
+    pub stem_orientation: Option<String>,
+    pub has_freetext: bool,
+}
+
+/// One bar of one track slot.
+#[derive(Clone, Debug, Default)]
+pub struct BarModel {
+    pub clef: Option<String>,
+    pub simile: Option<String>,
+    pub voices: Vec<Vec<BeatModel>>,
+}
+
+/// One master bar (a measure across all tracks).
+#[derive(Clone, Debug, Default)]
+pub struct MasterBarModel {
+    pub index: usize,
+    pub time: Option<String>,
+    pub accidentals: i64,
+    /// Bars ids, one per track slot.
+    pub bar_ids: Vec<i64>,
+    pub repeat_start: bool,
+    pub repeat_end: bool,
+    pub anacrusis: bool,
+}
+
+/// One track: display name, tuning, and whether it looks like a stringed staff.
+#[derive(Clone, Debug, Default)]
+pub struct TrackModel {
+    pub name: String,
+    pub strings: usize,
+    /// MIDI numbers, low to high as written by GPIF.
+    pub tuning: Vec<i32>,
+    /// True when the instrument reads as a guitar/bass family (tablature candidate).
+    pub tab: bool,
+}
+
+/// Everything the renderer needs beyond [gp_layout::Score].
+#[derive(Clone, Debug, Default)]
+pub struct ScoreModel {
+    pub tracks: Vec<TrackModel>,
+    pub master_bars: Vec<MasterBarModel>,
+    pub bars: BTreeMap<i64, BarModel>,
+    /// Rhythm id -> duration in quarter notes (gp_layout::score::RhythmMeta::duration).
+    pub rhythm_values: BTreeMap<i64, Rat>,
+    /// Rhythm id -> (dots, tuplet) so the dot glyph can be placed.
+    pub rhythm_meta: BTreeMap<i64, (i64, Option<(i64, i64)>)>,
+}
+
+impl ScoreModel {
+    /// Read the note-level model out of an already parsed GPIF DOM.
+    pub fn from_dom(root: &Element) -> Result<ScoreModel> {
+        let mut rhythm_values = BTreeMap::new();
+        let mut rhythm_meta = BTreeMap::new();
+        if let Some(container) = root.child("Rhythms") {
+            for r in container.children_named("Rhythm") {
+                let Some(id) = id_of(r) else { continue };
+                let nv = r.child("NoteValue").map(|c| c.text.trim().to_string());
+                let dots = r
+                    .child("AugmentationDot")
+                    .and_then(|d| d.attr("count"))
+                    .and_then(|c| c.trim().parse::<i64>().ok())
+                    .unwrap_or(0);
+                let tuplet = r.child("Tuplet").and_then(|t| {
+                    let num = t.child_text_ref("Num")?.trim().parse::<i64>().ok()?;
+                    let den = t.child_text_ref("Den")?.trim().parse::<i64>().ok()?;
+                    if num != 0 && den != 0 { Some((num, den)) } else { None }
+                });
+                let meta = gp_layout::score::RhythmMeta {
+                    note_value: nv,
+                    dots,
+                    tuplet,
+                };
+                rhythm_values.insert(id, meta.duration());
+                rhythm_meta.insert(id, (dots, tuplet));
+            }
+        }
+
+        let mut note_map: BTreeMap<i64, NoteModel> = BTreeMap::new();
+        if let Some(container) = root.child("Notes") {
+            for n in container.children_named("Note") {
+                let Some(id) = id_of(n) else { continue };
+                note_map.insert(id, note_from(n));
+            }
+        }
+
+        let mut beat_index: BTreeMap<i64, BeatModel> = BTreeMap::new();
+        if let Some(container) = root.child("Beats") {
+            for b in container.children_named("Beat") {
+                let Some(id) = id_of(b) else { continue };
+                let rhythm = b
+                    .child("Rhythm")
+                    .and_then(|r| r.attr("ref"))
+                    .and_then(|s| s.trim().parse::<i64>().ok());
+                let duration = rhythm
+                    .and_then(|r| rhythm_values.get(&r).copied())
+                    .unwrap_or(Rat::ZERO);
+                let (dots, tuplet) = rhythm
+                    .and_then(|r| rhythm_meta.get(&r).copied())
+                    .unwrap_or((0, None));
+                let notes: Vec<NoteModel> = b
+                    .child_text_ref("Notes")
+                    .map(ints)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|n| *n >= 0)
+                    .filter_map(|n| note_map.get(&n).cloned())
+                    .collect();
+                beat_index.insert(
+                    id,
+                    BeatModel {
+                        rhythm,
+                        duration,
+                        dots,
+                        tuplet,
+                        rest: notes.is_empty(),
+                        notes,
+                        beam: b.child_text("Beam").map(|s| s.trim().to_string()),
+                        stem_orientation: b
+                            .child_text("TransposedPitchStemOrientation")
+                            .map(|s| s.trim().to_string()),
+                        has_freetext: b.child("FreeText").is_some(),
+                    },
+                );
+            }
+        }
+
+        let mut voices: BTreeMap<i64, Vec<BeatModel>> = BTreeMap::new();
+        if let Some(container) = root.child("Voices") {
+            for v in container.children_named("Voice") {
+                let Some(id) = id_of(v) else { continue };
+                let beats = v
+                    .child_text_ref("Beats")
+                    .map(ints)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|b| *b >= 0)
+                    .filter_map(|b| beat_index.get(&b).cloned())
+                    .collect();
+                voices.insert(id, beats);
+            }
+        }
+
+        let mut bars = BTreeMap::new();
+        if let Some(container) = root.child("Bars") {
+            for b in container.children_named("Bar") {
+                let Some(id) = id_of(b) else { continue };
+                let voice_models = b
+                    .child_text_ref("Voices")
+                    .map(ints)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|v| *v >= 0)
+                    .map(|v| voices.get(&v).cloned().unwrap_or_default())
+                    .collect();
+                bars.insert(
+                    id,
+                    BarModel {
+                        clef: text_of(b, "Clef"),
+                        simile: text_of(b, "SimileMark"),
+                        voices: voice_models,
+                    },
+                );
+            }
+        }
+
+        let mut master_bars = Vec::new();
+        if let Some(container) = root.child("MasterBars") {
+            for (index, mb) in container.children_named("MasterBar").enumerate() {
+                let repeat = mb.child("Repeat");
+                master_bars.push(MasterBarModel {
+                    index,
+                    time: text_of(mb, "Time"),
+                    accidentals: mb
+                        .child("Key")
+                        .and_then(|k| k.child_text_ref("AccidentalCount"))
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .unwrap_or(0),
+                    bar_ids: mb.child_text_ref("Bars").map(ints).unwrap_or_default(),
+                    repeat_start: repeat
+                        .and_then(|r| r.attr("start"))
+                        .map(|v| v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(false),
+                    repeat_end: repeat
+                        .and_then(|r| r.attr("end"))
+                        .map(|v| v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(false),
+                    anacrusis: mb.child("Anacrusis").is_some(),
+                });
+            }
+        }
+
+        let mut tracks = Vec::new();
+        if let Some(container) = root.child("Tracks") {
+            for t in container.children_named("Track") {
+                let (strings, tuning) = t
+                    .child("Staves")
+                    .and_then(|s| s.child("Staff"))
+                    .map(tuning_of)
+                    .unwrap_or((0, Vec::new()));
+                let tab = t
+                    .child("InstrumentSet")
+                    .and_then(|i| i.child("Type"))
+                    .map(|c| {
+                        let v = c.text.trim().to_ascii_lowercase();
+                        v.contains("guitar") || v.contains("bass") || v.contains("stringed")
+                    })
+                    .unwrap_or(false);
+                tracks.push(TrackModel {
+                    name: t.child_text("Name").unwrap_or_default().trim().to_string(),
+                    strings,
+                    tuning,
+                    tab,
+                });
+            }
+        }
+
+        Ok(ScoreModel {
+            tracks,
+            master_bars,
+            bars,
+            rhythm_values,
+            rhythm_meta,
+        })
+    }
+
+    /// The bar model for (master bar, track slot).
+    pub fn bar_of(&self, mb: usize, slot: usize) -> Option<&BarModel> {
+        let id = self.master_bars.get(mb)?.bar_ids.get(slot).copied()?;
+        if id < 0 {
+            return None;
+        }
+        self.bars.get(&id)
+    }
+}
+
+fn note_from(n: &Element) -> NoteModel {
+    let mut out = NoteModel::default();
+    if let Some(p) = n.child("Properties") {
+        for prop in p.children_named("Property") {
+            let Some(name) = prop.attr("name") else { continue };
+            match name {
+                "String" => {
+                    out.string = prop
+                        .child_text_ref("String")
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(0)
+                }
+                "Fret" => {
+                    out.fret = prop
+                        .child_text_ref("Fret")
+                        .and_then(|s| s.trim().parse().ok())
+                }
+                "Midi" => {
+                    out.midi = prop
+                        .child_text_ref("Number")
+                        .and_then(|s| s.trim().parse().ok())
+                }
+                "TransposedPitch" => {
+                    if let Some(pitch) = prop.child("Pitch") {
+                        let step = pitch
+                            .child_text_ref("Step")
+                            .map(|s| step_index(s.trim()))
+                            .unwrap_or(0);
+                        let octave = pitch
+                            .child_text_ref("Octave")
+                            .and_then(|s| s.trim().parse::<i32>().ok())
+                            .unwrap_or(4);
+                        let acc = pitch.child_text_ref("Accidental").map(acc_from_text).unwrap_or(0);
+                        out.written = Some((step, octave, acc));
+                    }
+                }
+                "Element" => {
+                    let v = prop.child_text("Element").unwrap_or_default().trim().to_string();
+                    if !v.is_empty() {
+                        out.accidental = Some(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let tie = n.child("Tie");
+    out.tie_origin = tie
+        .and_then(|t| t.attr("origin"))
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    out.tie_destination = tie
+        .and_then(|t| t.attr("destination"))
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    out.ghost = n.child("Ghost").is_some() || n.child("Dead").is_some();
+    out
+}
+
+/// Accidental text -> semitone offset.
+pub fn acc_from_text(s: &str) -> i32 {
+    match s.trim() {
+        "Sharp" => 1,
+        "Flat" => -1,
+        _ => 0,
+    }
+}
+
+fn tuning_of(staff: &Element) -> (usize, Vec<i32>) {
+    let Some(props) = staff.child("Properties") else {
+        return (0, Vec::new());
+    };
+    for prop in props.children_named("Property") {
+        if prop.attr("name") != Some("Tuning") {
+            continue;
+        }
+        let pitches = prop
+            .child_text_ref("Pitches")
+            .map(ints)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| v as i32)
+            .collect::<Vec<i32>>();
+        return (pitches.len(), pitches);
+    }
+    (0, Vec::new())
+}
+
+/// 0 = C, 1 = D, ... 6 = B.
+pub fn step_index(step: &str) -> i32 {
+    match step {
+        "C" => 0,
+        "D" => 1,
+        "E" => 2,
+        "F" => 3,
+        "G" => 4,
+        "A" => 5,
+        "B" => 6,
+        _ => 0,
+    }
+}
+
+fn id_of(el: &Element) -> Option<i64> {
+    el.attr("id").and_then(|s| s.trim().parse::<i64>().ok())
+}
+
+fn text_of(el: &Element, name: &str) -> Option<String> {
+    el.child(name).and_then(|c| {
+        let t = c.text.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    })
+}
+
+fn ints(s: &str) -> Vec<i64> {
+    s.split_whitespace()
+        .filter_map(|t| t.parse::<i64>().ok())
+        .collect()
+}
+
+/// Load a container into the pair the renderer works with.
+pub fn load(path: &std::path::Path) -> Result<(gp_layout::Score, ScoreModel)> {
+    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let source = path.display().to_string();
+    let members = gp_container::members(&data).with_context(|| format!("listing {}", source))?;
+    let xml = gp_gpif::extract_score_xml(&data)
+        .with_context(|| format!("score.gpif of {}", source))?;
+    let layout = gp_layout::Score::from_gpif(&xml, Some(&members), &source)?;
+    let root = gp_gpif::xml::parse(&xml).context("parsing GPIF XML")?;
+    let model = ScoreModel::from_dom(&root)?;
+    Ok((layout, model))
+}

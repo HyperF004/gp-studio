@@ -1,0 +1,17 @@
+[package]
+name = "gp-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Offline layout geometry for Guitar Pro scores: system division, bar widths, per-beat shares (mm)"
+
+[[bin]]
+name = "gp-layout"
+path = "src/bin/gp-layout.rs"
+
+[dependencies]
+gp-container = { path = "../gp-container" }
+gp-gpif = { path = "../gp-gpif" }
+serde_json.workspace = true
+anyhow.workspace = true

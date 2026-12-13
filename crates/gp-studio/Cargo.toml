@@ -1,0 +1,18 @@
+[package]
+name = "gp-studio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local desktop-style web app for reading and practising Guitar Pro scores"
+
+[[bin]]
+name = "gp-studio"
+path = "src/main.rs"
+
+[dependencies]
+gp-render = { path = "../gp-render" }
+gp-layout = { path = "../gp-layout" }
+gp-gpif = { path = "../gp-gpif" }
+anyhow.workspace = true
+serde_json.workspace = true

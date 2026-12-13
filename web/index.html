@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>GP Studio</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<div id="dropOverlay" class="drop-overlay" aria-hidden="true">
+  <div class="drop-card">
+    <div class="drop-icon">↓</div>
+    <strong>松开以打开乐谱</strong>
+    <span>支持 .gp / .gpx / .gpif</span>
+  </div>
+</div>
+
+<div class="app" id="app">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32" width="28" height="28">
+          <rect x="2" y="4" width="28" height="24" rx="6" fill="#191d25" stroke="#3a424f"/>
+          <path d="M9 10v12M15 8v14M21 11v10M27 9v13" stroke="#8b95a7" stroke-width="1.5" stroke-linecap="round"/>
+          <circle cx="15" cy="15" r="2.4" fill="#f2b24b"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <h1>GP Studio</h1>
+        <span>Guitar Pro reader &amp; practice</span>
+      </div>
+    </div>
+
+    <button id="openButton" class="open-button" type="button">
+      <span class="plus">＋</span>
+      <span>打开 GP 文件</span>
+      <kbd>Ctrl O</kbd>
+    </button>
+    <input id="fileInput" type="file" accept=".gp,.gpx,.gpif,application/zip,application/xml,text/xml" hidden>
+
+    <div class="sidebar-section">
+      <div class="section-head">
+        <span>文件库</span>
+        <span id="fileCount" class="count">0</span>
+      </div>
+      <div id="library" class="library"></div>
+      <div id="libraryEmpty" class="library-empty">
+        <p>还没有打开乐谱</p>
+        <span>拖入文件，或点击上方按钮</span>
+      </div>
+    </div>
+
+    <div class="sidebar-footer">
+      <div class="local-badge"><span class="dot"></span> 本地处理 · 不上传网络</div>
+      <div class="footer-links">
+        <button id="aboutButton" type="button">关于</button>
+        <a href="/health" target="_blank" rel="noreferrer">状态</a>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <button id="sidebarToggle" class="icon-button mobile-only" type="button" aria-label="切换文件库">☰</button>
+      <div class="file-heading">
+        <div class="eyebrow">当前乐谱</div>
+        <h2 id="title">未打开文件</h2>
+        <div id="subtitle" class="subtitle">选择一个 Guitar Pro 文件开始</div>
+      </div>
+      <div class="top-actions">
+        <div id="viewControls" class="view-controls" hidden>
+          <label>轨道
+            <select id="trackSelect" aria-label="轨道"></select>
+          </label>
+          <label>声部
+            <select id="voiceSelect" aria-label="声部">
+              <option value="0">声部 1</option>
+              <option value="1">声部 2</option>
+            </select>
+          </label>
+          <label>谱表
+            <select id="staffSelect" aria-label="谱表">
+              <option value="auto">自动</option>
+              <option value="tab">TAB</option>
+              <option value="notation">五线谱</option>
+            </select>
+          </label>
+          <button id="reloadButton" class="ghost-button" type="button" title="重新生成">↻</button>
+          <a id="popoutLink" class="ghost-button" href="#" target="_blank" rel="noreferrer" title="在独立窗口打开">↗</a>
+        </div>
+        <button id="topOpenButton" class="primary-button" type="button">打开文件</button>
+      </div>
+    </header>
+
+    <section class="stage" id="stage">
+      <div id="welcome" class="welcome">
+        <div class="welcome-card">
+          <div class="welcome-kicker">LOCAL FIRST</div>
+          <h2>把乐谱放进来，开始跟弹。</h2>
+          <p>GP Studio 用独立 Rust 读取器解析 Guitar Pro 的 GPIF 容器，渲染每一页并同步走针与节拍器。文件只在这台电脑上处理。</p>
+          <div class="drop-zone" id="dropZone" tabindex="0" role="button">
+            <div class="drop-zone-icon">＋</div>
+            <strong>拖入 .gp / .gpx / .gpif</strong>
+            <span>也可以点击这里选择文件</span>
+          </div>
+          <div class="format-row">
+            <span class="format-pill">GP8 .gp</span>
+            <span class="format-pill">GPX</span>
+            <span class="format-pill">裸 GPIF</span>
+            <span class="format-pill muted">GP5 读取器后续</span>
+          </div>
+        </div>
+      </div>
+      <iframe id="playerFrame" class="player-frame" title="乐谱播放器" hidden></iframe>
+      <div id="loading" class="loading" hidden>
+        <div class="spinner"></div>
+        <strong id="loadingTitle">正在解析乐谱…</strong>
+        <span id="loadingDetail">首次打开需要生成所有页面</span>
+      </div>
+      <div id="errorPanel" class="error-panel" hidden>
+        <div class="error-mark">!</div>
+        <h3>打不开这份乐谱</h3>
+        <p id="errorText"></p>
+        <button id="errorClose" class="primary-button" type="button">返回</button>
+      </div>
+    </section>
+
+    <footer class="statusbar">
+      <div id="statusLeft" class="status-left">GP Studio · Rust GPIF engine</div>
+      <div id="statusRight" class="status-right">等待文件</div>
+    </footer>
+  </main>
+</div>
+
+<dialog id="aboutDialog" class="dialog">
+  <form method="dialog" class="dialog-card">
+    <div class="dialog-head">
+      <div>
+        <div class="eyebrow">ABOUT</div>
+        <h3>GP Studio</h3>
+      </div>
+      <button class="icon-button" value="cancel" aria-label="关闭">×</button>
+    </div>
+    <p>一个本地优先的 Guitar Pro 乐谱阅读与跟弹工具。读取、排版、走针和节拍器都在本机完成。</p>
+    <div class="about-grid">
+      <div><span>读取格式</span><strong>.gp · .gpx · .gpif</strong></div>
+      <div><span>渲染</span><strong>Rust / SVG</strong></div>
+      <div><span>音频</span><strong>WebAudio 合成</strong></div>
+      <div><span>网络</span><strong>仅 127.0.0.1</strong></div>
+    </div>
+    <div class="shortcut-list">
+      <div><kbd>Ctrl O</kbd><span>打开文件</span></div>
+      <div><kbd>Space</kbd><span>播放 / 暂停（播放器内）</span></div>
+      <div><kbd>← →</kbd><span>上 / 下一拍（播放器内）</span></div>
+      <div><kbd>Home End</kbd><span>开头 / 结尾（播放器内）</span></div>
+    </div>
+    <p class="fineprint">旧版二进制 .gp3/.gp4/.gp5 不在当前第一方读取器范围内；请用 Guitar Pro 8 另存为 .gp 或 .gpx。</p>
+    <button class="primary-button wide" value="cancel">知道了</button>
+  </form>
+</dialog>
+
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+[package]
+name = "gp-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Single-page SVG renderer for Guitar Pro scores (mm geometry from gp-layout, self-drawn glyph outlines)"
+
+[[bin]]
+name = "gp-render"
+path = "src/bin/gp-render.rs"
+
+[dependencies]
+gp-container = { path = "../gp-container" }
+gp-gpif = { path = "../gp-gpif" }
+gp-layout = { path = "../gp-layout" }
+serde_json.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+# Only used to prove the SVG we emit is well-formed XML rather than merely
+# string-shaped: quick-xml fails on `<text .../>5>` the way a browser does.
+quick-xml.workspace = true
