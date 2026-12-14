@@ -15,4 +15,13 @@ gp-render = { path = "../gp-render" }
 gp-layout = { path = "../gp-layout" }
 gp-gpif = { path = "../gp-gpif" }
 anyhow.workspace = true
+serde = { workspace = true }
 serde_json.workspace = true
+egui = "0.38"
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+resvg = "0.51"
+usvg = "0.51"
+tiny-skia = "0.12"
+fontdb = "0.24"
+cpal = "0.18"
+rfd = "0.18"

@@ -16,7 +16,6 @@ pub mod glyphs;
 pub mod layout;
 pub mod model;
 pub mod player;
-pub mod serve;
 pub mod stems;
 pub mod svg;
 pub mod timeline;
@@ -369,58 +368,3 @@ fn player_usage() {
     eprintln!("       单文件播放器：内联 SVG + 走针，双击即可打开，不联网、不出声。");
 }
 
-/// `gp serve [--port N] [--root DIR]... [--open]`
-pub fn serve_argv(argv: &[String]) -> Result<()> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    let mut port: u16 = 7801;
-    let mut open = false;
-    let mut i = 0;
-    while i < argv.len() {
-        let a = argv[i].as_str();
-        match a {
-            "--help" | "-h" => {
-                serve_usage();
-                return Ok(());
-            }
-            "--port" | "-p" => {
-                i += 1;
-                port = argv
-                    .get(i)
-                    .and_then(|s| s.trim().parse::<u16>().ok())
-                    .context("--port wants 1..65535")?;
-            }
-            "--root" | "-r" => {
-                i += 1;
-                roots.push(PathBuf::from(
-                    argv.get(i).context("--root needs a directory")?,
-                ));
-            }
-            "--open" => open = true,
-            other if other.starts_with("--") => anyhow::bail!("unknown option {}", other),
-            other => roots.push(PathBuf::from(other)),
-        }
-        i += 1;
-    }
-    if roots.is_empty() {
-        // Default to the workspace's own corpus, which is what the CLI is used
-        // from; falling back to the current directory keeps `gp serve` useful
-        // from anywhere.
-        let here = std::env::current_dir()?;
-        for cand in ["samples", "out"] {
-            let p = here.join(cand);
-            if p.is_dir() {
-                roots.push(p);
-            }
-        }
-        if roots.is_empty() {
-            roots.push(here);
-        }
-    }
-    serve::serve(serve::ServeOptions { roots, port, open })
-}
-
-fn serve_usage() {
-    eprintln!("usage: gp serve [--port N] [--root DIR]... [--open]");
-    eprintln!("       本地网页 UI（只绑 127.0.0.1）：列目录里的谱 → 点开就是播放器。");
-    eprintln!("       默认端口 7801；不给 --root 时自动用 ./samples 和 ./out。");
-}

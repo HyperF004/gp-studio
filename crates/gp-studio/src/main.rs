@@ -1,524 +1,816 @@
-use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+//! GP Studio - native Rust desktop UI for reading and practising Guitar Pro scores.
+//!
+//! No HTTP server, no browser iframe, no WebAudio: eframe/egui draws the window,
+//! resvg turns the Rust SVG pages into textures, cpal plays the notes.
+
+mod audio;
+mod score;
+
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use eframe::egui::{self, Align, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Stroke, TextureId, Vec2};
+use score::{DocInfo, LoadedDoc, StaffView};
 
-const INDEX_HTML: &str = include_str!("../../../web/index.html");
-const APP_CSS: &str = include_str!("../../../web/app.css");
-const APP_JS: &str = include_str!("../../../web/app.js");
-const NOTE_JS: &str = include_str!("../../../web/note-sound.js");
-const ICON_SVG: &str = include_str!("../../../web/icon.svg");
-const MAX_UPLOAD: usize = 64 * 1024 * 1024;
-const MAX_HEADER: usize = 64 * 1024;
+const BG: Color32 = Color32::from_rgb(12, 14, 18);
+const PANEL: Color32 = Color32::from_rgb(20, 24, 31);
+const PANEL_2: Color32 = Color32::from_rgb(27, 32, 41);
+const LINE: Color32 = Color32::from_rgb(43, 50, 63);
+const TEXT: Color32 = Color32::from_rgb(233, 231, 226);
+const MUTED: Color32 = Color32::from_rgb(146, 153, 166);
+const MUTED_2: Color32 = Color32::from_rgb(104, 113, 129);
+const ACCENT: Color32 = Color32::from_rgb(242, 178, 75);
+const ACCENT_DARK: Color32 = Color32::from_rgb(38, 28, 11);
+const RED: Color32 = Color32::from_rgb(255, 82, 82);
+const PX_PER_MM: f32 = 96.0 / 25.4;
 
-#[derive(Clone)]
-struct Project {
-    id: String,
-    path: PathBuf,
-    name: String,
-    title: String,
-    artist: String,
-    format: &'static str,
-    size: u64,
-    tracks: Vec<String>,
-    bars: usize,
-    pages: usize,
-    stops: usize,
-    owned: bool,
-}
-
-impl Project {
-    fn meta(&self) -> Value {
-        json!({
-            "id": self.id,
-            "name": self.name,
-            "title": self.title,
-            "artist": self.artist,
-            "format": self.format,
-            "size": self.size,
-            "tracks": self.tracks,
-            "bars": self.bars,
-            "pages": self.pages,
-            "stops": self.stops,
-        })
-    }
-}
-
-struct App {
-    projects: HashMap<String, Project>,
-    cache: HashMap<String, Arc<String>>,
-    temp_root: PathBuf,
-}
-
-type Shared = Arc<Mutex<App>>;
-static COUNTER: AtomicU64 = AtomicU64::new(1);
-
-fn main() -> Result<()> {
-    let mut score: Option<PathBuf> = None;
-    let mut wants_browser = true;
-    let mut start_port: u16 = 7810;
+fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--help" | "-h" => {
-                eprintln!("gp-studio [score.gp|score.gpx|score.gpif] [--port N] [--no-browser]");
-                return Ok(());
-            }
-            "--no-browser" => wants_browser = false,
-            "--port" => {
-                i += 1;
-                start_port = args.get(i).and_then(|s| s.parse().ok()).context("--port wants a number")?;
-            }
-            other if other.starts_with("--") => anyhow::bail!("unknown option {other}"),
-            other => score = Some(PathBuf::from(other)),
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("GP Studio - native Guitar Pro reader and practice player");
+        println!("usage: gp-studio [score.gp|score.gpx|score.gpif]");
+        return Ok(());
+    }
+    let start = args.into_iter().find(|a| !a.starts_with("--")).map(PathBuf::from);
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("GP Studio")
+            .with_inner_size([1240.0, 740.0])
+            .with_min_inner_size([1040.0, 660.0]),
+        ..Default::default()
+    };
+    eframe::run_native("GP Studio", options, Box::new(move |cc| Ok(Box::new(GpStudio::new(cc, start)))))
+}
+
+fn setup_look(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\msyh.ttc") {
+        fonts.font_data.insert("yahei".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts.families.entry(fam).or_default().insert(0, "yahei".to_owned());
         }
-        i += 1;
+    }
+    ctx.set_fonts(fonts);
+
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = BG;
+    v.window_fill = PANEL;
+    v.faint_bg_color = PANEL_2;
+    v.extreme_bg_color = Color32::from_rgb(14, 17, 23);
+    v.override_text_color = Some(TEXT);
+    v.selection.bg_fill = Color32::from_rgb(71, 55, 27);
+    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    v.hyperlink_color = ACCENT;
+    v.widgets.noninteractive.bg_fill = PANEL;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+    v.widgets.inactive.bg_fill = Color32::from_rgb(33, 40, 51);
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(29, 35, 45);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(52, 61, 76));
+    v.widgets.hovered.bg_fill = Color32::from_rgb(47, 57, 72);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(43, 52, 66);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(91, 104, 126));
+    v.widgets.active.bg_fill = Color32::from_rgb(64, 75, 94);
+    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    ctx.set_visuals(v);
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = Vec2::new(8.0, 7.0);
+        style.spacing.button_padding = Vec2::new(10.0, 6.0);
+    });
+}
+
+fn fmt_time(secs: f64) -> String {
+    let s = secs.max(0.0);
+    let m = (s / 60.0).floor() as i64;
+    let r = s - m as f64 * 60.0;
+    format!("{m}:{r:04.1}")
+}
+
+fn library_file() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("GPStudio").join("library.json"))
+}
+
+fn load_library() -> Vec<DocInfo> {
+    let Some(path) = library_file() else { return Vec::new(); };
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new(); };
+    serde_json::from_str::<Vec<DocInfo>>(&text).unwrap_or_default()
+}
+
+fn save_library(items: &[DocInfo]) {
+    let Some(path) = library_file() else { return; };
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    if let Ok(text) = serde_json::to_string_pretty(items) { let _ = std::fs::write(path, text); }
+}
+
+fn lower_bound<T: AsRef<[f64]>>(values: &T, t: f64) -> usize {
+    let values = values.as_ref();
+    let mut lo = 0usize;
+    let mut hi = values.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if values[mid] < t - 1e-6 { lo = mid + 1; } else { hi = mid; }
+    }
+    lo
+}
+
+struct GpStudio {
+    library: Vec<DocInfo>,
+    current: Option<LoadedDoc>,
+    track: usize,
+    voice: usize,
+    staff: StaffView,
+    playing: bool,
+    pos: f64,
+    speed: f32,
+    loop_on: bool,
+    follow: bool,
+    metro: bool,
+    sound: bool,
+    volume: f32,
+    subdiv: u32,
+    zoom: f32,
+    next_stop: usize,
+    next_click: usize,
+    clicks: Vec<(f64, u8)>,
+    clicks_subdiv: u32,
+    last_tick: Instant,
+    audio: audio::AudioEngine,
+    error: Option<String>,
+    about: bool,
+    follow_key: Option<(usize, usize)>,
+    notice: Option<(String, Instant)>,
+}
+
+impl GpStudio {
+    fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> Self {
+        setup_look(&cc.egui_ctx);
+        let mut app = Self {
+            library: load_library(),
+            current: None,
+            track: 0,
+            voice: 0,
+            staff: StaffView::Auto,
+            playing: false,
+            pos: 0.0,
+            speed: 1.0,
+            loop_on: false,
+            follow: true,
+            metro: false,
+            sound: true,
+            volume: 0.55,
+            subdiv: 1,
+            zoom: 0.0,
+            next_stop: 0,
+            next_click: 0,
+            clicks: Vec::new(),
+            clicks_subdiv: 1,
+            last_tick: Instant::now(),
+            audio: audio::AudioEngine::new(),
+            error: None,
+            about: false,
+            follow_key: None,
+            notice: None,
+        };
+        if let Some(path) = start {
+            app.open_path(&cc.egui_ctx, &path);
+        }
+        app
     }
 
-    let temp_root = std::env::temp_dir().join("gp-studio");
-    std::fs::create_dir_all(&temp_root).context("creating temp directory")?;
-    let mut app = App { projects: HashMap::new(), cache: HashMap::new(), temp_root };
+    fn open_dialog(&mut self, ctx: &egui::Context) {
+        let picked = rfd::FileDialog::new()
+            .set_title("打开 Guitar Pro 乐谱")
+            .add_filter("Guitar Pro", &["gp", "gpx", "gpif"])
+            .pick_file();
+        if let Some(path) = picked {
+            self.open_path(ctx, &path);
+        }
+    }
 
-    let mut selected: Option<String> = None;
-    if let Some(path) = score {
-        match add_path(&mut app, &path, false) {
-            Ok(project) => {
-                selected = Some(project.id.clone());
-                app.projects.insert(project.id.clone(), project);
+    fn open_path(&mut self, ctx: &egui::Context, path: &Path) {
+        self.pause();
+        match score::load_document(ctx, path, 0, 0, StaffView::Auto) {
+            Ok(doc) => {
+                self.track = 0;
+                self.voice = 0;
+                self.staff = StaffView::Auto;
+                self.error = None;
+                self.install_doc(ctx, doc);
             }
             Err(e) => {
-                eprintln!("gp-studio: cannot open {}: {e:#}", path.display());
-                std::process::exit(2);
+                self.error = Some(format!("{e:#}"));
             }
         }
     }
 
-    let (listener, port) = bind_port(start_port)?;
-    let suffix = selected.as_ref().map(|id| format!("?project={id}")).unwrap_or_default();
-    let url = format!("http://127.0.0.1:{port}/{suffix}");
-    eprintln!("GP Studio: {url}");
-    eprintln!("  本地服务只绑定 127.0.0.1；Ctrl+C 退出");
-    if wants_browser {
-        if let Err(e) = open_browser(&url) {
-            eprintln!("  (cannot launch browser: {e}; open the URL above manually)");
+    fn install_doc(&mut self, ctx: &egui::Context, doc: LoadedDoc) {
+        self.info_upsert(&doc.info);
+        let title = doc.info.title.clone();
+        self.current = Some(doc);
+        self.playing = false;
+        self.pos = 0.0;
+        self.next_stop = 0;
+        self.next_click = 0;
+        self.last_tick = Instant::now();
+        self.follow_key = None;
+        self.audio.clear();
+        self.rebuild_clicks();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{title} - GP Studio")));
+        self.notice = Some((format!("已打开 {title}"), Instant::now()));
+    }
+
+    fn info_upsert(&mut self, info: &DocInfo) {
+        self.library.retain(|d| d.path != info.path);
+        self.library.insert(0, info.clone());
+        self.library.truncate(24);
+        save_library(&self.library);
+    }
+
+    fn rebuild_clicks(&mut self) {
+        let Some(doc) = &self.current else { self.clicks.clear(); return; };
+        self.clicks = doc.timeline.clicks(self.subdiv).into_iter().map(|(t, kind)| {
+            let k = match kind { "accent" => 0, "beat" => 1, _ => 2 };
+            (t, k)
+        }).collect();
+        self.clicks_subdiv = self.subdiv;
+    }
+
+    fn reload_current(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.current.as_ref().map(|d| d.info.path.clone()) else { return; };
+        self.pause();
+        let old_pos = self.pos;
+        match score::load_document(ctx, &path, self.track, self.voice, self.staff) {
+            Ok(doc) => {
+                let total = doc.timeline.total_sec;
+                self.info_upsert(&doc.info);
+                let title = doc.info.title.clone();
+                self.current = Some(doc);
+                self.pos = old_pos.min(total);
+                self.next_stop = self.lower_stop(self.pos);
+                self.next_click = self.lower_click(self.pos);
+                self.last_tick = Instant::now();
+                self.follow_key = None;
+                self.audio.clear();
+                self.rebuild_clicks();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{title} - GP Studio")));
+            }
+            Err(e) => self.error = Some(format!("{e:#}")),
         }
     }
 
-    let state: Shared = Arc::new(Mutex::new(app));
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                let state = Arc::clone(&state);
-                std::thread::spawn(move || {
-                    if let Err(e) = handle_request(stream, &state) {
-                        eprintln!("request error: {e:#}");
-                    }
+    fn total(&self) -> f64 {
+        self.current.as_ref().map(|d| d.timeline.total_sec).unwrap_or(0.0)
+    }
+
+    fn lower_stop(&self, t: f64) -> usize {
+        let Some(doc) = &self.current else { return 0; };
+        let v: Vec<f64> = doc.timeline.stops.iter().map(|s| s.t_sec).collect();
+        lower_bound(&v, t)
+    }
+
+    fn lower_click(&self, t: f64) -> usize {
+        let v: Vec<f64> = self.clicks.iter().map(|(t, _)| *t).collect();
+        lower_bound(&v, t)
+    }
+
+    fn play(&mut self) {
+        let Some(_) = &self.current else { return; };
+        if self.playing { return; }
+        let total = self.total();
+        if self.pos >= total - 1e-6 {
+            self.pos = 0.0;
+            self.next_stop = 0;
+            self.next_click = 0;
+            self.audio.clear();
+        }
+        self.playing = true;
+        self.last_tick = Instant::now();
+        self.follow_key = None;
+    }
+
+    fn pause(&mut self) {
+        if self.playing {
+            self.playing = false;
+            self.audio.clear();
+        }
+    }
+
+    fn seek_to(&mut self, t: f64) {
+        self.pos = t.clamp(0.0, self.total());
+        self.next_stop = self.lower_stop(self.pos);
+        self.next_click = self.lower_click(self.pos);
+        self.follow_key = None;
+        self.last_tick = Instant::now();
+        self.audio.clear();
+    }
+
+    fn reset_scheduling(&mut self) {
+        self.next_stop = self.lower_stop(self.pos);
+        self.next_click = self.lower_click(self.pos);
+        self.last_tick = Instant::now();
+        self.audio.clear();
+    }
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        let (ctrl_o, space, left, right, home, end) = ctx.input(|i| (
+            i.modifiers.ctrl && i.key_pressed(egui::Key::O),
+            i.key_pressed(egui::Key::Space),
+            i.key_pressed(egui::Key::ArrowLeft),
+            i.key_pressed(egui::Key::ArrowRight),
+            i.key_pressed(egui::Key::Home),
+            i.key_pressed(egui::Key::End),
+        ));
+        if ctrl_o {
+            self.open_dialog(ctx);
+            return;
+        }
+        if self.current.is_none() { return; }
+        if space { if self.playing { self.pause(); } else { self.play(); } }
+        if home { self.seek_to(0.0); }
+        if end { self.pause(); let total = self.total(); self.seek_to(total); }
+        if left || right {
+            let Some(doc) = &self.current else { return; };
+            let stops = &doc.timeline.stops;
+            if stops.is_empty() { return; }
+            let cur = doc.timeline.index_at(self.pos);
+            let target = if right {
+                (cur + 1).min(stops.len() - 1)
+            } else if self.pos - stops[cur].t_sec > 0.12 {
+                cur
+            } else {
+                cur.saturating_sub(1)
+            };
+            let t = stops[target].t_sec;
+            self.seek_to(t);
+        }
+    }
+
+    fn advance_playback(&mut self, ctx: &egui::Context) {
+        if !self.playing { return; }
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick).as_secs_f64();
+        self.last_tick = now;
+        self.pos += dt * self.speed as f64;
+        let total = self.total();
+        if self.pos >= total {
+            if self.loop_on {
+                self.pos = 0.0;
+                self.next_stop = 0;
+                self.next_click = 0;
+                self.audio.clear();
+            } else {
+                self.pos = total;
+                self.playing = false;
+                self.audio.clear();
+                return;
+            }
+        }
+        self.schedule_audio();
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+
+    fn schedule_audio(&mut self) {
+        let Some(doc) = &self.current else { return; };
+        let speed = self.speed.max(0.1) as f64;
+        let horizon = self.pos + 0.10 * speed;
+        if self.sound {
+            while self.next_stop < doc.timeline.stops.len() && doc.timeline.stops[self.next_stop].t_sec <= horizon {
+                let idx = self.next_stop;
+                self.next_stop += 1;
+                let stop = &doc.timeline.stops[idx];
+                if stop.rest || stop.pitches.is_empty() { continue; }
+                let delay = ((stop.t_sec - self.pos) / speed).max(0.0) as f32;
+                let dur = (stop.dur_sec / speed).clamp(0.08, 4.0) as f32;
+                let amp = 0.135 * self.volume;
+                for midi in &stop.pitches {
+                    self.audio.note(*midi, delay, dur, amp);
+                }
+            }
+        } else {
+            while self.next_stop < doc.timeline.stops.len() && doc.timeline.stops[self.next_stop].t_sec <= horizon {
+                self.next_stop += 1;
+            }
+        }
+        if self.metro {
+            while self.next_click < self.clicks.len() && self.clicks[self.next_click].0 <= horizon {
+                let (t, kind) = self.clicks[self.next_click];
+                self.next_click += 1;
+                let delay = ((t - self.pos) / speed).max(0.0) as f32;
+                let base = match kind { 0 => 0.34, 1 => 0.24, _ => 0.13 };
+                self.audio.click(kind, delay, base * self.volume);
+            }
+        } else {
+            while self.next_click < self.clicks.len() && self.clicks[self.next_click].0 <= horizon {
+                self.next_click += 1;
+            }
+        }
+    }
+
+    fn toast(&mut self, text: impl Into<String>) {
+        self.notice = Some((text.into(), Instant::now()));
+    }
+
+    // ------------------------------------------------------------------ UI
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("GP").size(20.0).strong().color(ACCENT));
+            ui.vertical(|ui| {
+                ui.label(RichText::new("GP Studio").size(16.0).strong().color(TEXT));
+                ui.label(RichText::new("GUITAR PRO READER & PRACTICE").size(8.5).color(MUTED_2));
+            });
+        });
+        ui.add_space(12.0);
+        let open = egui::Button::new(RichText::new("+  打开 GP 文件").size(13.0).strong().color(ACCENT))
+            .fill(Color32::from_rgb(38, 31, 20))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(81, 64, 36)))
+            .corner_radius(9.0)
+            .min_size(Vec2::new(ui.available_width(), 38.0));
+        if ui.add(open).clicked() {
+            self.open_dialog(ui.ctx());
+        }
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("文件库").size(9.5).color(MUTED_2));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(format!("{}", self.library.len())).size(9.5).color(MUTED_2));
+            });
+        });
+        ui.add_space(2.0);
+
+        let mut pick: Option<PathBuf> = None;
+        let mut remove: Option<PathBuf> = None;
+        let current_path = self.current.as_ref().map(|d| d.info.path.clone());
+        egui::ScrollArea::vertical().id_salt("library-scroll").auto_shrink([false, false]).show(ui, |ui| {
+            if self.library.is_empty() {
+                ui.add_space(30.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("还没有打开乐谱").color(MUTED).size(12.0));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("拖入文件，或点击上方按钮").color(MUTED_2).size(10.5));
                 });
             }
-            Err(e) => eprintln!("accept error: {e}"),
-        }
-    }
-    Ok(())
-}
-
-fn bind_port(start: u16) -> Result<(TcpListener, u16)> {
-    let mut last = None;
-    for p in start..start.saturating_add(30) {
-        match TcpListener::bind(("127.0.0.1", p)) {
-            Ok(l) => {
-                let port = l.local_addr()?.port();
-                return Ok((l, port));
+            for item in &self.library {
+                let active = current_path.as_deref() == Some(item.path.as_path());
+                let fill = if active { Color32::from_rgb(29, 36, 48) } else { Color32::TRANSPARENT };
+                let stroke = if active { Stroke::new(1.0, Color32::from_rgb(55, 67, 86)) } else { Stroke::NONE };
+                let frame = Frame::NONE.fill(fill).stroke(stroke).corner_radius(8.0).inner_margin(Margin::symmetric(9, 7));
+                let resp = frame.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        if active { ui.label(RichText::new("|").size(15.0).strong().color(ACCENT)); }
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&item.title).size(12.5).strong().color(if active { TEXT } else { Color32::from_rgb(211, 214, 220) }));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&item.format).size(9.0).color(ACCENT).background_color(Color32::from_rgb(43, 34, 20)));
+                                ui.label(RichText::new(format!("{} 小节", item.bars)).size(9.5).color(MUTED_2));
+                            });
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new("×").color(MUTED_2)).frame(false)).on_hover_text("从文件库移除").clicked() {
+                                remove = Some(item.path.clone());
+                            }
+                        });
+                    });
+                }).response.interact(egui::Sense::click());
+                if resp.clicked() { pick = Some(item.path.clone()); }
+                ui.add_space(3.0);
             }
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(anyhow::anyhow!("cannot bind 127.0.0.1:{start}..: {last:?}"))
-}
+        });
 
-fn open_browser(url: &str) -> Result<()> {
-    #[cfg(windows)]
-    {
-        // Prefer a Chromium app window: no tabs, no address bar. This is the
-        // closest we get to a desktop shell without shipping a WebView runtime.
-        for exe in [
-            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        ] {
-            if Path::new(exe).is_file() {
-                if std::process::Command::new(exe)
-                    .arg(format!("--app={url}"))
-                    .arg("--window-size=1500,980")
-                    .arg("--no-first-run")
-                    .spawn()
-                    .is_ok()
-                {
-                    return Ok(());
+        if let Some(path) = remove {
+            self.library.retain(|d| d.path != path);
+            save_library(&self.library);
+            if self.current.as_ref().map(|d| &d.info.path) == Some(&path) {
+                self.pause();
+                self.current = None;
+            }
+        }
+        if let Some(path) = pick { self.open_dialog_path(ui.ctx(), path); }
+
+        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("● 本地处理 · 无网络请求").size(9.5).color(MUTED_2));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new("关于").size(10.0).color(MUTED_2)).frame(false)).clicked() {
+                        self.about = true;
+                    }
+                });
+            });
+            ui.separator();
+        });
+    }
+
+    fn open_dialog_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.current.as_ref().map(|d| &d.info.path) == Some(&path) {
+            self.toast("这份乐谱已经打开");
+            return;
+        }
+        self.open_path(ctx, &path);
+    }
+
+    fn topbar(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut reload = false;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("当前乐谱").size(9.0).color(MUTED_2));
+                if let Some(doc) = &self.current {
+                    ui.label(RichText::new(&doc.info.title).size(15.0).strong().color(TEXT));
+                    let artist = if doc.info.artist.is_empty() { String::new() } else { format!("{} · ", doc.info.artist) };
+                    ui.label(RichText::new(format!("{}{} · {} 轨 · {} 小节 · {} 页", artist, doc.info.format, doc.info.tracks.len(), doc.info.bars, doc.pages.len())).size(10.0).color(MUTED_2));
+                } else {
+                    ui.label(RichText::new("未打开文件").size(15.0).strong().color(MUTED));
+                    ui.label(RichText::new("选择一个 Guitar Pro 文件开始").size(10.0).color(MUTED_2));
                 }
+            });
+            if self.current.is_some() {
+                let tracks = self.current.as_ref().map(|d| d.info.tracks.clone()).unwrap_or_default();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("top-staff").width(84.0).selected_text(self.staff.label()).show_ui(ui, |ui| {
+                        for i in 0..3 {
+                            let v = StaffView::from_index(i);
+                            if ui.selectable_value(&mut self.staff, v, v.label()).changed() { reload = true; }
+                        }
+                    });
+                    egui::ComboBox::from_id_salt("top-voice").width(78.0).selected_text(format!("声部 {}", self.voice + 1)).show_ui(ui, |ui| {
+                        for v in 0..2usize {
+                            if ui.selectable_value(&mut self.voice, v, format!("声部 {}", v + 1)).changed() { reload = true; }
+                        }
+                    });
+                    let track_label = tracks.get(self.track).map(|n| format!("{}. {}", self.track + 1, n)).unwrap_or_else(|| "轨道".into());
+                    egui::ComboBox::from_id_salt("top-track").width(190.0).selected_text(track_label).show_ui(ui, |ui| {
+                        for (i, name) in tracks.iter().enumerate() {
+                            if ui.selectable_value(&mut self.track, i, format!("{}. {}", i + 1, name)).changed() { reload = true; }
+                        }
+                    });
+                });
             }
-        }
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .context("launching browser")?;
+        });
+        reload
     }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open").arg(url).spawn()?;
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open").arg(url).spawn()?;
-    }
-    Ok(())
-}
 
-fn new_id() -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("p{now:x}{n:x}")
-}
-
-fn safe_name(raw: &str) -> String {
-    let base = Path::new(raw)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "score.gp".to_string());
-    let mut out = String::new();
-    for c in base.chars().take(120) {
-        if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-            out.push('_');
-        } else {
-            out.push(c);
-        }
-    }
-    if out.trim().is_empty() { "score.gp".to_string() } else { out }
-}
-
-fn extension_of(name: &str) -> String {
-    Path::new(name).extension().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
-}
-
-fn detect_format(data: &[u8], ext: &str) -> Result<&'static str> {
-    if data.windows(20).any(|w| w == b"FICHIER GUITAR PRO") {
-        anyhow::bail!("旧版 Guitar Pro 二进制格式（.gp3/.gp4/.gp5）目前不在 GP Studio 的读取范围内；请用 GP8 另存为 .gp 或 .gpx");
-    }
-    if data.starts_with(b"PK\x03\x04") && ext == "gp" {
-        return Ok("GP8 .gp");
-    }
-    if ext == "gpx" {
-        return Ok("GPX");
-    }
-    if ext == "gpif" || data.starts_with(b"<?xml") || data.starts_with(b"<GPIF") {
-        return Ok("GPIF");
-    }
-    if ext == "gp" {
-        anyhow::bail!("不是有效的 GP8 .gp 容器（应为 ZIP 包）");
-    }
-    anyhow::bail!("不支持的文件类型 .{ext}；请选择 .gp / .gpx / .gpif")
-}
-
-fn song_meta(data: &[u8]) -> (Option<String>, Option<String>) {
-    let Ok(xml) = gp_gpif::extract_score_xml(data) else { return (None, None); };
-    let Ok(root) = gp_gpif::xml::parse(&xml) else { return (None, None); };
-    let Some(score) = root.child("Score") else { return (None, None); };
-    let text = |name: &str| {
-        score.child(name).and_then(|c| {
-            let t = c.text.trim();
-            if t.is_empty() { None } else { Some(t.to_string()) }
-        })
-    };
-    (text("Title"), text("Artist"))
-}
-
-fn add_path(app: &mut App, path: &Path, owned: bool) -> Result<Project> {
-    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    if data.len() > MAX_UPLOAD {
-        anyhow::bail!("文件过大（{} MB，上限 64 MB）", data.len() / 1024 / 1024);
-    }
-    let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "score.gp".into());
-    let format = detect_format(&data, &extension_of(&name))?;
-    let song = song_meta(&data);
-    let (layout, _model) = gp_render::model::load(path).context("解析乐谱失败")?;
-    let tracks: Vec<String> = layout.tracks.iter().enumerate().map(|(i, t)| {
-        t.name.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| format!("轨道 {}", i + 1))
-    }).collect();
-    if tracks.is_empty() {
-        anyhow::bail!("文件里没有可显示的轨道");
-    }
-    let (html, pages, stops) = render_player(path, &name, 0, 0, Staff::Auto)?;
-    let project = Project {
-        id: new_id(),
-        path: path.to_path_buf(),
-        name: name.clone(),
-        title: song.0.unwrap_or_else(|| Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or(name.clone())),
-        artist: song.1.unwrap_or_default(),
-        format,
-        size: data.len() as u64,
-        tracks,
-        bars: layout.master_bars.len(),
-        pages,
-        stops,
-        owned,
-    };
-    app.cache.insert(cache_key(&project.id, 0, 0, Staff::Auto), Arc::new(html));
-    Ok(project)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Staff { Auto, Tab, Notation }
-
-impl Staff {
-    fn parse(s: &str) -> Staff {
-        match s { "tab" => Staff::Tab, "notation" => Staff::Notation, _ => Staff::Auto }
-    }
-    fn key(self) -> &'static str {
-        match self { Staff::Auto => "auto", Staff::Tab => "tab", Staff::Notation => "notation" }
-    }
-    fn choice(self) -> gp_render::StaffChoice {
-        match self {
-            Staff::Auto => gp_render::StaffChoice::Auto,
-            Staff::Tab => gp_render::StaffChoice::Tab,
-            Staff::Notation => gp_render::StaffChoice::Notation,
-        }
-    }
-}
-
-fn cache_key(id: &str, track: usize, voice: usize, staff: Staff) -> String {
-    format!("{}|{}|{}|{}", id, track, voice, staff.key())
-}
-
-fn render_player(path: &Path, name: &str, track: usize, voice: usize, staff: Staff) -> Result<(String, usize, usize)> {
-    let mut opts = gp_render::RenderOptions::default();
-    opts.stretch = gp_render::PLAYER_DEFAULT_STRETCH;
-    opts.track = track;
-    opts.voice = voice;
-    opts.staff = staff.choice();
-    let task = gp_render::PlayerTask { input: path.to_path_buf(), output: PathBuf::new(), opts };
-    let (html, pages, stops) = gp_render::render_player_html(&task)?;
-    let escaped_path = escape_html(&path.display().to_string());
-    let escaped_label = escape_html(name);
-    let mut html = html.replace(&escaped_path, &escaped_label);
-    if !html.contains("/note-sound.js") {
-        html = html.replace("</body>", "<script src=\"/note-sound.js\"></script>\n</body>");
-    }
-    Ok((html, pages, stops))
-}
-
-fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
-struct Request { method: String, path: String, query: String, body: Vec<u8> }
-
-fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let header_end = loop {
-        if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") { break pos; }
-        if buf.len() > MAX_HEADER { anyhow::bail!("request header too large"); }
-        match stream.read(&mut chunk) {
-            Ok(0) => return Ok(None),
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e) => return Err(e.into()),
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-    let mut lines = head.lines();
-    let first = lines.next().context("missing request line")?;
-    let mut parts = first.split_whitespace();
-    let method = parts.next().unwrap_or("").to_string();
-    let target = parts.next().unwrap_or("/").to_string();
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (target, String::new()),
-    };
-    let mut length = 0usize;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                length = v.trim().parse().unwrap_or(0);
+    fn transport(&mut self, ui: &mut egui::Ui) {
+        let total = self.total();
+        let has_doc = self.current.is_some();
+        ui.horizontal(|ui| {
+            let label = if self.playing { "暂停" } else { "播放" };
+            let play = egui::Button::new(RichText::new(label).size(13.0).strong().color(ACCENT_DARK))
+                .fill(ACCENT)
+                .stroke(Stroke::NONE)
+                .corner_radius(8.0)
+                .min_size(Vec2::new(88.0, 32.0));
+            if ui.add_enabled(has_doc, play).clicked() {
+                if self.playing { self.pause(); } else { self.play(); }
             }
-        }
-    }
-    if length > MAX_UPLOAD { anyhow::bail!("upload too large"); }
-    let mut body = buf[header_end + 4..].to_vec();
-    while body.len() < length {
-        let n = stream.read(&mut chunk)?;
-        if n == 0 { break; }
-        body.extend_from_slice(&chunk[..n]);
-    }
-    body.truncate(length);
-    Ok(Some(Request { method, path, query, body }))
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn query_value(query: &str, key: &str) -> Option<String> {
-    for pair in query.split('&') {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if percent_decode(k) == key { return Some(percent_decode(v)); }
-    }
-    None
-}
-
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16) {
-                out.push(v); i += 3; continue;
+            let back = egui::Button::new(RichText::new("开头").size(11.5).color(TEXT))
+                .fill(Color32::from_rgb(33, 40, 51))
+                .stroke(Stroke::new(1.0, LINE))
+                .corner_radius(8.0)
+                .min_size(Vec2::new(68.0, 32.0));
+            if ui.add_enabled(has_doc, back).clicked() {
+                self.pause();
+                self.seek_to(0.0);
             }
-        }
-        out.push(if b[i] == b'+' { b' ' } else { b[i] });
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
-}
-
-fn send(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], extra: &[(&str, &str)]) -> Result<()> {
-    let reason = match status {
-        200 => "OK", 400 => "Bad Request", 404 => "Not Found", 405 => "Method Not Allowed",
-        413 => "Payload Too Large", 415 => "Unsupported Media Type", 500 => "Internal Server Error", _ => "Error",
-    };
-    let mut head = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n", body.len());
-    for (k, v) in extra { head.push_str(&format!("{k}: {v}\r\n")); }
-    head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()?;
-    Ok(())
-}
-
-fn send_json(stream: &mut TcpStream, status: u16, value: &Value) -> Result<()> {
-    send(stream, status, "application/json; charset=utf-8", value.to_string().as_bytes(), &[])
-}
-
-fn handle_request(mut stream: TcpStream, state: &Shared) -> Result<()> {
-    let Some(req) = read_request(&mut stream)? else { return Ok(()); };
-    let method = req.method.as_str();
-    let path = req.path.as_str();
-
-    if method == "GET" && (path == "/" || path == "/index.html") {
-        return send(&mut stream, 200, "text/html; charset=utf-8", INDEX_HTML.as_bytes(), &[]);
-    }
-    if method == "GET" && path == "/app.css" {
-        return send(&mut stream, 200, "text/css; charset=utf-8", APP_CSS.as_bytes(), &[]);
-    }
-    if method == "GET" && path == "/app.js" {
-        return send(&mut stream, 200, "text/javascript; charset=utf-8", APP_JS.as_bytes(), &[]);
-    }
-    if method == "GET" && path == "/note-sound.js" {
-        return send(&mut stream, 200, "text/javascript; charset=utf-8", NOTE_JS.as_bytes(), &[]);
-    }
-    if method == "GET" && (path == "/icon.svg" || path == "/favicon.ico") {
-        return send(&mut stream, 200, "image/svg+xml", ICON_SVG.as_bytes(), &[]);
-    }
-    if method == "GET" && path == "/health" {
-        return send(&mut stream, 200, "text/plain; charset=utf-8", b"ok", &[]);
-    }
-
-    if method == "GET" && path == "/api/projects" {
-        let app = state.lock().unwrap();
-        let mut list: Vec<Value> = app.projects.values().map(Project::meta).collect();
-        list.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
-        return send_json(&mut stream, 200, &json!({ "projects": list }));
-    }
-
-    if method == "POST" && path == "/api/open" {
-        let name = query_value(&req.query, "name").unwrap_or_else(|| "score.gp".into());
-        let safe = safe_name(&name);
-        let ext = extension_of(&safe);
-        if !matches!(ext.as_str(), "gp" | "gpx" | "gpif") {
-            return send_json(&mut stream, 415, &json!({ "error": format!("不支持 .{ext}；请选择 .gp / .gpx / .gpif") }));
-        }
-        let id = new_id();
-        let dir = state.lock().unwrap().temp_root.join(&id);
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(&safe);
-        std::fs::write(&path, &req.body)?;
-        let mut app = state.lock().unwrap();
-        match add_path(&mut app, &path, true) {
-            Ok(project) => {
-                let meta = project.meta();
-                app.projects.insert(project.id.clone(), project);
-                send_json(&mut stream, 200, &json!({ "project": meta }))
-            }
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                send_json(&mut stream, 400, &json!({ "error": format!("{e:#}") }))
-            }
-        }
-    } else if method == "DELETE" && path.starts_with("/api/project/") {
-        let id = path.trim_start_matches("/api/project/").to_string();
-        let mut app = state.lock().unwrap();
-        match app.projects.remove(&id) {
-            Some(project) => {
-                app.cache.retain(|k, _| !k.starts_with(&format!("{id}|")));
-                if project.owned {
-                    if let Some(dir) = project.path.parent() { let _ = std::fs::remove_dir_all(dir); }
+            ui.label(RichText::new(format!("{} / {}", fmt_time(self.pos), fmt_time(total))).size(11.0).color(MUTED).monospace());
+            let mut p = self.pos;
+            let w = (ui.available_width() - 10.0).max(120.0);
+            ui.spacing_mut().slider_width = w;
+            let resp = ui.add_enabled(has_doc, egui::Slider::new(&mut p, 0.0..=total.max(0.01)).show_value(false));
+            if resp.changed() { self.seek_to(p); }
+        });
+        ui.add_space(1.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("速度").size(10.0).color(MUTED_2));
+            let mut changed_speed = false;
+            egui::ComboBox::from_id_salt("speed").width(68.0).selected_text(format!("{}×", self.speed)).show_ui(ui, |ui| {
+                for v in [0.5f32, 0.75, 1.0, 1.25, 1.5, 2.0] {
+                    if ui.selectable_value(&mut self.speed, v, format!("{v}×")).changed() { changed_speed = true; }
                 }
-                send_json(&mut stream, 200, &json!({ "ok": true }))
-            }
-            None => send_json(&mut stream, 404, &json!({ "error": "项目不存在" })),
+            });
+            if changed_speed { self.reset_scheduling(); }
+            ui.separator();
+            ui.checkbox(&mut self.loop_on, RichText::new("循环").size(11.0).color(TEXT));
+            ui.checkbox(&mut self.follow, RichText::new("跟随").size(11.0).color(TEXT));
+            ui.checkbox(&mut self.metro, RichText::new("节拍器").size(11.0).color(TEXT));
+            ui.checkbox(&mut self.sound, RichText::new("声音").size(11.0).color(TEXT));
+            ui.label(RichText::new("音量").size(10.0).color(MUTED_2));
+            ui.add(egui::Slider::new(&mut self.volume, 0.0..=1.0).show_value(false));
+            ui.separator();
+            ui.label(RichText::new("节拍细分").size(10.0).color(MUTED_2));
+            let old_subdiv = self.subdiv;
+            egui::ComboBox::from_id_salt("subdiv").width(68.0).selected_text(match self.subdiv { 1 => "每拍", 2 => "八分", 3 => "三连", _ => "十六分" }).show_ui(ui, |ui| {
+                for (v, label) in [(1u32, "每拍"), (2, "八分"), (3, "三连"), (4, "十六分")] {
+                    ui.selectable_value(&mut self.subdiv, v, label);
+                }
+            });
+            if old_subdiv != self.subdiv { self.rebuild_clicks(); self.reset_scheduling(); }
+            ui.separator();
+            ui.label(RichText::new("缩放").size(10.0).color(MUTED_2));
+            let labels = ["适应宽度", "50%", "75%", "100%", "125%", "150%", "200%"];
+            let vals = [0.0f32, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+            let text = self.zoom_label();
+            egui::ComboBox::from_id_salt("zoom").width(82.0).selected_text(text).show_ui(ui, |ui| {
+                for (label, v) in labels.iter().zip(vals.iter()) {
+                    ui.selectable_value(&mut self.zoom, *v, *label);
+                }
+            });
+        });
+    }
+
+    fn zoom_label(&self) -> &'static str {
+        match self.zoom {
+            0.0 => "适应宽度",
+            0.5 => "50%",
+            0.75 => "75%",
+            1.0 => "100%",
+            1.25 => "125%",
+            1.5 => "150%",
+            2.0 => "200%",
+            _ => "自定义",
         }
-    } else if method == "GET" && path.starts_with("/api/project/") {
-        let id = path.trim_start_matches("/api/project/");
-        let app = state.lock().unwrap();
-        match app.projects.get(id) {
-            Some(p) => send_json(&mut stream, 200, &json!({ "project": p.meta() })),
-            None => send_json(&mut stream, 404, &json!({ "error": "项目不存在" })),
+    }
+
+    fn welcome(&mut self, ui: &mut egui::Ui) {
+        ui.with_layout(Layout::top_down(Align::Center), |ui| {
+            ui.add_space((ui.available_height() * 0.14).max(20.0));
+            Frame::NONE
+                .fill(Color32::from_rgb(23, 28, 36))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(45, 54, 68)))
+                .corner_radius(16.0)
+                .inner_margin(Margin::symmetric(32, 28))
+                .show(ui, |ui| {
+                    ui.set_width(560.0);
+                    ui.label(RichText::new("LOCAL FIRST").size(9.5).strong().color(ACCENT));
+                    ui.add_space(5.0);
+                    ui.label(RichText::new("把乐谱放进来，开始跟弹。").size(23.0).strong().color(TEXT));
+                    ui.add_space(7.0);
+                    ui.label(RichText::new("GP Studio 用独立 Rust 读取器解析 GPIF 容器，原生窗口渲染页面、走针、合成音符与节拍器。文件只在这台电脑上处理。").size(12.0).color(MUTED));
+                    ui.add_space(18.0);
+                    let drop = egui::Button::new(RichText::new("+  拖入或打开 .gp / .gpx / .gpif").size(14.0).strong().color(ACCENT))
+                        .fill(Color32::from_rgb(20, 25, 34))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(67, 76, 92)))
+                        .corner_radius(12.0)
+                        .min_size(Vec2::new(560.0, 88.0));
+                    if ui.add(drop).clicked() { self.open_dialog(ui.ctx()); }
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("GP8 .gp     ·     GPX     ·     裸 GPIF").size(10.5).color(MUTED_2));
+                });
+        });
+    }
+
+    fn stage(&mut self, ui: &mut egui::Ui) {
+        if self.current.is_none() {
+            self.welcome(ui);
+            return;
         }
-    } else if method == "GET" && path.starts_with("/raw/") {
-        let id = path.trim_start_matches("/raw/");
-        let app = state.lock().unwrap();
-        match app.projects.get(id) {
-            Some(p) => {
-                let data = std::fs::read(&p.path)?;
-                send(&mut stream, 200, "application/octet-stream", &data, &[("Content-Disposition", "attachment")])
+        let Some(doc) = &self.current else { return; };
+        let pages: Vec<(TextureId, f32, f32)> = doc.pages.iter().map(|p| (p.texture.id(), p.width_mm, p.height_mm)).collect();
+        let timeline = doc.timeline.clone();
+        let total_pages = pages.len();
+        let avail_w = ui.available_width();
+        let fit = ((avail_w - 86.0) / (pages.first().map(|p| p.1).unwrap_or(210.0) * PX_PER_MM)).clamp(0.35, 1.9);
+        let zoom = if self.zoom <= 0.0 { fit } else { self.zoom };
+        let current_idx = timeline.index_at(self.pos);
+        let current_stop = timeline.stops.get(current_idx);
+        let follow_key = if self.follow && self.playing { current_stop.map(|s| (s.page, s.system)) } else { None };
+        let scroll_key = if follow_key.is_some() && follow_key != self.follow_key { self.follow_key = follow_key; follow_key } else { None };
+
+        let mut seek_request: Option<f64> = None;
+        egui::ScrollArea::both().id_salt("score-stage").auto_shrink([false, false]).show(ui, |ui| {
+            ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                ui.add_space(18.0);
+                for (idx, (tex, wmm, hmm)) in pages.iter().enumerate() {
+                    let w = *wmm * PX_PER_MM * zoom;
+                    let h = *hmm * PX_PER_MM * zoom;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
+                    let painter = ui.painter();
+                    painter.rect_filled(rect.translate(Vec2::new(0.0, 5.0)).expand(4.0), 6.0, Color32::from_black_alpha(95));
+                    painter.rect_filled(rect.expand(1.0), 3.0, Color32::from_white_alpha(15));
+                    painter.image(*tex, rect, Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    painter.text(rect.left_top() + Vec2::new(10.0, 7.0), Align2::LEFT_TOP, format!("{} / {}", idx + 1, total_pages), FontId::proportional(10.0), Color32::from_gray(130));
+
+                    if let Some(stop) = current_stop {
+                        if stop.page == idx {
+                            let sx = if stop.center { (stop.x_mm + stop.x_end_mm) * 0.5 } else { stop.x_mm };
+                            let x = rect.left() + (sx as f32 / *wmm) * w;
+                            let x1 = rect.left() + (stop.x_mm as f32 / *wmm) * w;
+                            let x2 = rect.left() + (stop.x_end_mm as f32 / *wmm) * w;
+                            let y1 = rect.top() + (stop.y_top_mm as f32 / *hmm) * h;
+                            let y2 = rect.top() + (stop.y_bottom_mm as f32 / *hmm) * h;
+                            painter.rect_filled(Rect::from_min_max(Pos2::new(x1, y1), Pos2::new(x2, y2)), 0.0, Color32::from_rgba_unmultiplied(255, 196, 92, 34));
+                            painter.line_segment([Pos2::new(x, y1), Pos2::new(x, y2)], Stroke::new(1.8, RED));
+                            painter.circle_filled(Pos2::new(x, y1), 3.2, RED);
+                            if scroll_key == Some((stop.page, stop.system)) {
+                                ui.scroll_to_rect(Rect::from_min_max(Pos2::new(rect.left(), y1 - 12.0), Pos2::new(rect.right(), y2 + 12.0)), Some(Align::Center));
+                            }
+                        }
+                    }
+                    if resp.clicked() {
+                        if let Some(pointer) = resp.interact_pointer_pos() {
+                            let mm_x = ((pointer.x - rect.left()) / w) as f64 * *wmm as f64;
+                            let mm_y = ((pointer.y - rect.top()) / h) as f64 * *hmm as f64;
+                            let mut best: Option<(f64, f64)> = None;
+                            for s in &timeline.stops {
+                                if s.page != idx { continue; }
+                                let dx = s.x_mm - mm_x;
+                                let dy = (s.y_top_mm + s.y_bottom_mm) * 0.5 - mm_y;
+                                let d = dx * dx + dy * dy * 4.0;
+                                if best.map(|(bd, _)| d < bd).unwrap_or(true) { best = Some((d, s.t_sec)); }
+                            }
+                            if let Some((_, t)) = best { seek_request = Some(t); }
+                        }
+                    }
+                    ui.add_space(20.0);
+                }
+            });
+        });
+        if let Some(t) = seek_request { self.seek_to(t); }
+        let _ = current_idx;
+    }
+
+    fn statusbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if let Some(doc) = &self.current {
+                ui.label(RichText::new(format!("{}  ·  {} 小节  ·  {} 轨  ·  {} 个播放拍位", doc.info.format, doc.info.bars, doc.info.tracks.len(), doc.timeline.stops.len())).size(9.5).color(MUTED_2));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(&self.audio.status).size(9.5).color(if self.audio.running { Color32::from_rgb(107, 214, 160) } else { ACCENT }));
+                });
+            } else {
+                ui.label(RichText::new("GP Studio · native Rust · eframe / resvg / cpal").size(9.5).color(MUTED_2));
             }
-            None => send_json(&mut stream, 404, &json!({ "error": "项目不存在" })),
+        });
+    }
+
+    fn popup(&mut self, ctx: &egui::Context) {
+        if self.about {
+            let mut open = true;
+            egui::Window::new("关于 GP Studio").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(RichText::new("GP Studio").size(20.0).strong().color(ACCENT));
+                ui.add_space(4.0);
+                ui.label(RichText::new("本地优先的 Guitar Pro 乐谱阅读与跟弹工具。").color(TEXT));
+                ui.add_space(8.0);
+                ui.label(RichText::new("界面：eframe / egui（原生 Rust 窗口）\n乐谱：第一方 Rust GPIF/布局/SVG 渲染器 + resvg\n音频：cpal 软件合成音符与节拍器\n文件：.gp (ZIP+GPIF)、.gpx (BCFZ/BCFS+GPIF)、裸 .gpif").size(11.5).color(MUTED));
+                ui.add_space(8.0);
+                ui.label(RichText::new("旧版 .gp3/.gp4/.gp5 二进制尚未接入完整读取器。").size(10.5).color(MUTED_2));
+                ui.add_space(8.0);
+                ui.label(RichText::new("MIT License · 2026 HyperF004").size(10.0).color(MUTED_2));
+            });
+            if !open { self.about = false; }
         }
-    } else if method == "GET" && path.starts_with("/view/") {
-        let id = path.trim_start_matches("/view/").split('/').next().unwrap_or("").to_string();
-        let track = query_value(&req.query, "track").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-        let voice = query_value(&req.query, "voice").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-        let staff = Staff::parse(&query_value(&req.query, "staff").unwrap_or_else(|| "auto".into()));
-        let (path_in, name, key) = {
-            let app = state.lock().unwrap();
-            let Some(p) = app.projects.get(&id) else {
-                return send_json(&mut stream, 404, &json!({ "error": "项目不存在" }));
-            };
-            if track >= p.tracks.len() || voice > 3 {
-                return send_json(&mut stream, 400, &json!({ "error": "轨道或声部超出范围" }));
+        if let Some(err) = self.error.clone() {
+            let mut open = true;
+            egui::Window::new("打不开这份乐谱").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(RichText::new(err).color(MUTED));
+                ui.add_space(10.0);
+                if ui.button("返回").clicked() { self.error = None; }
+            });
+            if !open { self.error = None; }
+        }
+        if let Some((text, at)) = &self.notice {
+            if at.elapsed() < Duration::from_secs(3) {
+                egui::Area::new(egui::Id::unique("gpstudio-toast")).anchor(Align2::CENTER_BOTTOM, [0.0, -46.0]).show(ctx, |ui| {
+                    Frame::NONE.fill(Color32::from_rgb(38, 46, 59)).stroke(Stroke::new(1.0, Color32::from_rgb(64, 78, 99))).corner_radius(9.0).inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
+                        ui.label(RichText::new(text).size(11.5).color(TEXT));
+                    });
+                });
+                ctx.request_repaint_after(Duration::from_millis(100));
             }
-            (p.path.clone(), p.name.clone(), cache_key(&id, track, voice, staff))
-        };
-        let cached = { state.lock().unwrap().cache.get(&key).cloned() };
-        let html = match cached {
-            Some(h) => h,
-            None => {
-                let (html, _pages, _stops) = render_player(&path_in, &name, track, voice, staff)
-                    .with_context(|| format!("渲染轨道 {} 声部 {}", track + 1, voice + 1))?;
-                let html = Arc::new(html);
-                state.lock().unwrap().cache.insert(key, Arc::clone(&html));
-                html
-            }
-        };
-        send(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes(), &[("X-Frame-Options", "SAMEORIGIN")])
-    } else {
-        send_json(&mut stream, 404, &json!({ "error": "not found" }))
+        }
+    }
+}
+
+impl eframe::App for GpStudio {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.handle_keys(&ctx);
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if let Some(path) = dropped.first() {
+            self.open_path(&ctx, path);
+        }
+        self.advance_playback(&ctx);
+
+        egui::Panel::left("sidebar").exact_size(248.0).resizable(false).frame(Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(14, 12))).show(ui, |ui| {
+            self.sidebar(ui);
+        });
+
+        let mut reload = false;
+        egui::Panel::top("topbar").frame(Frame::NONE.fill(Color32::from_rgb(18, 21, 27)).inner_margin(Margin::symmetric(18, 9))).show(ui, |ui| {
+            reload = self.topbar(ui);
+        });
+        egui::Panel::top("transport").frame(Frame::NONE.fill(Color32::from_rgb(22, 26, 33)).inner_margin(Margin::symmetric(18, 8))).show(ui, |ui| {
+            self.transport(ui);
+        });
+        egui::Panel::bottom("status").frame(Frame::NONE.fill(Color32::from_rgb(16, 19, 25)).inner_margin(Margin::symmetric(14, 5))).show(ui, |ui| {
+            self.statusbar(ui);
+        });
+        egui::CentralPanel::default().frame(Frame::NONE.fill(Color32::from_rgb(11, 13, 17)).inner_margin(Margin::same(0))).show(ui, |ui| {
+            self.stage(ui);
+        });
+        if reload { self.reload_current(&ctx); }
+        self.popup(&ctx);
     }
 }

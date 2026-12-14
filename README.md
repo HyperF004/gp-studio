@@ -1,91 +1,80 @@
 # GP Studio
 
-A local-first Guitar Pro score reader and practice player.
+A native, local-first Guitar Pro score reader and practice player written in Rust.
 
-GP Studio opens GP8 containers, renders every page as SVG, and plays a silent
-playhead with an optional WebAudio metronome. The score engine is the first-party
-Rust GPIF reader/renderer from this project — no Guitar Pro DLL, no Python, no
-cloud service.
+GP Studio opens GP8 containers, lays out and rasterises every page, then plays a
+follow-along playhead with synthesized note audio and a metronome. The whole
+application is one native desktop process: **no HTTP server, no port, no browser
+iframe, no WebView, no WebAudio**.
 
 ![GP Studio](docs/screenshot.png)
 
 ## Features
 
-- **Open real GP files** — GP8 <code>.gp</code> (ZIP + GPIF), <code>.gpx</code> (BCFZ/BCFS + GPIF), bare <code>.gpif</code>; drag and drop or Ctrl+O.
-- **Full score view** — every page, every system, bars, TAB and five-line notation.
-- **Track / voice / staff selection** — pick a track, voice 1–2, and automatic, TAB or notation display.
-- **Follow-along player** — playhead, beat highlight, seek by clicking the score, keyboard shortcuts.
-- **Synthesized note playback** — every note gets a short WebAudio pluck (triangle + saw body, low-pass decay), with a 声音 switch and shared volume slider. No samples and no Guitar Pro RSE.
-- **Practice tools** — speed 0.5–2×, loop, follow-scroll, page zoom, independent metronome with subdivisions.
-- **File library** — the local server keeps opened projects for the session; the sidebar restores live projects after a page refresh.
-- **Private by construction** — the server binds 127.0.0.1 only; no telemetry, no network calls, no uploads.
-- **App window** — launches Edge/Chrome in app mode for a standalone window; falls back to the default browser.
+- **Native desktop window** - eframe / egui opens a real application window with custom-drawn controls.
+- **Open real GP files** - GP8 `.gp` (ZIP + GPIF), `.gpx` (BCFZ/BCFS + GPIF), bare `.gpif`; button, Ctrl+O or drag-and-drop.
+- **Full score view** - every page and system; TAB and five-line notation; zoom from fit-width to 200%.
+- **Track / voice / staff selection** - pick a track, voice 1-2, and automatic, TAB or notation display.
+- **Synthesized note playback** - cpal pushes a compact WebAudio-free pluck (triangle + saw, decay envelope) to the default output device. The 声音 switch and volume slider are in the transport bar.
+- **Independent metronome** - synthesized click with accent, subdivisions and volume; separate from notes.
+- **Practice tools** - speed 0.5-2x, loop, follow-scroll, click the score to seek, keyboard Space / arrows / Home / End.
+- **File library** - recent projects with title, format and bar count, persisted locally under `%LOCALAPPDATA%\GPStudio`.
+- **Private by construction** - no network code in the app; no telemetry; no uploads.
 
 ## Run
 
-Requirements: a current stable Rust toolchain. Build once:
+Requirements: Windows 10/11 and a current stable Rust toolchain.
 
 ~~~powershell
 cargo build --release
-~~~
-
-Then either double-click <code>target\release\gp-studio.exe</code>, or pass a file:
-
-~~~powershell
 .\target\release\gp-studio.exe "D:\scores\song.gp"
 ~~~
 
-GP Studio starts a local server on 127.0.0.1 (port 7810, next free port if busy)
-and opens a Chromium app window (Edge or Chrome; no tabs, no address bar).
-If neither is installed it falls back to the default browser. Useful flags:
+Double-click the executable to start with an empty library, or pass a score to
+open it immediately. `gp-studio.exe --help` prints usage.
 
-~~~text
---port N        start at a specific port
---no-browser    do not launch a browser
---help          show usage
-~~~
-
-The UI is also served at <http://127.0.0.1:7810/> while the process runs.
+> GNU toolchain note: on Windows the `x86_64-pc-windows-gnu` target needs the
+> MinGW `dlltool.exe` and `as.exe` on `PATH` for the `windows-*` dependencies.
+> MSVC is the default and needs no extra setup beyond Rust + MSVC build tools.
 
 ## Format support
 
 | Format | Read | Render | Play | Notes |
 |---|---|---|---|---|
-| GP8 <code>.gp</code> | yes | yes | yes | ZIP container with GPIF XML |
-| <code>.gpx</code> | yes | yes | yes | BCFZ compressed BCFS container |
-| bare <code>.gpif</code> | yes | yes | yes | XML score document |
+| GP8 `.gp` | yes | yes | yes | ZIP container with GPIF XML |
+| `.gpx` | yes | yes | yes | BCFZ compressed BCFS container |
+| bare `.gpif` | yes | yes | yes | XML score document |
 | GP3/GP4/GP5 binary | partial | no | no | first-party header/partial decoders only; no full score model yet |
 
-Legacy binary files are rejected with a clear message. GP Studio does **not**
-use PyGuitarPro or any third-party GP parser.
+Legacy binary files are rejected with a clear message. GP Studio does not use
+PyGuitarPro or any third-party GP parser.
 
 ## Architecture
 
 ~~~text
 crates/
   gp-container/   .gp ZIP and .gpx BCFZ/BCFS container readers
-  gp-gpif/        GPIF XML model, properties and writer helpers
+  gp-gpif/        GPIF XML model and score metadata
   gp-layout/      horizontal/vertical page layout
-  gp-render/      note engraving, SVG, timeline, single-file player
-  gp-cli/         developer CLI (gp inspect / render / player / serve)
-  gp-studio/      local HTTP server + project library + embedded web UI
-web/              dependency-free HTML/CSS/JS application shell
+  gp-render/      note engraving, SVG, timeline and pitch extraction
+  gp-studio/      native desktop application
+    src/main.rs   eframe/egui window, file library, transport, playhead
+    src/score.rs  GPIF load, SVG pages, resvg rasterisation, page textures
+    src/audio.rs  cpal output, additive pluck voices, click synth, mixer
 ~~~
 
-The browser uploads a score to the local server. The server validates it with
-the Rust reader, renders the selected track/voice/staff to SVG, and returns a
-self-contained player page inside an iframe. The application shell owns the
-file library, metadata and view selectors.
+### Why no port?
 
-### HTTP API
+The first prototype used a Rust HTTP server plus a browser app window. That was a
+scaffold, not the final architecture. The current app uses:
 
-| Route | Purpose |
-|---|---|
-| <code>GET /api/projects</code> | projects currently held by the server |
-| <code>POST /api/open?name=FILE</code> | upload a score, return metadata |
-| <code>GET /view/ID?track=T&voice=V&staff=S</code> | generated player HTML |
-| <code>GET /raw/ID</code> | download the original file |
-| <code>DELETE /api/project/ID</code> | remove project and temporary files |
+- **eframe/egui** for the window and all controls;
+- **resvg + tiny-skia** to rasterise the existing Rust SVG pages straight to textures;
+- **cpal** for PCM output;
+- **rfd** for the native file picker.
+
+There is no listener and no browser process: check with Task Manager or
+`Get-NetTCPConnection -OwningProcess <pid>`.
 
 ## Tests
 
@@ -93,9 +82,9 @@ file library, metadata and view selectors.
 cargo test --workspace
 ~~~
 
-The app smoke test opens the bundled synthetic <code>Empty.gp</code> and
-<code>Empty.gpx</code> fixtures through the real reader and builds the player.
+The suite covers the engine crates, GP8/GPX smoke loading, the native mixer,
+note duration/release and queue clearing.
 
 ## License
 
-MIT. See <code>LICENSE</code>.
+MIT. See `LICENSE`.
