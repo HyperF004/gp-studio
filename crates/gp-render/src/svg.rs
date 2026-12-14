@@ -172,6 +172,16 @@ fn emit(s: &mut String, item: &Item) {
                     data_attr(data),
                     escape(text)
                 ));
+            } else if *class == "technique" {
+                s.push_str(&format!(
+                    "    <text class=\"technique\" x=\"{:.4}\" y=\"{:.4}\" font-family=\"Arial, Helvetica, sans-serif\" font-size=\"{:.4}\" font-weight=\"700\" font-style=\"italic\" text-anchor=\"{}\" fill=\"#000\"{}>{}</text>\n",
+                    x * PX_PER_MM,
+                    y * PX_PER_MM,
+                    size_mm * PX_PER_MM,
+                    anchor,
+                    data_attr(data),
+                    escape(text)
+                ));
             } else {
                 s.push_str(&format!(
                     "    <text class=\"{}\" x=\"{:.4}\" y=\"{:.4}\" font-family=\"serif\" font-size=\"{:.4}\" text-anchor=\"{}\"{}>{}</text>\n",

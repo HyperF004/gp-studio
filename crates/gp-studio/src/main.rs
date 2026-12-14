@@ -516,6 +516,10 @@ impl GpStudio {
         let speed = self.speed.max(0.1) as f64;
         let horizon = self.pos + 0.10 * speed;
         let any_solo = self.mix.iter().any(|t| t.solo);
+        let mut batch: Vec<audio::MidiBatchEvent> = Vec::new();
+        let push = |batch: &mut Vec<audio::MidiBatchEvent>, ch: i32, command: i32, data1: i32, data2: i32, delay: f32| {
+            batch.push(audio::MidiBatchEvent { channel: ch, command, data1, data2, delay_secs: delay });
+        };
         for (ti, track) in self.mix.iter().enumerate() {
             if self.next_note.len() <= ti { continue; }
             let next = &mut self.next_note[ti];
@@ -535,26 +539,30 @@ impl GpStudio {
                     100
                 };
                 for midi in &note.pitches {
-                    self.audio.midi_delayed(ch, 0x90, *midi, velocity, delay);
-                    self.audio.midi_delayed(ch, 0x80, *midi, 0, delay + dur);
+                    push(&mut batch, ch, 0x90, *midi, velocity, delay);
+                    push(&mut batch, ch, 0x80, *midi, 0, delay + dur);
                 }
             }
         }
-        if !self.metro {
+        if self.metro {
+            while self.next_click < self.clicks.len() && self.clicks[self.next_click].0 <= horizon {
+                let (t, kind) = self.clicks[self.next_click];
+                self.next_click += 1;
+                let delay = ((t - self.pos) / speed).max(0.0) as f32;
+                // GM percussion: hi wood block for accents, low wood block for
+                // beats and a side stick for subdivisions.
+                let note = match kind { 0 => 76, 1 => 77, _ => 37 };
+                let velocity = match kind { 0 => 118, 1 => 94, _ => 58 };
+                push(&mut batch, 9, 0x90, note, velocity, delay);
+                push(&mut batch, 9, 0x80, note, 0, delay + 0.06);
+            }
+        } else {
             while self.next_click < self.clicks.len() && self.clicks[self.next_click].0 <= horizon { self.next_click += 1; }
-            return;
         }
-        while self.next_click < self.clicks.len() && self.clicks[self.next_click].0 <= horizon {
-            let (t, kind) = self.clicks[self.next_click];
-            self.next_click += 1;
-            let delay = ((t - self.pos) / speed).max(0.0) as f32;
-            // GM percussion: hi wood block for accents, low wood block for
-            // beats and a side stick for subdivisions.
-            let note = match kind { 0 => 76, 1 => 77, _ => 37 };
-            let velocity = match kind { 0 => 118, 1 => 94, _ => 58 };
-            self.audio.midi_delayed(9, 0x90, note, velocity, delay);
-            self.audio.midi_delayed(9, 0x80, note, 0, delay + 0.06);
-        }
+        // One lock, one sort per UI frame instead of two locks per pitch. This
+        // keeps the cpal callback from waiting behind a storm of small batches
+        // while a chord is strummed.
+        self.audio.midi_batch(&batch);
     }
 
     fn toast(&mut self, text: impl Into<String>) {

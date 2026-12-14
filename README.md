@@ -16,6 +16,8 @@ WebView, no WebAudio**.
 - **Full score view** - every page and system; TAB and five-line notation; zoom from fit-width to 200%.
 - **Guitar Pro-style track system** - every track is played at once with its own instrument, mute, solo, volume and pan; click a track name to switch the score page while the mix keeps playing.
 - **Sampled instruments** - RustySynth + GeneralUser GS SoundFont with **62 grouped General MIDI instruments**: guitars, basses, keys and organ, strings and voices, brass and winds, synth and world. Every track has its own instrument dropdown; the score's declared GM program is used when known and drums are mapped to GM channel 10.
+- **Technique-aware playback** - tied notes are merged into one sustaining note across beats, bars and repeats (no early note-off); Let Ring sustains until the next note on the same string or the bar end. The MIDI engine allows up to 256 voices and receives events in one batch per frame so dense strumming does not drop notes.
+- **Technique notation** - hammer-on (`H`), pull-off (`P`) and tapping (`T`) marks are drawn beside the notes on both TAB and standard notation, generated from GPIF `HopoOrigin`/`HopoDestination`/`Tapped` fields.
 - **Independent metronome** - GM wood-block clicks with accent, subdivisions and master volume; separate from the track mix.
 - **Practice tools** - speed 0.5-2x, loop, follow-scroll, click the score to seek, keyboard Space / arrows / Home / End.
 - **File library** - recent projects with title, format and bar count, persisted locally under `%LOCALAPPDATA%\GPStudio`.
@@ -105,8 +107,9 @@ cargo test --workspace
 ~~~
 
 The suite covers the engine crates, GP8/GPX smoke loading, embedded SoundFont
-parsing and guitar preset presence, the queued MIDI-to-PCM render path, and
-delayed MIDI message ordering.
+parsing and guitar preset presence, the queued MIDI-to-PCM render path,
+delayed MIDI message ordering, and H/P/T/Let Ring parsing with direction
+resolution.
 
 ## License
 

@@ -17,6 +17,18 @@ use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 /// assets/GeneralUser-GS-LICENSE.txt for its free software redistribution terms.
 const SOUNDFONT_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/GeneralUser-GS.sf2"));
 
+/// One MIDI message to be applied after a delay (seconds). Batches let the
+/// transport hand a whole frame's worth of notes to the audio thread under a
+/// single lock instead of locking once per event.
+#[derive(Clone, Copy, Debug)]
+pub struct MidiBatchEvent {
+    pub channel: i32,
+    pub command: i32,
+    pub data1: i32,
+    pub data2: i32,
+    pub delay_secs: f32,
+}
+
 pub struct AudioEngine {
     state: Arc<Mutex<AudioState>>,
     _stream: Option<Stream>,
@@ -53,9 +65,12 @@ impl AudioEngine {
         self.with_state(|s| s.schedule_midi(0.0, channel, command, data1, data2));
     }
 
-    /// Apply a MIDI message after a wall-clock delay (seconds).
-    pub fn midi_delayed(&self, channel: i32, command: i32, data1: i32, data2: i32, delay_secs: f32) {
-        self.with_state(|s| s.schedule_midi(delay_secs, channel, command, data1, data2));
+    /// Queue many MIDI events in one lock. The queue is sorted once, keeping the
+    /// original order for events on the same frame (so an old note-off still
+    /// precedes the next attack on the same pitch).
+    pub fn midi_batch(&self, events: &[MidiBatchEvent]) {
+        if events.is_empty() { return; }
+        self.with_state(|s| s.schedule_batch(events));
     }
 
     pub fn set_master_volume(&self, volume: f32) {
@@ -132,7 +147,12 @@ impl AudioState {
     fn new(sample_rate: u32) -> Result<Self, String> {
         let mut cursor = Cursor::new(SOUNDFONT_BYTES);
         let sound_font = SoundFont::new(&mut cursor).map_err(|e| format!("加载 GeneralUser GS 失败：{e}"))?;
-        let settings = SynthesizerSettings::new(sample_rate as i32);
+        let mut settings = SynthesizerSettings::new(sample_rate as i32);
+        // Dense strummed chords, long tied notes and a five-piece drum kit can
+        // easily hold more than the default 64 voices per note (layered presets
+        // use several voices each). Raising the cap stops RustySynth stealing
+        // still-sounding notes in the middle of a strum.
+        settings.maximum_polyphony = 256;
         let synth = Synthesizer::new(&Arc::new(sound_font), &settings)
             .map_err(|e| format!("初始化 MIDI 合成器失败：{e}"))?;
         let mut state = Self::empty();
@@ -149,6 +169,17 @@ impl AudioState {
         self.queue.push(TimedMidi { frames, channel, command, data1, data2 });
         // A score normally schedules events in increasing delay order. Keep the
         // invariant explicit so note-offs, clicks and track resyncs interleave correctly.
+        self.queue.sort_by_key(|e| e.frames);
+    }
+
+    fn schedule_batch(&mut self, events: &[MidiBatchEvent]) {
+        if self.synth.is_none() { return; }
+        let sr = self.sample_rate as f32;
+        self.queue.reserve(events.len());
+        for e in events {
+            let frames = (e.delay_secs.max(0.0) * sr).round() as u32;
+            self.queue.push(TimedMidi { frames, channel: e.channel, command: e.command, data1: e.data1, data2: e.data2 });
+        }
         self.queue.sort_by_key(|e| e.frames);
     }
 

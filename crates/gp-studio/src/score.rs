@@ -58,6 +58,13 @@ pub struct TrackNote {
     pub pitches: Vec<i32>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PitchEvent {
+    start: f64,
+    dur: f64,
+    pitch: i32,
+}
+
 #[derive(Clone, Debug)]
 pub struct TrackAudio {
     pub notes: Vec<TrackNote>,
@@ -295,40 +302,101 @@ fn build_track_audio(
                 }
             }
         }
-        let mut notes: Vec<TrackNote> = Vec::new();
+        // Extract one event per pitch. Ties are merged into the originating
+        // event's duration (across beats, bars, and unrolled repeats), so a
+        // tied note really sustains until the final tied destination ends.
+        let mut pitch_notes: Vec<PitchEvent> = Vec::new();
+        // One active tie map per voice index, persistent across performed bars.
+        let mut ties: Vec<std::collections::HashMap<i32, usize>> = Vec::new();
         for (instance, step) in timeline.order.iter().enumerate() {
             let Some(clock) = timeline.bars.get(instance) else { continue; };
             if !(clock.bpm > 0.0) { continue; }
             let Some(mb) = model.master_bars.get(step.mb) else { continue; };
             let Some(bar_id) = mb.bar_ids.get(slot) else { continue; };
             let Some(bar) = model.bars.get(bar_id) else { continue; };
-            for voice in &bar.voices {
-                let mut onset = 0.0f64;
+            if ties.len() < bar.voices.len() {
+                ties.resize(bar.voices.len(), std::collections::HashMap::new());
+            }
+            for (vi, voice) in bar.voices.iter().enumerate() {
+                // Beat offsets in seconds relative to the start of this bar.
+                let mut offsets: Vec<f64> = Vec::with_capacity(voice.len());
+                let mut relative = 0.0f64;
                 for beat in voice {
-                    let quarters = beat.duration.to_f64();
-                    let dur_sec = quarters * 60.0 / clock.bpm;
-                    if !beat.rest && dur_sec > 0.0 {
-                        let mut pitches: Vec<i32> = beat
-                            .notes
-                            .iter()
-                            .filter(|n| !n.tie_destination && !n.ghost)
-                            .filter_map(|n| note_sounding_midi(n, &tuning, transposition, drum))
+                    offsets.push(relative);
+                    relative += beat.duration.to_f64() * 60.0 / clock.bpm;
+                }
+                let bar_end = clock.start_sec + relative;
+                for (bi, beat) in voice.iter().enumerate() {
+                    let dur_sec = beat.duration.to_f64() * 60.0 / clock.bpm;
+                    if beat.rest || dur_sec <= 0.0 {
+                        continue;
+                    }
+                    let beat_start = clock.start_sec + offsets[bi];
+                    for n in &beat.notes {
+                        if n.ghost {
+                            continue;
+                        }
+                        let Some(pitch) = note_sounding_midi(n, &tuning, transposition, drum)
                             .filter(|m| (0..=127).contains(m))
-                            .collect();
-                        pitches.sort_unstable();
-                        pitches.dedup();
-                        if !pitches.is_empty() {
-                            notes.push(TrackNote {
-                                start: clock.start_sec + onset * 60.0 / clock.bpm,
-                                dur: dur_sec,
-                                pitches,
-                            });
+                        else {
+                            continue;
+                        };
+                        if n.tie_destination {
+                            // Continue an already sounding note: no second attack.
+                            if let Some(&idx) = ties[vi].get(&pitch) {
+                                let end = beat_start + dur_sec;
+                                let sounding_until = pitch_notes[idx].start + pitch_notes[idx].dur;
+                                if end > sounding_until {
+                                    pitch_notes[idx].dur = end - pitch_notes[idx].start;
+                                }
+                                if !n.tie_origin {
+                                    ties[vi].remove(&pitch);
+                                }
+                                continue;
+                            }
+                            // Orphan destination (missing origin): play as a normal note.
+                        }
+                        let mut dur = dur_sec;
+                        // Guitar Pro's Let Ring: keep the note sounding until the
+                        // next note on the same string in this voice, or the bar end.
+                        if n.let_ring && !drum {
+                            let mut ring_end = bar_end;
+                            'ring: for bj in (bi + 1)..voice.len() {
+                                for future in &voice[bj].notes {
+                                    if future.string == n.string && !future.ghost {
+                                        ring_end = clock.start_sec + offsets[bj];
+                                        break 'ring;
+                                    }
+                                }
+                            }
+                            if ring_end > beat_start + dur {
+                                dur = ring_end - beat_start;
+                            }
+                        }
+                        let idx = pitch_notes.len();
+                        pitch_notes.push(PitchEvent { start: beat_start, dur, pitch });
+                        if n.tie_origin {
+                            ties[vi].insert(pitch, idx);
+                        } else {
+                            ties[vi].remove(&pitch);
                         }
                     }
-                    onset += quarters;
                 }
             }
         }
+        // Re-group simultaneous pitches with the same lifetime into chord events.
+        let mut grouped: std::collections::BTreeMap<(u64, u64), Vec<i32>> = std::collections::BTreeMap::new();
+        for e in pitch_notes {
+            grouped.entry((e.start.to_bits(), e.dur.to_bits())).or_default().push(e.pitch);
+        }
+        let mut notes: Vec<TrackNote> = grouped
+            .into_iter()
+            .map(|((start_bits, dur_bits), mut pitches)| {
+                pitches.sort_unstable();
+                pitches.dedup();
+                TrackNote { start: f64::from_bits(start_bits), dur: f64::from_bits(dur_bits), pitches }
+            })
+            .collect();
         notes.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
         let instrument = if drum { "Drum Kit".to_string() } else { instrument_label(program).to_string() };
         result.push(TrackAudio { notes, program, drum, instrument });

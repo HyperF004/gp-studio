@@ -47,6 +47,16 @@ pub struct NoteModel {
     pub tie_destination: bool,
     /// Ghost / Dead (x notehead).
     pub ghost: bool,
+    /// Start of a hammer-on / pull-off pair (GPIF HopoOrigin).
+    pub hopo_origin: bool,
+    /// End of a hammer-on / pull-off pair (GPIF HopoDestination).
+    pub hopo_destination: bool,
+    /// Sound produced by tapping (GPIF Tapped / LeftHandTapped).
+    pub tapped: bool,
+    /// Note may ring across following beats (GPIF <LetRing />).
+    pub let_ring: bool,
+    /// Resolved display mark on a HOPO origin: "H" or "P".
+    pub hopo_mark: Option<&'static str>,
 }
 
 /// One beat of one voice.
@@ -234,6 +244,47 @@ impl ScoreModel {
             }
         }
 
+        // HopoOrigin says a hammer-on or pull-off starts here; the direction is
+        // decided by the next note on the same string (higher = hammer-on H,
+        // lower = pull-off P). Chains naturally mark each origin.
+        for bar in bars.values_mut() {
+            for voice in &mut bar.voices {
+                let beat_count = voice.len();
+                for bi in 0..beat_count {
+                    let note_count = voice[bi].notes.len();
+                    for ni in 0..note_count {
+                        if !voice[bi].notes[ni].hopo_origin {
+                            continue;
+                        }
+                        let mark = {
+                            let origin = &voice[bi].notes[ni];
+                            let string = origin.string;
+                            let mut mark = "H";
+                            'search: for bj in (bi + 1)..beat_count {
+                                for dest in &voice[bj].notes {
+                                    if dest.string == string && !dest.ghost {
+                                        let lower = match (origin.fret, dest.fret) {
+                                            (Some(a), Some(b)) => b < a,
+                                            _ => match (origin.midi, dest.midi) {
+                                                (Some(a), Some(b)) => b < a,
+                                                _ => false,
+                                            },
+                                        };
+                                        if lower {
+                                            mark = "P";
+                                        }
+                                        break 'search;
+                                    }
+                                }
+                            }
+                            mark
+                        };
+                        voice[bi].notes[ni].hopo_mark = Some(mark);
+                    }
+                }
+            }
+        }
+
         let mut master_bars = Vec::new();
         if let Some(container) = root.child("MasterBars") {
             for (index, mb) in container.children_named("MasterBar").enumerate() {
@@ -397,6 +448,20 @@ fn note_from(n: &Element) -> NoteModel {
                         .child_text_ref("Variation")
                         .and_then(|s| s.trim().parse().ok())
                 }
+                "HopoOrigin" => {
+                    out.hopo_origin = prop.child("Enable").is_some() || prop.children.is_empty() || !prop.text.trim().is_empty();
+                }
+                "HopoDestination" => {
+                    out.hopo_destination = prop.child("Enable").is_some() || prop.children.is_empty() || !prop.text.trim().is_empty();
+                }
+                "Tapped" | "LeftHandTapped" | "RightHandTapped" => {
+                    if prop.child("Enable").is_some() || prop.children.is_empty() || !prop.text.trim().is_empty() {
+                        out.tapped = true;
+                    }
+                }
+                "LetRing" => {
+                    out.let_ring = true;
+                }
                 _ => {}
             }
         }
@@ -411,6 +476,13 @@ fn note_from(n: &Element) -> NoteModel {
         .map(|v| v == "true")
         .unwrap_or(false);
     out.ghost = n.child("Ghost").is_some() || n.child("Dead").is_some();
+    // GPIF stores LetRing as a note child; tolerate it as a property too.
+    if n.child("LetRing").is_some() {
+        out.let_ring = true;
+    }
+    if n.child("Tapped").is_some() {
+        out.tapped = true;
+    }
     out
 }
 
@@ -489,4 +561,53 @@ pub fn load(path: &std::path::Path) -> Result<(gp_layout::Score, ScoreModel)> {
     let root = gp_gpif::xml::parse(&xml).context("parsing GPIF XML")?;
     let model = ScoreModel::from_dom(&root)?;
     Ok((layout, model))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hopo_tap_let_ring_and_resolves_directions() {
+        let xml = r#"<GPIF>
+            <Notes>
+                <Note id="1"><LetRing /><Properties>
+                    <Property name="String"><String>2</String></Property>
+                    <Property name="Fret"><Fret>5</Fret></Property>
+                    <Property name="Midi"><Number>50</Number></Property>
+                    <Property name="HopoOrigin"><Enable /></Property>
+                </Properties></Note>
+                <Note id="2"><Properties>
+                    <Property name="String"><String>2</String></Property>
+                    <Property name="Fret"><Fret>7</Fret></Property>
+                    <Property name="Midi"><Number>52</Number></Property>
+                    <Property name="HopoDestination"><Enable /></Property>
+                    <Property name="HopoOrigin"><Enable /></Property>
+                </Properties></Note>
+                <Note id="3"><Properties>
+                    <Property name="String"><String>2</String></Property>
+                    <Property name="Fret"><Fret>5</Fret></Property>
+                    <Property name="Midi"><Number>50</Number></Property>
+                    <Property name="HopoDestination"><Enable /></Property>
+                    <Property name="Tapped"><Enable /></Property>
+                </Properties></Note>
+            </Notes>
+            <Beats>
+                <Beat id="1"><Notes>1</Notes></Beat>
+                <Beat id="2"><Notes>2</Notes></Beat>
+                <Beat id="3"><Notes>3</Notes></Beat>
+            </Beats>
+            <Voices><Voice id="1"><Beats>1 2 3</Beats></Voice></Voices>
+            <Bars><Bar id="10"><Voices>1</Voices></Bar></Bars>
+        </GPIF>"#;
+        let root = gp_gpif::xml::parse(xml.as_bytes()).expect("test GPIF parses");
+        let model = ScoreModel::from_dom(&root).expect("model parses");
+        let beats = &model.bars.get(&10).expect("bar").voices[0];
+        assert!(beats[0].notes[0].let_ring);
+        assert_eq!(beats[0].notes[0].hopo_mark, Some("H"), "higher next fret is a hammer-on");
+        assert!(beats[1].notes[0].hopo_origin && beats[1].notes[0].hopo_destination);
+        assert_eq!(beats[1].notes[0].hopo_mark, Some("P"), "lower next fret is a pull-off");
+        assert!(beats[2].notes[0].tapped, "Tapped property becomes a T label");
+        assert!(beats[2].notes[0].hopo_destination);
+    }
 }

@@ -701,6 +701,16 @@ fn tab_block_metrics(beat: &BeatModel, x: f64, x_end: f64, space: f64, line_ys: 
     // The text is drawn with text-anchor=middle, so this IS the glyph centre.
     (x + slot * 0.5, widest, anchor_y)
 }
+/// Musical technique letters shown next to a note: T for tapped notes and
+/// H/P on the origin of a hammer-on / pull-off pair.
+fn technique_label(n: &NoteModel) -> Option<&'static str> {
+    if n.tapped {
+        Some("T")
+    } else {
+        n.hopo_mark
+    }
+}
+
 fn draw_beat(
     items: &mut Vec<Item>,
     anchors: &mut Vec<NoteAnchor>,
@@ -806,6 +816,22 @@ fn draw_beat(
                     ("string", n.string.to_string()),
                 ],
             });
+            if let Some(mark) = technique_label(n) {
+                items.push(Item::Text {
+                    x: text_x + space * 0.72,
+                    y: y + baseline_shift - space * 0.52,
+                    size_mm: (space * 0.95).max(1.15),
+                    text: mark.to_string(),
+                    anchor: "middle",
+                    class: "technique",
+                    data: vec![
+                        ("system", system.to_string()),
+                        ("mb", mb.to_string()),
+                        ("beat", beat_index.to_string()),
+                        ("string", n.string.to_string()),
+                    ],
+                });
+            }
             // Tablature carries no noteheads, so the **stem is the only cue for
             // the note value**. GP8 draws it from the note's own string line down
             // to one common rhythm baseline below the staff, so every stem in a
@@ -945,6 +971,22 @@ fn draw_beat(
                     ("string", n.string.to_string()),
                 ],
             });
+            if let Some(mark) = technique_label(n) {
+                items.push(Item::Text {
+                    x: x + space * 0.86,
+                    y: y - space * 0.88,
+                    size_mm: (space * 0.95).max(1.15),
+                    text: mark.to_string(),
+                    anchor: "middle",
+                    class: "technique",
+                    data: vec![
+                        ("system", system.to_string()),
+                        ("mb", mb.to_string()),
+                        ("beat", beat_index.to_string()),
+                        ("string", n.string.to_string()),
+                    ],
+                });
+            }
             if let Some(acc) = n.accidental.as_deref() {
                 let code = match acc {
                     "Sharp" => GlyphCode::Sharp,
