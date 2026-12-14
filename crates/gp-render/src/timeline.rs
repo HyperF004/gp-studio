@@ -289,7 +289,26 @@ pub fn build_with(
     let order = play_order(layout_score);
 
     // ---- 1. the bar clock: length from the grid, not from the notes --------
-    let grids = gp_layout::spacing::grids_per_staff_slot(layout_score, playback.slot(layout_score));
+    // All tracks share one musical clock. A picked track/voice can omit or
+    // shorten its last grid entry, so take the longest grid across every staff
+    // slot for each master bar; the performed second count then stays identical
+    // whichever track the user is currently looking at.
+    let mut bar_quarters: Vec<gp_layout::Rat> = gp_layout::spacing::grids_per_staff_slot(
+        layout_score,
+        playback.slot(layout_score),
+    )
+    .iter()
+    .map(|g| g.end)
+    .collect();
+    let slot_count = layout_score.master_bars.iter().map(|mb| mb.bar_ids.len()).max().unwrap_or(0);
+    for slot in 0..slot_count {
+        let grids = gp_layout::spacing::grids_per_staff_slot(layout_score, slot);
+        for (i, grid) in grids.iter().enumerate() {
+            if let Some(q) = bar_quarters.get_mut(i) {
+                if grid.end > *q { *q = grid.end; }
+            }
+        }
+    }
     let mut bars: Vec<BarClock> = Vec::with_capacity(order.len());
     let mut clock = 0.0f64;
     for (instance, step) in order.iter().enumerate() {
@@ -298,7 +317,7 @@ pub fn build_with(
         let info = layout_score.master_bars.get(mb);
         let time = info.and_then(|i| i.time.clone());
         let unit = unit_quarters(time.as_deref());
-        let mut quarters = grids.get(mb).map(|g| g.end.to_f64()).unwrap_or(0.0);
+        let mut quarters = bar_quarters.get(mb).map(|q| q.to_f64()).unwrap_or(0.0);
         if !(quarters > 0.0) {
             // No beat grid (a bar with nothing in it, or a folded multirest):
             // fall back to the time signature, defaulting to 4/4.

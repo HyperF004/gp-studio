@@ -51,10 +51,150 @@ pub struct PageTex {
     pub height_mm: f32,
 }
 
+#[derive(Clone, Debug)]
+pub struct TrackNote {
+    pub start: f64,
+    pub dur: f64,
+    pub pitches: Vec<i32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TrackAudio {
+    pub notes: Vec<TrackNote>,
+    pub program: u8,
+    pub drum: bool,
+    pub instrument: String,
+}
+
 pub struct LoadedDoc {
     pub info: DocInfo,
     pub timeline: Timeline,
     pub pages: Vec<PageTex>,
+    pub tracks_audio: Vec<TrackAudio>,
+}
+
+/// Instrument programs selectable in the track mixer. All are General MIDI
+/// programs present in GeneralUser GS; the first group covers guitar tracks.
+pub const INSTRUMENTS: &[(u8, &str)] = &[
+    (24, "Nylon Guitar"),
+    (25, "Steel Guitar"),
+    (27, "Clean Guitar"),
+    (28, "Muted Guitar"),
+    (29, "Overdrive Guitar"),
+    (30, "Distortion Guitar"),
+    (31, "Guitar Harmonics"),
+    (33, "Electric Bass"),
+    (34, "Pick Bass"),
+    (35, "Fretless Bass"),
+    (32, "Acoustic Bass"),
+    (0, "Piano"),
+    (16, "Organ"),
+    (48, "Strings"),
+    (52, "Choir"),
+    (53, "Voice Oohs"),
+];
+
+pub fn instrument_label(program: u8) -> &'static str {
+    INSTRUMENTS.iter().find(|(p, _)| *p == program).map(|(_, n)| *n).unwrap_or("Clean Guitar")
+}
+
+fn default_track_instrument(name: &str, tab: bool) -> (u8, bool) {
+    let lower = name.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    if has(&["drum", "percussion", "battery", "kit", "鼓", "打击"]) {
+        return (0, true);
+    }
+    if has(&["bass", "贝斯", "贝司"]) {
+        return (33, false);
+    }
+    if has(&["distort", "heavy", "metal", "失真", "重金属"]) {
+        return (30, false);
+    }
+    if has(&["lead", "solo", "主音", "主旋律"]) {
+        return (30, false);
+    }
+    if has(&["overdrive", "crunch", "过载"]) {
+        return (29, false);
+    }
+    if has(&["rhythm", "riff", "节奏吉他"]) {
+        return (29, false);
+    }
+    if has(&["muted", "mute", "palm", "闷音"]) {
+        return (28, false);
+    }
+    if has(&["nylon", "classical", "尼龙", "古典"]) {
+        return (24, false);
+    }
+    if has(&["steel", "acoustic", "folk", "民谣", "木吉他", "原声"]) {
+        return (25, false);
+    }
+    if has(&["voice", "vocal", "choir", "人声", "主唱", "和声"]) {
+        return (53, false);
+    }
+    if has(&["piano", "keyboard", "keys", "钢琴", "键盘"]) {
+        return (0, false);
+    }
+    if has(&["organ", "风琴"]) {
+        return (16, false);
+    }
+    if has(&["string", "弦乐"]) {
+        return (48, false);
+    }
+    if has(&["electric", "clean", "guitar", "吉他"]) || tab {
+        return (27, false);
+    }
+    (0, false)
+}
+
+fn build_track_audio(
+    layout: &gp_layout::Score,
+    model: &model::ScoreModel,
+    timeline: &Timeline,
+    names: &[String],
+) -> Vec<TrackAudio> {
+    let mut result = Vec::with_capacity(names.len());
+    for (ti, name) in names.iter().enumerate() {
+        let slot = layout.staff_slot_of_track(ti);
+        let tab = model.tracks.get(ti).map(|t| t.tab).unwrap_or(false);
+        let (program, drum) = default_track_instrument(name, tab);
+        let mut notes: Vec<TrackNote> = Vec::new();
+        for (instance, step) in timeline.order.iter().enumerate() {
+            let Some(clock) = timeline.bars.get(instance) else { continue; };
+            if !(clock.bpm > 0.0) { continue; }
+            let Some(mb) = model.master_bars.get(step.mb) else { continue; };
+            let Some(bar_id) = mb.bar_ids.get(slot) else { continue; };
+            let Some(bar) = model.bars.get(bar_id) else { continue; };
+            for voice in &bar.voices {
+                let mut onset = 0.0f64;
+                for beat in voice {
+                    let quarters = beat.duration.to_f64();
+                    let dur_sec = quarters * 60.0 / clock.bpm;
+                    if !beat.rest && dur_sec > 0.0 {
+                        let mut pitches: Vec<i32> = beat
+                            .notes
+                            .iter()
+                            .filter(|n| n.midi.is_some() && !n.tie_destination && !n.ghost)
+                            .filter_map(|n| n.midi)
+                            .collect();
+                        pitches.sort_unstable();
+                        pitches.dedup();
+                        if !pitches.is_empty() {
+                            notes.push(TrackNote {
+                                start: clock.start_sec + onset * 60.0 / clock.bpm,
+                                dur: dur_sec,
+                                pitches,
+                            });
+                        }
+                    }
+                    onset += quarters;
+                }
+            }
+        }
+        notes.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+        let instrument = if drum { "Drum Kit".to_string() } else { instrument_label(program).to_string() };
+        result.push(TrackAudio { notes, program, drum, instrument });
+    }
+    result
 }
 
 pub fn extension_of(path: &Path) -> String {
@@ -156,9 +296,11 @@ pub fn load_document(ctx: &egui::Context, path: &Path, track: usize, voice: usiz
         anyhow::bail!("没有渲染出任何页面");
     }
     let timeline = gp_render::timeline::build_with(&layout, &pages_geom, Playback { track, voice })?;
+    let tracks_audio = build_track_audio(&layout, &model, &timeline, &tracks);
     Ok(LoadedDoc {
         info: DocInfo { path: path.to_path_buf(), name, title, artist, format, bars: layout.master_bars.len(), tracks },
         timeline,
         pages: pages_tex,
+        tracks_audio,
     })
 }

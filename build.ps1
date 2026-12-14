@@ -20,6 +20,9 @@ New-Item -ItemType Directory -Path $dist -Force | Out-Null
 Copy-Item $exe (Join-Path $dist "GPStudio.exe") -Force
 Copy-Item (Join-Path $Root "README.md") $dist -Force
 Copy-Item (Join-Path $Root "LICENSE") $dist -Force
+$assets = Join-Path $dist "assets"
+New-Item -ItemType Directory -Path $assets -Force | Out-Null
+Copy-Item (Join-Path $Root "assets\GeneralUser-GS-LICENSE.txt") $assets -Force
 
 if (-not $NoZip) {
   $zip = Join-Path $Root "dist\GPStudio-win64.zip"

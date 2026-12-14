@@ -1,7 +1,8 @@
 //! GP Studio - native Rust desktop UI for reading and practising Guitar Pro scores.
 //!
-//! No HTTP server, no browser iframe, no WebAudio: eframe/egui draws the window,
-//! resvg turns the Rust SVG pages into textures, cpal plays the notes.
+//! The application is a single native process: eframe/egui draws the window,
+//! resvg rasterises the Rust SVG pages, and RustySynth + cpal render a
+//! multi-timbral SoundFont mix. There is no HTTP server and no browser shell.
 
 mod audio;
 mod score;
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Stroke, TextureId, Vec2};
-use score::{DocInfo, LoadedDoc, StaffView};
+use score::{DocInfo, LoadedDoc, StaffView, TrackAudio, TrackNote};
 
 const BG: Color32 = Color32::from_rgb(12, 14, 18);
 const PANEL: Color32 = Color32::from_rgb(20, 24, 31);
@@ -23,12 +24,23 @@ const MUTED_2: Color32 = Color32::from_rgb(104, 113, 129);
 const ACCENT: Color32 = Color32::from_rgb(242, 178, 75);
 const ACCENT_DARK: Color32 = Color32::from_rgb(38, 28, 11);
 const RED: Color32 = Color32::from_rgb(255, 82, 82);
+const GREEN: Color32 = Color32::from_rgb(107, 214, 160);
 const PX_PER_MM: f32 = 96.0 / 25.4;
+const TRACK_COLORS: [Color32; 8] = [
+    Color32::from_rgb(242, 178, 75),
+    Color32::from_rgb(104, 173, 255),
+    Color32::from_rgb(124, 214, 160),
+    Color32::from_rgb(240, 122, 148),
+    Color32::from_rgb(193, 143, 255),
+    Color32::from_rgb(255, 143, 92),
+    Color32::from_rgb(92, 208, 224),
+    Color32::from_rgb(202, 218, 111),
+];
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("GP Studio - native Guitar Pro reader and practice player");
+        println!("GP Studio - native Guitar Pro reader and multi-track practice player");
         println!("usage: gp-studio [score.gp|score.gpx|score.gpif]");
         return Ok(());
     }
@@ -36,8 +48,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("GP Studio")
-            .with_inner_size([1240.0, 740.0])
-            .with_min_inner_size([1040.0, 660.0]),
+            .with_inner_size([1320.0, 760.0])
+            .with_min_inner_size([1100.0, 680.0]),
         ..Default::default()
     };
     eframe::run_native("GP Studio", options, Box::new(move |cc| Ok(Box::new(GpStudio::new(cc, start)))))
@@ -102,8 +114,7 @@ fn save_library(items: &[DocInfo]) {
     if let Ok(text) = serde_json::to_string_pretty(items) { let _ = std::fs::write(path, text); }
 }
 
-fn lower_bound<T: AsRef<[f64]>>(values: &T, t: f64) -> usize {
-    let values = values.as_ref();
+fn lower_bound(values: &[f64], t: f64) -> usize {
     let mut lo = 0usize;
     let mut hi = values.len();
     while lo < hi {
@@ -113,9 +124,76 @@ fn lower_bound<T: AsRef<[f64]>>(values: &T, t: f64) -> usize {
     lo
 }
 
+fn lower_note(notes: &[TrackNote], t: f64) -> usize {
+    let mut lo = 0usize;
+    let mut hi = notes.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if notes[mid].start < t - 1e-6 { lo = mid + 1; } else { hi = mid; }
+    }
+    lo
+}
+
+/// General MIDI channel for a track. Channel 9 is the percussion channel; the
+/// other 15 channels are used round-robin so ordinary tracks keep their own
+/// program and mixer settings.
+fn channel_for(index: usize, drum: bool) -> i32 {
+    if drum {
+        9
+    } else if index < 9 {
+        index as i32
+    } else {
+        ((index + 1) % 16) as i32
+    }
+}
+
+#[derive(Clone)]
+struct MixTrack {
+    name: String,
+    notes: Vec<TrackNote>,
+    program: u8,
+    drum: bool,
+    instrument: String,
+    mute: bool,
+    solo: bool,
+    volume: f32,
+    pan: f32,
+}
+
+impl MixTrack {
+    fn from_audio(audio: &TrackAudio, old: Option<&MixTrack>) -> Self {
+        let mut track = Self {
+            name: String::new(),
+            notes: audio.notes.clone(),
+            program: audio.program,
+            drum: audio.drum,
+            instrument: audio.instrument.clone(),
+            mute: false,
+            solo: false,
+            volume: 0.8,
+            pan: 0.5,
+        };
+        if let Some(o) = old {
+            track.program = o.program;
+            track.drum = o.drum;
+            track.instrument = o.instrument.clone();
+            track.mute = o.mute;
+            track.solo = o.solo;
+            track.volume = o.volume;
+            track.pan = o.pan;
+        }
+        track
+    }
+
+    fn audible(&self, any_solo: bool) -> bool {
+        !self.mute && (!any_solo || self.solo)
+    }
+}
+
 struct GpStudio {
     library: Vec<DocInfo>,
     current: Option<LoadedDoc>,
+    mix: Vec<MixTrack>,
     track: usize,
     voice: usize,
     staff: StaffView,
@@ -129,7 +207,7 @@ struct GpStudio {
     volume: f32,
     subdiv: u32,
     zoom: f32,
-    next_stop: usize,
+    next_note: Vec<usize>,
     next_click: usize,
     clicks: Vec<(f64, u8)>,
     clicks_subdiv: u32,
@@ -147,6 +225,7 @@ impl GpStudio {
         let mut app = Self {
             library: load_library(),
             current: None,
+            mix: Vec::new(),
             track: 0,
             voice: 0,
             staff: StaffView::Auto,
@@ -157,10 +236,10 @@ impl GpStudio {
             follow: true,
             metro: false,
             sound: true,
-            volume: 0.55,
+            volume: 0.68,
             subdiv: 1,
             zoom: 0.0,
-            next_stop: 0,
+            next_note: Vec::new(),
             next_click: 0,
             clicks: Vec::new(),
             clicks_subdiv: 1,
@@ -206,17 +285,24 @@ impl GpStudio {
     fn install_doc(&mut self, ctx: &egui::Context, doc: LoadedDoc) {
         self.info_upsert(&doc.info);
         let title = doc.info.title.clone();
+        let names = doc.info.tracks.clone();
+        self.mix = doc.tracks_audio.iter().enumerate().map(|(i, a)| {
+            let mut m = MixTrack::from_audio(a, None);
+            m.name = names.get(i).cloned().unwrap_or_else(|| format!("轨道 {}", i + 1));
+            m
+        }).collect();
         self.current = Some(doc);
         self.playing = false;
         self.pos = 0.0;
-        self.next_stop = 0;
+        self.next_note = vec![0; self.mix.len()];
         self.next_click = 0;
         self.last_tick = Instant::now();
         self.follow_key = None;
         self.audio.clear();
+        self.apply_mix();
         self.rebuild_clicks();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{title} - GP Studio")));
-        self.notice = Some((format!("已打开 {title}"), Instant::now()));
+        self.notice = Some((format!("已打开 {title} · {} 条音轨", self.mix.len()), Instant::now()));
     }
 
     fn info_upsert(&mut self, info: &DocInfo) {
@@ -239,22 +325,33 @@ impl GpStudio {
         let Some(path) = self.current.as_ref().map(|d| d.info.path.clone()) else { return; };
         self.pause();
         let old_pos = self.pos;
+        let old_mix = std::mem::take(&mut self.mix);
         match score::load_document(ctx, &path, self.track, self.voice, self.staff) {
             Ok(doc) => {
                 let total = doc.timeline.total_sec;
                 self.info_upsert(&doc.info);
                 let title = doc.info.title.clone();
+                let names = doc.info.tracks.clone();
+                self.mix = doc.tracks_audio.iter().enumerate().map(|(i, a)| {
+                    let mut m = MixTrack::from_audio(a, old_mix.get(i));
+                    m.name = names.get(i).cloned().unwrap_or_else(|| format!("轨道 {}", i + 1));
+                    m
+                }).collect();
                 self.current = Some(doc);
                 self.pos = old_pos.min(total);
-                self.next_stop = self.lower_stop(self.pos);
-                self.next_click = self.lower_click(self.pos);
+                self.next_note = self.mix.iter().map(|t| lower_note(&t.notes, self.pos)).collect();
                 self.last_tick = Instant::now();
                 self.follow_key = None;
                 self.audio.clear();
+                self.apply_mix();
                 self.rebuild_clicks();
+                self.next_click = self.lower_click(self.pos);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{title} - GP Studio")));
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => {
+                self.mix = old_mix;
+                self.error = Some(format!("{e:#}"));
+            }
         }
     }
 
@@ -262,26 +359,54 @@ impl GpStudio {
         self.current.as_ref().map(|d| d.timeline.total_sec).unwrap_or(0.0)
     }
 
-    fn lower_stop(&self, t: f64) -> usize {
-        let Some(doc) = &self.current else { return 0; };
-        let v: Vec<f64> = doc.timeline.stops.iter().map(|s| s.t_sec).collect();
-        lower_bound(&v, t)
-    }
-
     fn lower_click(&self, t: f64) -> usize {
         let v: Vec<f64> = self.clicks.iter().map(|(t, _)| *t).collect();
         lower_bound(&v, t)
     }
 
+    fn reset_note_cursors(&mut self) {
+        self.next_note = self.mix.iter().map(|t| lower_note(&t.notes, self.pos)).collect();
+    }
+
+    /// Push the current track programs, volumes and pans into the MIDI engine.
+    fn apply_mix(&self) {
+        self.audio.set_master_volume(self.volume * 0.95);
+        // Percussion channel: shared by drum tracks and the metronome.
+        self.audio.midi(9, 0xC0, 0, 0);
+        self.audio.midi(9, 0xB0, 7, 127);
+        self.audio.midi(9, 0xB0, 10, 64);
+        self.audio.midi(9, 0xB0, 91, 18);
+        self.audio.midi(9, 0xB0, 93, 12);
+        for (i, t) in self.mix.iter().enumerate() {
+            if t.drum { continue; }
+            let ch = channel_for(i, false);
+            self.audio.midi(ch, 0xC0, t.program as i32, 0);
+            self.audio.midi(ch, 0xB0, 7, (t.volume.clamp(0.0, 1.0) * 127.0).round() as i32);
+            self.audio.midi(ch, 0xB0, 10, (t.pan.clamp(0.0, 1.0) * 127.0).round() as i32);
+            self.audio.midi(ch, 0xB0, 91, 26);
+            self.audio.midi(ch, 0xB0, 93, 18);
+        }
+    }
+
+    /// Stop all voices, re-apply mixer state and restart scheduling at the
+    /// current transport position. Used for seek, speed changes and mute/solo.
+    fn resync_mix(&mut self) {
+        self.audio.clear();
+        self.apply_mix();
+        self.reset_note_cursors();
+        self.next_click = self.lower_click(self.pos);
+        self.last_tick = Instant::now();
+    }
+
     fn play(&mut self) {
-        let Some(_) = &self.current else { return; };
-        if self.playing { return; }
+        if self.current.is_none() || self.playing { return; }
         let total = self.total();
         if self.pos >= total - 1e-6 {
             self.pos = 0.0;
-            self.next_stop = 0;
+            self.reset_note_cursors();
             self.next_click = 0;
             self.audio.clear();
+            self.apply_mix();
         }
         self.playing = true;
         self.last_tick = Instant::now();
@@ -292,23 +417,26 @@ impl GpStudio {
         if self.playing {
             self.playing = false;
             self.audio.clear();
+            self.apply_mix();
         }
     }
 
     fn seek_to(&mut self, t: f64) {
         self.pos = t.clamp(0.0, self.total());
-        self.next_stop = self.lower_stop(self.pos);
+        self.reset_note_cursors();
         self.next_click = self.lower_click(self.pos);
         self.follow_key = None;
         self.last_tick = Instant::now();
         self.audio.clear();
+        self.apply_mix();
     }
 
     fn reset_scheduling(&mut self) {
-        self.next_stop = self.lower_stop(self.pos);
+        self.reset_note_cursors();
         self.next_click = self.lower_click(self.pos);
         self.last_tick = Instant::now();
         self.audio.clear();
+        self.apply_mix();
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -355,13 +483,15 @@ impl GpStudio {
         if self.pos >= total {
             if self.loop_on {
                 self.pos = 0.0;
-                self.next_stop = 0;
+                for n in &mut self.next_note { *n = 0; }
                 self.next_click = 0;
                 self.audio.clear();
+                self.apply_mix();
             } else {
                 self.pos = total;
                 self.playing = false;
                 self.audio.clear();
+                self.apply_mix();
                 return;
             }
         }
@@ -370,39 +500,48 @@ impl GpStudio {
     }
 
     fn schedule_audio(&mut self) {
-        let Some(doc) = &self.current else { return; };
+        if self.current.is_none() { return; }
         let speed = self.speed.max(0.1) as f64;
         let horizon = self.pos + 0.10 * speed;
-        if self.sound {
-            while self.next_stop < doc.timeline.stops.len() && doc.timeline.stops[self.next_stop].t_sec <= horizon {
-                let idx = self.next_stop;
-                self.next_stop += 1;
-                let stop = &doc.timeline.stops[idx];
-                if stop.rest || stop.pitches.is_empty() { continue; }
-                let delay = ((stop.t_sec - self.pos) / speed).max(0.0) as f32;
-                let dur = (stop.dur_sec / speed).clamp(0.08, 4.0) as f32;
-                let amp = 0.135 * self.volume;
-                for midi in &stop.pitches {
-                    self.audio.note(*midi, delay, dur, amp);
+        let any_solo = self.mix.iter().any(|t| t.solo);
+        for (ti, track) in self.mix.iter().enumerate() {
+            if self.next_note.len() <= ti { continue; }
+            let next = &mut self.next_note[ti];
+            if !self.sound || !track.audible(any_solo) {
+                while *next < track.notes.len() && track.notes[*next].start <= horizon { *next += 1; }
+                continue;
+            }
+            let ch = channel_for(ti, track.drum);
+            while *next < track.notes.len() && track.notes[*next].start <= horizon {
+                let note = &track.notes[*next];
+                *next += 1;
+                let delay = ((note.start - self.pos) / speed).max(0.0) as f32;
+                let dur = (note.dur / speed).max(0.05) as f32;
+                let velocity = if track.drum {
+                    (104.0 * track.volume).round().clamp(1.0, 127.0) as i32
+                } else {
+                    100
+                };
+                for midi in &note.pitches {
+                    self.audio.midi_delayed(ch, 0x90, *midi, velocity, delay);
+                    self.audio.midi_delayed(ch, 0x80, *midi, 0, delay + dur);
                 }
             }
-        } else {
-            while self.next_stop < doc.timeline.stops.len() && doc.timeline.stops[self.next_stop].t_sec <= horizon {
-                self.next_stop += 1;
-            }
         }
-        if self.metro {
-            while self.next_click < self.clicks.len() && self.clicks[self.next_click].0 <= horizon {
-                let (t, kind) = self.clicks[self.next_click];
-                self.next_click += 1;
-                let delay = ((t - self.pos) / speed).max(0.0) as f32;
-                let base = match kind { 0 => 0.34, 1 => 0.24, _ => 0.13 };
-                self.audio.click(kind, delay, base * self.volume);
-            }
-        } else {
-            while self.next_click < self.clicks.len() && self.clicks[self.next_click].0 <= horizon {
-                self.next_click += 1;
-            }
+        if !self.metro {
+            while self.next_click < self.clicks.len() && self.clicks[self.next_click].0 <= horizon { self.next_click += 1; }
+            return;
+        }
+        while self.next_click < self.clicks.len() && self.clicks[self.next_click].0 <= horizon {
+            let (t, kind) = self.clicks[self.next_click];
+            self.next_click += 1;
+            let delay = ((t - self.pos) / speed).max(0.0) as f32;
+            // GM percussion: hi wood block for accents, low wood block for
+            // beats and a side stick for subdivisions.
+            let note = match kind { 0 => 76, 1 => 77, _ => 37 };
+            let velocity = match kind { 0 => 118, 1 => 94, _ => 58 };
+            self.audio.midi_delayed(9, 0x90, note, velocity, delay);
+            self.audio.midi_delayed(9, 0x80, note, 0, delay + 0.06);
         }
     }
 
@@ -412,59 +551,61 @@ impl GpStudio {
 
     // ------------------------------------------------------------------ UI
 
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
+    /// Returns (live mixer change, reset needed, track to display).
+    fn sidebar(&mut self, ui: &mut egui::Ui) -> (bool, bool, Option<usize>) {
+        let mut live = false;
+        let mut reset_mix = false;
+        let mut select_track: Option<usize> = None;
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("GP").size(20.0).strong().color(ACCENT));
+            ui.label(RichText::new("GP").size(19.0).strong().color(ACCENT));
             ui.vertical(|ui| {
-                ui.label(RichText::new("GP Studio").size(16.0).strong().color(TEXT));
-                ui.label(RichText::new("GUITAR PRO READER & PRACTICE").size(8.5).color(MUTED_2));
+                ui.label(RichText::new("GP Studio").size(15.5).strong().color(TEXT));
+                ui.label(RichText::new("READER  ·  MULTITRACK  ·  PRACTICE").size(8.0).color(MUTED_2));
             });
         });
-        ui.add_space(12.0);
-        let open = egui::Button::new(RichText::new("+  打开 GP 文件").size(13.0).strong().color(ACCENT))
+        ui.add_space(7.0);
+        let open = egui::Button::new(RichText::new("+  打开 GP 文件").size(12.5).strong().color(ACCENT))
             .fill(Color32::from_rgb(38, 31, 20))
             .stroke(Stroke::new(1.0, Color32::from_rgb(81, 64, 36)))
             .corner_radius(9.0)
-            .min_size(Vec2::new(ui.available_width(), 38.0));
+            .min_size(Vec2::new(ui.available_width(), 34.0));
         if ui.add(open).clicked() {
             self.open_dialog(ui.ctx());
         }
-        ui.add_space(12.0);
+        ui.add_space(7.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("文件库").size(9.5).color(MUTED_2));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new(format!("{}", self.library.len())).size(9.5).color(MUTED_2));
             });
         });
-        ui.add_space(2.0);
 
         let mut pick: Option<PathBuf> = None;
         let mut remove: Option<PathBuf> = None;
         let current_path = self.current.as_ref().map(|d| d.info.path.clone());
-        egui::ScrollArea::vertical().id_salt("library-scroll").auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("library-scroll").max_height(128.0).auto_shrink([false, true]).show(ui, |ui| {
             if self.library.is_empty() {
-                ui.add_space(30.0);
+                ui.add_space(10.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("还没有打开乐谱").color(MUTED).size(12.0));
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("拖入文件，或点击上方按钮").color(MUTED_2).size(10.5));
+                    ui.label(RichText::new("还没有打开乐谱").color(MUTED).size(11.5));
+                    ui.label(RichText::new("拖入文件，或点击上方按钮").color(MUTED_2).size(10.0));
                 });
             }
             for item in &self.library {
                 let active = current_path.as_deref() == Some(item.path.as_path());
                 let fill = if active { Color32::from_rgb(29, 36, 48) } else { Color32::TRANSPARENT };
                 let stroke = if active { Stroke::new(1.0, Color32::from_rgb(55, 67, 86)) } else { Stroke::NONE };
-                let frame = Frame::NONE.fill(fill).stroke(stroke).corner_radius(8.0).inner_margin(Margin::symmetric(9, 7));
+                let frame = Frame::NONE.fill(fill).stroke(stroke).corner_radius(7.0).inner_margin(Margin::symmetric(8, 5));
                 let resp = frame.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        if active { ui.label(RichText::new("|").size(15.0).strong().color(ACCENT)); }
+                        if active { ui.label(RichText::new("|").size(14.0).strong().color(ACCENT)); }
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(&item.title).size(12.5).strong().color(if active { TEXT } else { Color32::from_rgb(211, 214, 220) }));
+                            ui.label(RichText::new(&item.title).size(12.0).strong().color(if active { TEXT } else { Color32::from_rgb(211, 214, 220) }));
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&item.format).size(9.0).color(ACCENT).background_color(Color32::from_rgb(43, 34, 20)));
-                                ui.label(RichText::new(format!("{} 小节", item.bars)).size(9.5).color(MUTED_2));
+                                ui.label(RichText::new(&item.format).size(8.5).color(ACCENT).background_color(Color32::from_rgb(43, 34, 20)));
+                                ui.label(RichText::new(format!("{} 小节", item.bars)).size(9.0).color(MUTED_2));
                             });
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -475,7 +616,6 @@ impl GpStudio {
                     });
                 }).response.interact(egui::Sense::click());
                 if resp.clicked() { pick = Some(item.path.clone()); }
-                ui.add_space(3.0);
             }
         });
 
@@ -485,22 +625,112 @@ impl GpStudio {
             if self.current.as_ref().map(|d| &d.info.path) == Some(&path) {
                 self.pause();
                 self.current = None;
+                self.mix.clear();
             }
         }
         if let Some(path) = pick { self.open_dialog_path(ui.ctx(), path); }
 
+        ui.add_space(5.0);
+        ui.separator();
+        ui.add_space(2.0);
+        let any_solo = self.mix.iter().any(|t| t.solo);
+        let track_count = self.mix.len();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("音轨 / MIXER").size(10.0).strong().color(ACCENT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(format!("{track_count} 轨")).size(9.0).color(MUTED_2));
+            });
+        });
+        if !self.mix.is_empty() {
+            ui.label(RichText::new("点击轨道名切换谱面 · M 静音 · S 独奏").size(8.5).color(MUTED_2));
+        }
+        ui.add_space(2.0);
+
+        let mut track_scroll = egui::ScrollArea::vertical().id_salt("tracks-panel").auto_shrink([false, false]);
+        track_scroll = track_scroll.max_height((ui.available_height() - 36.0).max(140.0));
+        track_scroll.show(ui, |ui| {
+            if self.mix.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(18.0);
+                    ui.label(RichText::new("打开乐谱后显示全部音轨").size(10.5).color(MUTED_2));
+                });
+            }
+            for i in 0..self.mix.len() {
+                let active = i == self.track;
+                let audible = self.mix[i].audible(any_solo);
+                let color = TRACK_COLORS[i % TRACK_COLORS.len()];
+                let fill = if active { Color32::from_rgb(28, 35, 47) } else { Color32::from_rgb(22, 26, 34) };
+                let stroke = if active { Stroke::new(1.0, Color32::from_rgb(62, 76, 98)) } else { Stroke::new(1.0, Color32::from_rgb(34, 40, 52)) };
+                Frame::NONE.fill(fill).stroke(stroke).corner_radius(8.0).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let track = &mut self.mix[i];
+                    ui.horizontal(|ui| {
+                        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(3.0, 15.0), egui::Sense::hover());
+                        ui.painter().rect_filled(bar_rect, 1.0, if audible { color } else { Color32::from_rgb(62, 68, 78) });
+                        let name_resp = ui.add(egui::Button::new(RichText::new(format!("{}. {}", i + 1, track.name)).size(11.5).strong().color(if active { TEXT } else if audible { Color32::from_rgb(203, 207, 214) } else { MUTED_2 })).frame(false)).on_hover_text("切换显示这条音轨的谱面");
+                        if name_resp.clicked() { select_track = Some(i); }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let solo_color = if track.solo { ACCENT_DARK } else { TEXT };
+                            let solo = egui::Button::new(RichText::new("S").size(10.0).strong().color(solo_color))
+                                .fill(if track.solo { ACCENT } else { Color32::from_rgb(34, 41, 53) })
+                                .stroke(Stroke::NONE).corner_radius(4.0).min_size(Vec2::new(22.0, 20.0));
+                            if ui.add(solo).on_hover_text("独奏：只听带 S 的音轨").clicked() { track.solo = !track.solo; reset_mix = true; }
+                            let mute_color = if track.mute { Color32::from_rgb(20, 14, 14) } else { TEXT };
+                            let mute = egui::Button::new(RichText::new("M").size(10.0).strong().color(mute_color))
+                                .fill(if track.mute { RED } else { Color32::from_rgb(34, 41, 53) })
+                                .stroke(Stroke::NONE).corner_radius(4.0).min_size(Vec2::new(22.0, 20.0));
+                            if ui.add(mute).on_hover_text("静音这条音轨").clicked() { track.mute = !track.mute; reset_mix = true; }
+                        });
+                    });
+                    if track.drum {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Drum Kit").size(10.0).color(MUTED));
+                            ui.label(RichText::new("· GM 打击乐").size(9.0).color(MUTED_2));
+                            if track.solo { ui.label(RichText::new("SOLO").size(8.5).color(ACCENT)); }
+                            if track.mute { ui.label(RichText::new("MUTED").size(8.5).color(RED)); }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("音色").size(9.0).color(MUTED_2));
+                            egui::ComboBox::from_id_salt(("track-inst", i)).width(150.0).selected_text(track.instrument.as_str()).show_ui(ui, |ui| {
+                                for (program, label) in score::INSTRUMENTS {
+                                    if ui.selectable_value(&mut track.program, *program, *label).changed() {
+                                        track.instrument = (*label).to_string();
+                                        reset_mix = true;
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(RichText::new("音量").size(9.0).color(MUTED_2));
+                        ui.spacing_mut().slider_width = 58.0;
+                        let vr = ui.add(egui::Slider::new(&mut track.volume, 0.0..=1.0).show_value(false)).on_hover_text(format!("音量 {:.0}%", track.volume * 100.0));
+                        if vr.changed() { live = true; }
+                        ui.label(RichText::new("声像").size(9.0).color(MUTED_2));
+                        ui.spacing_mut().slider_width = 48.0;
+                        let pr = ui.add(egui::Slider::new(&mut track.pan, 0.0..=1.0).show_value(false)).on_hover_text(if track.pan < 0.49 { "偏左" } else if track.pan > 0.51 { "偏右" } else { "居中" });
+                        if pr.changed() { live = true; }
+                    });
+                });
+                ui.add_space(4.0);
+            }
+        });
+
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-            ui.add_space(3.0);
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("● 本地处理 · 无网络请求").size(9.5).color(MUTED_2));
+                ui.label(RichText::new("● 本地处理 · 无网络请求").size(9.0).color(MUTED_2));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("关于").size(10.0).color(MUTED_2)).frame(false)).clicked() {
+                    if ui.add(egui::Button::new(RichText::new("关于").size(9.5).color(MUTED_2)).frame(false)).clicked() {
                         self.about = true;
                     }
                 });
             });
             ui.separator();
         });
+        (live, reset_mix, select_track)
     }
 
     fn open_dialog_path(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -540,7 +770,7 @@ impl GpStudio {
                         }
                     });
                     let track_label = tracks.get(self.track).map(|n| format!("{}. {}", self.track + 1, n)).unwrap_or_else(|| "轨道".into());
-                    egui::ComboBox::from_id_salt("top-track").width(190.0).selected_text(track_label).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("top-track").width(180.0).selected_text(track_label).show_ui(ui, |ui| {
                         for (i, name) in tracks.iter().enumerate() {
                             if ui.selectable_value(&mut self.track, i, format!("{}. {}", i + 1, name)).changed() { reload = true; }
                         }
@@ -560,7 +790,7 @@ impl GpStudio {
                 .fill(ACCENT)
                 .stroke(Stroke::NONE)
                 .corner_radius(8.0)
-                .min_size(Vec2::new(88.0, 32.0));
+                .min_size(Vec2::new(84.0, 32.0));
             if ui.add_enabled(has_doc, play).clicked() {
                 if self.playing { self.pause(); } else { self.play(); }
             }
@@ -568,7 +798,7 @@ impl GpStudio {
                 .fill(Color32::from_rgb(33, 40, 51))
                 .stroke(Stroke::new(1.0, LINE))
                 .corner_radius(8.0)
-                .min_size(Vec2::new(68.0, 32.0));
+                .min_size(Vec2::new(64.0, 32.0));
             if ui.add_enabled(has_doc, back).clicked() {
                 self.pause();
                 self.seek_to(0.0);
@@ -593,10 +823,14 @@ impl GpStudio {
             ui.separator();
             ui.checkbox(&mut self.loop_on, RichText::new("循环").size(11.0).color(TEXT));
             ui.checkbox(&mut self.follow, RichText::new("跟随").size(11.0).color(TEXT));
+            let old_metro = self.metro;
+            let old_sound = self.sound;
             ui.checkbox(&mut self.metro, RichText::new("节拍器").size(11.0).color(TEXT));
-            ui.checkbox(&mut self.sound, RichText::new("声音").size(11.0).color(TEXT));
-            ui.label(RichText::new("音量").size(10.0).color(MUTED_2));
-            ui.add(egui::Slider::new(&mut self.volume, 0.0..=1.0).show_value(false));
+            ui.checkbox(&mut self.sound, RichText::new("音轨声音").size(11.0).color(TEXT));
+            if old_metro != self.metro || old_sound != self.sound { self.resync_mix(); }
+            ui.label(RichText::new("总音量").size(10.0).color(MUTED_2));
+            let vr = ui.add(egui::Slider::new(&mut self.volume, 0.0..=1.0).show_value(false));
+            if vr.changed() { self.apply_mix(); }
             ui.separator();
             ui.label(RichText::new("节拍细分").size(10.0).color(MUTED_2));
             let old_subdiv = self.subdiv;
@@ -642,11 +876,11 @@ impl GpStudio {
                 .inner_margin(Margin::symmetric(32, 28))
                 .show(ui, |ui| {
                     ui.set_width(560.0);
-                    ui.label(RichText::new("LOCAL FIRST").size(9.5).strong().color(ACCENT));
+                    ui.label(RichText::new("LOCAL FIRST  ·  MULTITRACK").size(9.5).strong().color(ACCENT));
                     ui.add_space(5.0);
-                    ui.label(RichText::new("把乐谱放进来，开始跟弹。").size(23.0).strong().color(TEXT));
+                    ui.label(RichText::new("把乐队放进同一个播放器。").size(23.0).strong().color(TEXT));
                     ui.add_space(7.0);
-                    ui.label(RichText::new("GP Studio 用独立 Rust 读取器解析 GPIF 容器，原生窗口渲染页面、走针、合成音符与节拍器。文件只在这台电脑上处理。").size(12.0).color(MUTED));
+                    ui.label(RichText::new("GP Studio 读取每条音轨并同时演奏：主音、节奏、贝斯和鼓各用独立音色、音量与声像。内置 RustySynth 与 GeneralUser GS 采样库，全部在本机处理。").size(12.0).color(MUTED));
                     ui.add_space(18.0);
                     let drop = egui::Button::new(RichText::new("+  拖入或打开 .gp / .gpx / .gpif").size(14.0).strong().color(ACCENT))
                         .fill(Color32::from_rgb(20, 25, 34))
@@ -727,18 +961,20 @@ impl GpStudio {
             });
         });
         if let Some(t) = seek_request { self.seek_to(t); }
-        let _ = current_idx;
     }
 
     fn statusbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if let Some(doc) = &self.current {
-                ui.label(RichText::new(format!("{}  ·  {} 小节  ·  {} 轨  ·  {} 个播放拍位", doc.info.format, doc.info.bars, doc.info.tracks.len(), doc.timeline.stops.len())).size(9.5).color(MUTED_2));
+                let solo = self.mix.iter().filter(|t| t.solo).count();
+                let muted = self.mix.iter().filter(|t| t.mute).count();
+                let extra = if solo > 0 { format!(" · {solo} 独奏") } else if muted > 0 { format!(" · {muted} 静音") } else { String::new() };
+                ui.label(RichText::new(format!("{}  ·  {} 小节  ·  {} 轨  ·  {} 拍位{}", doc.info.format, doc.info.bars, doc.info.tracks.len(), doc.timeline.stops.len(), extra)).size(9.5).color(MUTED_2));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(&self.audio.status).size(9.5).color(if self.audio.running { Color32::from_rgb(107, 214, 160) } else { ACCENT }));
+                    ui.label(RichText::new(&self.audio.status).size(9.5).color(if self.audio.running { GREEN } else { ACCENT }));
                 });
             } else {
-                ui.label(RichText::new("GP Studio · native Rust · eframe / resvg / cpal").size(9.5).color(MUTED_2));
+                ui.label(RichText::new("GP Studio · native Rust · eframe / resvg / RustySynth / cpal").size(9.5).color(MUTED_2));
             }
         });
     }
@@ -747,15 +983,17 @@ impl GpStudio {
         if self.about {
             let mut open = true;
             egui::Window::new("关于 GP Studio").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.set_width(400.0);
+                ui.set_width(430.0);
                 ui.label(RichText::new("GP Studio").size(20.0).strong().color(ACCENT));
                 ui.add_space(4.0);
-                ui.label(RichText::new("本地优先的 Guitar Pro 乐谱阅读与跟弹工具。").color(TEXT));
+                ui.label(RichText::new("本地优先的 Guitar Pro 多轨乐谱阅读与跟弹工具。").color(TEXT));
                 ui.add_space(8.0);
-                ui.label(RichText::new("界面：eframe / egui（原生 Rust 窗口）\n乐谱：第一方 Rust GPIF/布局/SVG 渲染器 + resvg\n音频：cpal 软件合成音符与节拍器\n文件：.gp (ZIP+GPIF)、.gpx (BCFZ/BCFS+GPIF)、裸 .gpif").size(11.5).color(MUTED));
+                ui.label(RichText::new("界面：eframe / egui（原生 Rust 窗口）\n乐谱：第一方 Rust GPIF/布局/SVG 渲染器 + resvg\n音频：RustySynth（MIT）+ GeneralUser GS 2.0.3 SoundFont + cpal\n音轨：每条轨独立音色、静音、独奏、音量、声像；支持鼓与贝斯\n文件：.gp (ZIP+GPIF)、.gpx (BCFZ/BCFS+GPIF)、裸 .gpif").size(11.5).color(MUTED));
                 ui.add_space(8.0);
+                ui.label(RichText::new("GeneralUser GS 按作者许可可随软件分发；许可证见 assets/GeneralUser-GS-LICENSE.txt。").size(10.0).color(MUTED_2));
+                ui.add_space(6.0);
                 ui.label(RichText::new("旧版 .gp3/.gp4/.gp5 二进制尚未接入完整读取器。").size(10.5).color(MUTED_2));
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.label(RichText::new("MIT License · 2026 HyperF004").size(10.0).color(MUTED_2));
             });
             if !open { self.about = false; }
@@ -793,8 +1031,14 @@ impl eframe::App for GpStudio {
         }
         self.advance_playback(&ctx);
 
-        egui::Panel::left("sidebar").exact_size(248.0).resizable(false).frame(Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(14, 12))).show(ui, |ui| {
-            self.sidebar(ui);
+        let mut panel_live = false;
+        let mut panel_reset = false;
+        let mut panel_select: Option<usize> = None;
+        egui::Panel::left("sidebar").exact_size(286.0).resizable(false).frame(Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(12, 10))).show(ui, |ui| {
+            let (live, reset, select) = self.sidebar(ui);
+            panel_live = live;
+            panel_reset = reset;
+            panel_select = select;
         });
 
         let mut reload = false;
@@ -810,7 +1054,19 @@ impl eframe::App for GpStudio {
         egui::CentralPanel::default().frame(Frame::NONE.fill(Color32::from_rgb(11, 13, 17)).inner_margin(Margin::same(0))).show(ui, |ui| {
             self.stage(ui);
         });
-        if reload { self.reload_current(&ctx); }
+        if let Some(index) = panel_select {
+            if index < self.mix.len() && index != self.track {
+                self.track = index;
+                reload = true;
+            }
+        }
+        if reload {
+            self.reload_current(&ctx);
+        } else if panel_reset {
+            self.resync_mix();
+        } else if panel_live {
+            self.apply_mix();
+        }
         self.popup(&ctx);
     }
 }

@@ -1,18 +1,24 @@
-//! Native audio output for GP Studio.
+//! Native multi-timbral MIDI output for GP Studio.
 //!
-//! The score engine produces events (pitch + duration). This module turns them
-//! into sound with cpal: a compact additive pluck for notes and a short
-//! synthesized transient for the metronome. No samples, no RSE, no browser
-//! AudioContext.
+//! A single pure-Rust RustySynth engine is fed the embedded GeneralUser GS
+//! SoundFont and scheduled MIDI messages (note on/off, program change, channel
+//! volume and pan). cpal pulls PCM directly from that engine. This replaces the
+//! old single-voice additive synth and gives every GP track its own program,
+//! volume and pan.
 
-use std::f32::consts::TAU;
+use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
+use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
+
+/// GeneralUser GS 2.0.3 by S. Christian Collins. See
+/// assets/GeneralUser-GS-LICENSE.txt for its free software redistribution terms.
+const SOUNDFONT_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/GeneralUser-GS.sf2"));
 
 pub struct AudioEngine {
-    mixer: Arc<Mutex<Mixer>>,
+    state: Arc<Mutex<AudioState>>,
     _stream: Option<Stream>,
     pub status: String,
     pub running: bool,
@@ -20,21 +26,15 @@ pub struct AudioEngine {
 
 impl AudioEngine {
     pub fn new() -> Self {
-        let mixer = Arc::new(Mutex::new(Mixer::new(48_000.0)));
-        match start_output(Arc::clone(&mixer)) {
-            Ok((stream, sample_rate)) => {
-                if let Ok(mut m) = mixer.lock() {
-                    m.sample_rate = sample_rate as f32;
-                }
-                Self {
-                    mixer,
-                    _stream: Some(stream),
-                    status: "音频设备已连接".to_string(),
-                    running: true,
-                }
-            }
+        match start_output() {
+            Ok((stream, state)) => Self {
+                state,
+                _stream: Some(stream),
+                status: "GeneralUser GS · MIDI 音源已就绪".to_string(),
+                running: true,
+            },
             Err(e) => Self {
-                mixer,
+                state: Arc::new(Mutex::new(AudioState::empty())),
                 _stream: None,
                 status: format!("音频设备不可用：{e}"),
                 running: false,
@@ -42,207 +42,180 @@ impl AudioEngine {
         }
     }
 
-    pub fn note(&self, midi: i32, delay_secs: f32, dur_secs: f32, amp: f32) {
-        if let Ok(mut m) = self.mixer.lock() {
-            m.add_note(midi, delay_secs, dur_secs, amp);
+    fn with_state(&self, f: impl FnOnce(&mut AudioState)) {
+        if let Ok(mut s) = self.state.lock() {
+            f(&mut s);
         }
     }
 
-    pub fn click(&self, kind: u8, delay_secs: f32, amp: f32) {
-        if let Ok(mut m) = self.mixer.lock() {
-            m.add_click(kind, delay_secs, amp);
-        }
+    /// Apply a MIDI message immediately.
+    pub fn midi(&self, channel: i32, command: i32, data1: i32, data2: i32) {
+        self.with_state(|s| s.schedule_midi(0.0, channel, command, data1, data2));
     }
 
+    /// Apply a MIDI message after a wall-clock delay (seconds).
+    pub fn midi_delayed(&self, channel: i32, command: i32, data1: i32, data2: i32, delay_secs: f32) {
+        self.with_state(|s| s.schedule_midi(delay_secs, channel, command, data1, data2));
+    }
+
+    pub fn set_master_volume(&self, volume: f32) {
+        self.with_state(|s| if let Some(synth) = &mut s.synth {
+            synth.set_master_volume(volume.clamp(0.0, 1.0));
+        });
+    }
+
+    /// Stop all sounding and queued notes immediately.
     pub fn clear(&self) {
-        if let Ok(mut m) = self.mixer.lock() {
-            m.clear();
-        }
+        self.with_state(|s| s.clear());
     }
 }
 
-fn start_output(mixer: Arc<Mutex<Mixer>>) -> Result<(Stream, u32), String> {
+fn start_output() -> Result<(Stream, Arc<Mutex<AudioState>>), String> {
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or("没有默认输出设备")?;
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
     let sample_format = supported.sample_format();
     let config: StreamConfig = supported.into();
     let sample_rate = config.sample_rate;
+    let state = Arc::new(Mutex::new(AudioState::new(sample_rate)?));
     let stream = match sample_format {
-        SampleFormat::F32 => build::<f32>(&device, &config, mixer),
-        SampleFormat::I16 => build::<i16>(&device, &config, mixer),
-        SampleFormat::U16 => build::<u16>(&device, &config, mixer),
-        SampleFormat::I32 => build::<i32>(&device, &config, mixer),
+        SampleFormat::F32 => build::<f32>(&device, &config, Arc::clone(&state)),
+        SampleFormat::I16 => build::<i16>(&device, &config, Arc::clone(&state)),
+        SampleFormat::U16 => build::<u16>(&device, &config, Arc::clone(&state)),
+        SampleFormat::I32 => build::<i32>(&device, &config, Arc::clone(&state)),
         other => return Err(format!("未支持的输出样本格式 {other:?}")),
     }?;
     stream.play().map_err(|e| e.to_string())?;
-    Ok((stream, sample_rate))
+    Ok((stream, state))
 }
 
-fn build<T>(device: &cpal::Device, config: &StreamConfig, mixer: Arc<Mutex<Mixer>>) -> Result<Stream, String>
+fn build<T>(device: &cpal::Device, config: &StreamConfig, state: Arc<Mutex<AudioState>>) -> Result<Stream, String>
 where
     T: SizedSample + FromSample<f32> + 'static,
 {
     let channels = config.channels.max(1) as usize;
-    let stream = device.build_output_stream(
-        config.clone(),
-        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-            let Ok(mut m) = mixer.lock() else { return; };
-            for frame in data.chunks_mut(channels) {
-                let (l, r) = m.next_sample();
-                for (i, sample) in frame.iter_mut().enumerate() {
-                    let v = if channels == 1 || i % 2 == 0 { l } else { r };
-                    *sample = T::from_sample(v);
-                }
-            }
-        },
-        |err| eprintln!("audio stream error: {err}"),
-        None,
-    ).map_err(|e| e.to_string())?;
+    let stream = device
+        .build_output_stream(
+            config.clone(),
+            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                let Ok(mut s) = state.lock() else { return; };
+                s.fill(data, channels);
+            },
+            |err| eprintln!("audio stream error: {err}"),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
     Ok(stream)
 }
 
-struct Voice {
-    freq: f32,
-    phase: f32,
-    phase_saw: f32,
-    t: f32,
-    dur: f32,
-    amp: f32,
-    delay: u32,
-    alive: bool,
+struct TimedMidi {
+    frames: u32,
+    channel: i32,
+    command: i32,
+    data1: i32,
+    data2: i32,
 }
 
-struct Click {
-    t: f32,
-    freq: f32,
-    amp: f32,
-    delay: u32,
-    alive: bool,
+struct AudioState {
+    synth: Option<Synthesizer>,
+    queue: Vec<TimedMidi>,
+    sample_rate: u32,
+    scratch_left: Vec<f32>,
+    scratch_right: Vec<f32>,
 }
 
-struct Mixer {
-    sample_rate: f32,
-    voices: Vec<Voice>,
-    clicks: Vec<Click>,
-    rng: u32,
-}
-
-impl Mixer {
-    fn new(sample_rate: f32) -> Self {
-        Self { sample_rate, voices: Vec::new(), clicks: Vec::new(), rng: 0x1234_5678 }
+impl AudioState {
+    fn empty() -> Self {
+        Self { synth: None, queue: Vec::new(), sample_rate: 48_000, scratch_left: Vec::new(), scratch_right: Vec::new() }
     }
 
-    fn delay_frames(&self, secs: f32) -> u32 {
-        (secs.max(0.0) * self.sample_rate) as u32
+    fn new(sample_rate: u32) -> Result<Self, String> {
+        let mut cursor = Cursor::new(SOUNDFONT_BYTES);
+        let sound_font = SoundFont::new(&mut cursor).map_err(|e| format!("加载 GeneralUser GS 失败：{e}"))?;
+        let settings = SynthesizerSettings::new(sample_rate as i32);
+        let synth = Synthesizer::new(&Arc::new(sound_font), &settings)
+            .map_err(|e| format!("初始化 MIDI 合成器失败：{e}"))?;
+        let mut state = Self::empty();
+        state.synth = Some(synth);
+        state.sample_rate = sample_rate;
+        Ok(state)
+    }
+
+    fn schedule_midi(&mut self, delay_secs: f32, channel: i32, command: i32, data1: i32, data2: i32) {
+        if self.synth.is_none() {
+            return;
+        }
+        let frames = (delay_secs.max(0.0) * self.sample_rate as f32).round() as u32;
+        self.queue.push(TimedMidi { frames, channel, command, data1, data2 });
+        // A score normally schedules events in increasing delay order. Keep the
+        // invariant explicit so note-offs, clicks and track resyncs interleave correctly.
+        self.queue.sort_by_key(|e| e.frames);
     }
 
     fn clear(&mut self) {
-        self.voices.clear();
-        self.clicks.clear();
+        self.queue.clear();
+        if let Some(synth) = &mut self.synth {
+            synth.reset();
+        }
     }
 
-    fn add_note(&mut self, midi: i32, delay_secs: f32, dur_secs: f32, amp: f32) {
-        let freq = 440.0 * 2f32.powf((midi as f32 - 69.0) / 12.0);
-        if !freq.is_finite() || !(25.0..5000.0).contains(&freq) {
+    fn fill<T>(&mut self, data: &mut [T], channels: usize)
+    where
+        T: SizedSample + FromSample<f32>,
+    {
+        let total_frames = data.len() / channels;
+        if total_frames == 0 {
             return;
         }
-        self.voices.push(Voice {
-            freq,
-            phase: 0.0,
-            phase_saw: 0.0,
-            t: 0.0,
-            dur: dur_secs.clamp(0.08, 4.0),
-            amp: amp.clamp(0.0, 0.8),
-            delay: self.delay_frames(delay_secs),
-            alive: true,
-        });
-    }
-
-    fn add_click(&mut self, kind: u8, delay_secs: f32, amp: f32) {
-        let freq = match kind {
-            0 => 1500.0,
-            1 => 1000.0,
-            _ => 760.0,
+        let Some(_) = self.synth else {
+            for sample in data.iter_mut() {
+                *sample = T::from_sample(0.0);
+            }
+            return;
         };
-        self.clicks.push(Click {
-            t: 0.0,
-            freq,
-            amp: amp.clamp(0.0, 0.9),
-            delay: self.delay_frames(delay_secs),
-            alive: true,
-        });
-    }
-
-    fn next_sample(&mut self) -> (f32, f32) {
-        let sr = self.sample_rate;
-        let dt = 1.0 / sr;
-        let mut left = 0.0f32;
-        let mut right = 0.0f32;
-
-        for voice in &mut self.voices {
-            if !voice.alive {
+        let mut pos = 0usize;
+        while pos < total_frames {
+            while self.queue.first().map(|e| e.frames == 0).unwrap_or(false) {
+                let e = self.queue.remove(0);
+                if let Some(synth) = &mut self.synth {
+                    synth.process_midi_message(e.channel, e.command, e.data1, e.data2);
+                }
+            }
+            let available = total_frames - pos;
+            let chunk = self
+                .queue
+                .first()
+                .map(|e| (e.frames as usize).min(available))
+                .unwrap_or(available);
+            if chunk == 0 {
                 continue;
             }
-            if voice.delay > 0 {
-                voice.delay -= 1;
-                continue;
+            self.scratch_left.resize(chunk, 0.0);
+            self.scratch_right.resize(chunk, 0.0);
+            {
+                let Some(synth) = &mut self.synth else { break; };
+                synth.render(&mut self.scratch_left[..chunk], &mut self.scratch_right[..chunk]);
             }
-            if voice.t > voice.dur + 0.35 {
-                voice.alive = false;
-                continue;
+            for i in 0..chunk {
+                let frame = (pos + i) * channels;
+                let l = self.scratch_left[i];
+                let r = self.scratch_right[i];
+                for c in 0..channels {
+                    let v = if channels == 1 {
+                        l
+                    } else if c % 2 == 0 {
+                        l
+                    } else {
+                        r
+                    };
+                    data[frame + c] = T::from_sample(v.clamp(-1.0, 1.0));
+                }
             }
-            let attack = (voice.t / 0.006).clamp(0.0, 1.0);
-            let decay = (-voice.t * 1.35).exp();
-            let release = if voice.t > voice.dur {
-                ((voice.dur + 0.35 - voice.t) / 0.35).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let body = voice.phase.sin() * 0.68;
-            let edge = (voice.phase_saw / std::f32::consts::PI - 1.0) * 0.16;
-            let s = (body + edge) * attack * decay * release * voice.amp;
-            left += s * 0.92;
-            right += s * 1.0;
-            voice.phase = (voice.phase + TAU * voice.freq * dt).rem_euclid(TAU);
-            voice.phase_saw = (voice.phase_saw + TAU * voice.freq * 1.003 * dt).rem_euclid(TAU);
-            voice.t += dt;
+            for e in &mut self.queue {
+                e.frames = e.frames.saturating_sub(chunk as u32);
+            }
+            pos += chunk;
         }
-        self.voices.retain(|v| v.alive);
-
-        let mut rng = self.rng;
-        for click in &mut self.clicks {
-            if !click.alive {
-                continue;
-            }
-            if click.delay > 0 {
-                click.delay -= 1;
-                continue;
-            }
-            if click.t > 0.12 {
-                click.alive = false;
-                continue;
-            }
-            let env = (-click.t * 48.0).exp();
-            let body = (TAU * click.freq * click.t).sin() * 0.7;
-            let noise = if click.t < 0.018 {
-                let mut x = rng;
-                x ^= x << 13;
-                x ^= x >> 17;
-                x ^= x << 5;
-                rng = x;
-                ((x as f32 / u32::MAX as f32) * 2.0 - 1.0) * 0.3 * (1.0 - click.t / 0.018)
-            } else {
-                0.0
-            };
-            let s = (body + noise) * env * click.amp;
-            left += s * 0.82;
-            right += s * 0.82;
-            click.t += dt;
-        }
-        self.rng = rng;
-        self.clicks.retain(|c| c.alive);
-        (left.clamp(-1.0, 1.0), right.clamp(-1.0, 1.0))
     }
 }
 
@@ -251,29 +224,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mixer_produces_sound_for_a_note_and_then_becomes_silent() {
-        let mut m = Mixer::new(48_000.0);
-        m.add_note(69, 0.0, 0.2, 0.4);
-        let mut peak = 0.0f32;
-        for _ in 0..9000 {
-            let (l, _) = m.next_sample();
-            peak = peak.max(l.abs());
-        }
-        assert!(peak > 0.05, "note should be audible");
-        // Run well past the note's lifetime; the mixer must release it.
-        for _ in 0..40_000 {
-            let _ = m.next_sample();
-        }
-        assert!(m.voices.is_empty(), "finished voices are pruned");
+    fn embedded_soundfont_loads_and_has_guitar_presets() {
+        let mut cursor = Cursor::new(SOUNDFONT_BYTES);
+        let sf = SoundFont::new(&mut cursor).expect("GeneralUser GS must parse");
+        let names: Vec<&str> = sf.get_presets().iter().map(|p| p.get_name()).collect();
+        assert!(names.iter().any(|n| n.to_ascii_lowercase().contains("guitar")), "guitar presets present: {:?}", names.iter().filter(|n| n.to_ascii_lowercase().contains("guitar")).collect::<Vec<_>>());
     }
 
     #[test]
-    fn clear_stops_queued_audio_immediately() {
-        let mut m = Mixer::new(48_000.0);
-        m.add_note(60, 0.25, 1.0, 0.4);
-        m.add_click(0, 0.1, 0.4);
-        m.clear();
-        assert!(m.voices.is_empty() && m.clicks.is_empty());
-        assert_eq!(m.next_sample(), (0.0, 0.0));
+    fn midi_queue_is_sorted_and_channel_messages_render_audio() {
+        let mut state = AudioState::new(48_000).expect("synth with embedded bank");
+        state.schedule_midi(0.02, 0, 0x90, 60, 110);
+        state.schedule_midi(0.0, 0, 0xC0, 27, 0);
+        state.schedule_midi(0.08, 0, 0x80, 60, 0);
+        assert!(state.queue.windows(2).all(|w| w[0].frames <= w[1].frames));
+        let mut left = vec![0.0f32; 7000];
+        let mut right = vec![0.0f32; 7000];
+        let Some(synth) = &mut state.synth else { panic!("synth missing"); };
+        synth.process_midi_message(0, 0xC0, 27, 0);
+        synth.note_on(0, 60, 110);
+        synth.render(&mut left[..4800], &mut right[..4800]);
+        let peak = left.iter().chain(right.iter()).fold(0.0f32, |a, s| a.max(s.abs()));
+        assert!(peak > 0.005, "guitar note should produce audible PCM, peak={peak}");
+        state.clear();
+        assert!(state.queue.is_empty());
     }
 }

@@ -1,33 +1,35 @@
 # GP Studio
 
-A native, local-first Guitar Pro score reader and practice player written in Rust.
+A native, local-first Guitar Pro score reader and multi-track practice player written in Rust.
 
-GP Studio opens GP8 containers, lays out and rasterises every page, then plays a
-follow-along playhead with synthesized note audio and a metronome. The whole
-application is one native desktop process: **no HTTP server, no port, no browser
-iframe, no WebView, no WebAudio**.
+GP Studio opens GP8 containers, lays out and rasterises every page, then plays
+all tracks together through a sampled General MIDI SoundFont. The whole application
+is one native desktop process: **no HTTP server, no port, no browser iframe, no
+WebView, no WebAudio**.
 
 ![GP Studio](docs/screenshot.png)
 
 ## Features
 
-- **Native desktop window** - eframe / egui opens a real application window with custom-drawn controls.
+- **Native desktop window** - eframe / egui, custom-drawn dark interface.
 - **Open real GP files** - GP8 `.gp` (ZIP + GPIF), `.gpx` (BCFZ/BCFS + GPIF), bare `.gpif`; button, Ctrl+O or drag-and-drop.
 - **Full score view** - every page and system; TAB and five-line notation; zoom from fit-width to 200%.
-- **Track / voice / staff selection** - pick a track, voice 1-2, and automatic, TAB or notation display.
-- **Synthesized note playback** - cpal pushes a compact WebAudio-free pluck (triangle + saw, decay envelope) to the default output device. The 声音 switch and volume slider are in the transport bar.
-- **Independent metronome** - synthesized click with accent, subdivisions and volume; separate from notes.
+- **Guitar Pro-style track system** - every track is played at once with its own instrument, mute, solo, volume and pan; click a track name to switch the score page while the mix keeps playing.
+- **Sampled instruments** - RustySynth + GeneralUser GS SoundFont: nylon/steel acoustic, clean, muted, overdrive and distortion guitars, electric bass, piano, strings, voice and GM percussion. 16 instrument programs can be selected per track; drums are mapped to GM channel 10.
+- **Independent metronome** - GM wood-block clicks with accent, subdivisions and master volume; separate from the track mix.
 - **Practice tools** - speed 0.5-2x, loop, follow-scroll, click the score to seek, keyboard Space / arrows / Home / End.
 - **File library** - recent projects with title, format and bar count, persisted locally under `%LOCALAPPDATA%\GPStudio`.
 - **Private by construction** - no network code in the app; no telemetry; no uploads.
 
 ## Run
 
-Requirements: Windows 10/11 and a current stable Rust toolchain.
+Requirements: Windows 10/11 and a current stable Rust toolchain. The 32 MB
+GeneralUser GS SoundFont is embedded into the executable, so the release binary is
+self-contained (about 50 MB).
 
 ~~~powershell
 cargo build --release
-.\target\release\gp-studio.exe "D:\scores\song.gp"
+.\target\release\gp-studio.exe "D:\scores\song.gpx"
 ~~~
 
 Double-click the executable to start with an empty library, or pass a score to
@@ -56,12 +58,23 @@ crates/
   gp-container/   .gp ZIP and .gpx BCFZ/BCFS container readers
   gp-gpif/        GPIF XML model and score metadata
   gp-layout/      horizontal/vertical page layout
-  gp-render/      note engraving, SVG, timeline and pitch extraction
+  gp-render/      note engraving, SVG, timeline, pitch extraction and shared bar clock
   gp-studio/      native desktop application
-    src/main.rs   eframe/egui window, file library, transport, playhead
-    src/score.rs  GPIF load, SVG pages, resvg rasterisation, page textures
-    src/audio.rs  cpal output, additive pluck voices, click synth, mixer
+    src/main.rs   eframe/egui window, file library, track mixer, transport, playhead
+    src/score.rs  GPIF load, SVG pages, resvg rasterisation, all-track MIDI event extraction
+    src/audio.rs  RustySynth SoundFont engine, cpal output, delayed MIDI event queue
+assets/
+  GeneralUser-GS.sf2          embedded GM/GS SoundFont (2.0.3)
+  GeneralUser-GS-LICENSE.txt  upstream soundfont license
 ~~~
+
+### Track system
+
+Each GP track becomes one mixer strip and one MIDI channel. All tracks share a
+single bar clock (the longest grid across staffs for each master bar), so switching
+the viewed track or voice never changes the timeline. Repeats are unrolled identically
+for every track. Mute/solo and instrument changes resynchronise at the current
+playhead; volume and pan update the MIDI engine live.
 
 ### Why no port?
 
@@ -69,12 +82,21 @@ The first prototype used a Rust HTTP server plus a browser app window. That was 
 scaffold, not the final architecture. The current app uses:
 
 - **eframe/egui** for the window and all controls;
-- **resvg + tiny-skia** to rasterise the existing Rust SVG pages straight to textures;
-- **cpal** for PCM output;
+- **resvg + tiny-skia** to rasterise the Rust SVG pages straight to textures;
+- **RustySynth + GeneralUser GS + cpal** for the multi-track sampled output;
 - **rfd** for the native file picker.
 
 There is no listener and no browser process: check with Task Manager or
 `Get-NetTCPConnection -OwningProcess <pid>`.
+
+## Third-party audio
+
+- **RustySynth 1.3.8** - pure-Rust SoundFont synthesizer by Sinshu, MIT license:
+  https://github.com/sinshu/rustysynth
+- **GeneralUser GS 2.0.3** - SoundFont by S. Christian Collins, free to use and
+  redistribute in software projects under its author license:
+  https://github.com/mrbumpy409/GeneralUser-GS
+  The license text is included at `assets/GeneralUser-GS-LICENSE.txt`.
 
 ## Tests
 
@@ -82,8 +104,9 @@ There is no listener and no browser process: check with Task Manager or
 cargo test --workspace
 ~~~
 
-The suite covers the engine crates, GP8/GPX smoke loading, the native mixer,
-note duration/release and queue clearing.
+The suite covers the engine crates, GP8/GPX smoke loading, embedded SoundFont
+parsing and guitar preset presence, MIDI render producing non-silent PCM, and
+delayed MIDI message ordering.
 
 ## License
 
