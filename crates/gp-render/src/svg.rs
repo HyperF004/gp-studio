@@ -148,6 +148,32 @@ fn emit(s: &mut String, item: &Item) {
                 iy2 = by + inner,
             ));
         }
+        Item::Polyline { points, width_mm, class, data } => {
+            let pts = points
+                .iter()
+                .map(|(x, y)| format!("{:.3},{:.3}", x * PX_PER_MM, y * PX_PER_MM))
+                .collect::<Vec<_>>()
+                .join(" ");
+            s.push_str(&format!(
+                "    <polyline class=\"{}\" points=\"{}\" fill=\"none\" stroke=\"#000\" stroke-width=\"{:.4}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{}/>\n",
+                class,
+                pts,
+                width_mm * PX_PER_MM,
+                data_attr(data)
+            ));
+        }
+        Item::DashedLine { x1, y1, x2, y2, width_mm, class, data } => {
+            s.push_str(&format!(
+                "    <line class=\"{}\" x1=\"{:.4}\" y1=\"{:.4}\" x2=\"{:.4}\" y2=\"{:.4}\" stroke=\"#000\" stroke-width=\"{:.4}\" stroke-dasharray=\"5 4\"{}/>\n",
+                class,
+                x1 * PX_PER_MM,
+                y1 * PX_PER_MM,
+                x2 * PX_PER_MM,
+                y2 * PX_PER_MM,
+                width_mm * PX_PER_MM,
+                data_attr(data)
+            ));
+        }
         Item::Text {
             x,
             y,
@@ -172,9 +198,10 @@ fn emit(s: &mut String, item: &Item) {
                     data_attr(data),
                     escape(text)
                 ));
-            } else if *class == "technique" {
+            } else if matches!(*class, "technique" | "bend-label" | "palm-mute") {
                 s.push_str(&format!(
-                    "    <text class=\"technique\" x=\"{:.4}\" y=\"{:.4}\" font-family=\"Arial, Helvetica, sans-serif\" font-size=\"{:.4}\" font-weight=\"700\" font-style=\"italic\" text-anchor=\"{}\" fill=\"#000\"{}>{}</text>\n",
+                    "    <text class=\"{}\" x=\"{:.4}\" y=\"{:.4}\" font-family=\"Arial, Helvetica, sans-serif\" font-size=\"{:.4}\" font-weight=\"700\" text-anchor=\"{}\" fill=\"#000\"{}>{}</text>\n",
+                    class,
                     x * PX_PER_MM,
                     y * PX_PER_MM,
                     size_mm * PX_PER_MM,

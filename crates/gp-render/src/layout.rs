@@ -180,6 +180,23 @@ pub enum Item {
         class: &'static str,
         data: Vec<(&'static str, String)>,
     },
+    /// A stroked open path (hammer-on/pull-off slur, bend curve).
+    Polyline {
+        points: Vec<(f64, f64)>,
+        width_mm: f64,
+        class: &'static str,
+        data: Vec<(&'static str, String)>,
+    },
+    /// A straight dashed line (palm-mute P.M. bracket).
+    DashedLine {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        width_mm: f64,
+        class: &'static str,
+        data: Vec<(&'static str, String)>,
+    },
 }
 
 /// One placed note: what the residual tests compare against the oracle.
@@ -334,6 +351,8 @@ pub fn render_page(
     let first_top = opts.first_system_top_mm;
 
     let mut tie_ends: Vec<TieEnd> = Vec::new();
+    let mut hopo_starts: Vec<HopoPos> = Vec::new();
+    let mut hopo_ends: Vec<HopoPos> = Vec::new();
     let mut page_of = vec![0usize; slices.len()];
     let mut top_of = vec![0f64; slices.len()];
     {
@@ -570,6 +589,8 @@ pub fn render_page(
                             opts,
                             opts.page,
                             &mut tie_ends,
+                            &mut hopo_starts,
+                            &mut hopo_ends,
                         ) {
                             spans.push(span);
                         }
@@ -637,6 +658,7 @@ pub fn render_page(
     // Ties are resolved once the whole page exists: they cross barlines and
     // systems, so they cannot be drawn beat by beat.
     draw_ties(&mut items, &tie_ends, space);
+    draw_hopo_arcs(&mut items, &hopo_starts, &hopo_ends, space);
 
     Ok(Page {
         width_mm: style.page_w_mm,
@@ -701,13 +723,193 @@ fn tab_block_metrics(beat: &BeatModel, x: f64, x_end: f64, space: f64, line_ys: 
     // The text is drawn with text-anchor=middle, so this IS the glyph centre.
     (x + slot * 0.5, widest, anchor_y)
 }
-/// Musical technique letters shown next to a note: T for tapped notes and
-/// H/P on the origin of a hammer-on / pull-off pair.
+/// Standalone technique letter next to a note. Hammer-on/pull-off letters are
+/// drawn above their connecting slur by draw_hopo_arcs instead.
 fn technique_label(n: &NoteModel) -> Option<&'static str> {
-    if n.tapped {
-        Some("T")
+    if n.tapped { Some("T") } else { None }
+}
+
+/// Position of one end of a hammer-on / pull-off slur.
+#[derive(Clone, Debug)]
+struct HopoPos {
+    mb: usize,
+    string: i32,
+    x: f64,
+    y: f64,
+    mark: Option<&'static str>,
+}
+
+fn cubic(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let u = 1.0 - t;
+    u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
+}
+
+/// Draw the slurs connecting each HOPO origin to its next destination on the
+/// same string, with the H/P letter above the arc (Guitar Pro style).
+fn draw_hopo_arcs(items: &mut Vec<Item>, starts: &[HopoPos], ends: &[HopoPos], space: f64) {
+    for start in starts {
+        let Some(end) = ends
+            .iter()
+            .filter(|e| e.mb == start.mb && e.string == start.string && e.x > start.x + 0.05)
+            .min_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+        else { continue; };
+        let base_y = start.y.min(end.y);
+        let mut x0 = start.x + space * 0.30;
+        let mut x1 = end.x - space * 0.30;
+        if x1 - x0 < space * 0.45 {
+            x0 = start.x;
+            x1 = end.x;
+        }
+        if x1 <= x0 + 0.05 { continue; }
+        let bulge = (space * 0.58).max(1.0);
+        let ctrl_y = base_y - 2.0 * bulge;
+        let mut points = Vec::with_capacity(15);
+        for i in 0..=14 {
+            let t = i as f64 / 14.0;
+            let u = 1.0 - t;
+            let x = u * u * x0 + 2.0 * u * t * ((x0 + x1) * 0.5) + t * t * x1;
+            let y = u * u * base_y + 2.0 * u * t * ctrl_y + t * t * base_y;
+            points.push((x, y));
+        }
+        let mark = start.mark.unwrap_or("H");
+        let data = vec![
+            ("mb", start.mb.to_string()),
+            ("string", start.string.to_string()),
+            ("mark", mark.to_string()),
+        ];
+        items.push(Item::Polyline { points, width_mm: 0.23, class: "hopo-slur", data: data.clone() });
+        items.push(Item::Text {
+            x: (x0 + x1) * 0.5,
+            y: base_y - bulge - 0.30 * space,
+            size_mm: (space * 0.92).max(1.15),
+            text: mark.to_string(),
+            anchor: "middle",
+            class: "technique",
+            data,
+        });
+    }
+}
+
+fn bend_label(percent: f32) -> String {
+    let p = percent.max(0.0);
+    if p >= 145.0 {
+        "1½".to_string()
+    } else if p >= 92.0 {
+        "full".to_string()
+    } else if p >= 70.0 {
+        "¾".to_string()
+    } else if p >= 46.0 {
+        "½".to_string()
+    } else if p >= 20.0 {
+        "¼".to_string()
     } else {
-        n.hopo_mark
+        String::new()
+    }
+}
+
+/// Draw a Guitar Pro-style bend: a curved rise and open arrowhead (or an
+/// up-and-down arch for a bend-and-release), with the interval printed on top.
+#[allow(clippy::too_many_arguments)]
+fn draw_bend(items: &mut Vec<Item>, bend: &crate::model::BendData, x: f64, y_base: f64, space: f64, mb: usize, beat: usize, string: i32, tab: bool) {
+    let origin = bend.origin as f64;
+    let dest = bend.dest as f64;
+    let peak = origin.max(bend.middle as f64).max(dest);
+    let rise_value = (peak - origin).max(0.0);
+    let semitones = rise_value / 100.0 * 2.0;
+    let start_x = x + space * 0.28;
+    let start_y = if tab { y_base - space * 1.15 } else { y_base - space * 0.72 };
+    let top_x = x + space * (1.05 + semitones * 0.08);
+    let height = space * (1.10 + 0.60 * semitones.max(0.4));
+    let top_y = start_y - height;
+    let release = dest + 5.0 < peak;
+    let data = vec![
+        ("mb", mb.to_string()),
+        ("beat", beat.to_string()),
+        ("string", string.to_string()),
+        ("kind", if release { "bend-release".to_string() } else { "bend".to_string() }),
+        ("peak", format!("{:.1}", peak)),
+    ];
+    let mut points: Vec<(f64, f64)> = Vec::new();
+    let label_x;
+    let label_y;
+    if release {
+        let end_x = top_x + space * 1.15;
+        let apex_x = (start_x + end_x) * 0.5;
+        let end_drop = ((peak - dest).max(0.0) / 100.0 * 2.0) * space * 0.42;
+        let end_y = top_y + end_drop;
+        for i in 0..=14 {
+            let t = i as f64 / 14.0;
+            points.push((cubic(start_x, start_x + space * 0.45, apex_x, apex_x, t), cubic(start_y, start_y, top_y, top_y, t)));
+        }
+        for i in 1..=14 {
+            let t = i as f64 / 14.0;
+            points.push((cubic(apex_x, apex_x, end_x - space * 0.35, end_x, t), cubic(top_y, top_y, end_y, end_y, t)));
+        }
+        label_x = apex_x;
+        label_y = top_y - space * 0.27;
+    } else {
+        for i in 0..=14 {
+            let t = i as f64 / 14.0;
+            points.push((cubic(start_x, start_x + space * 0.72, top_x, top_x, t), cubic(start_y, start_y, top_y - height * 0.10, top_y, t)));
+        }
+        let wing = (space * 0.34).max(0.85);
+        for (wx, wy) in [(top_x - wing * 0.62, top_y + wing * 1.05), (top_x + wing * 0.62, top_y + wing * 1.05)] {
+            items.push(Item::Line {
+                x1: wx,
+                y1: wy,
+                x2: top_x,
+                y2: top_y,
+                width_mm: 0.23,
+                class: "bend-arrow",
+                data: data.clone(),
+            });
+        }
+        label_x = top_x;
+        label_y = top_y - space * 0.27;
+    }
+    items.push(Item::Polyline { points, width_mm: 0.23, class: "bend", data: data.clone() });
+    let label = bend_label(peak as f32);
+    if !label.is_empty() {
+        items.push(Item::Text {
+            x: label_x,
+            y: label_y,
+            size_mm: (space * 0.90).max(1.15),
+            text: label,
+            anchor: "middle",
+            class: "bend-label",
+            data,
+        });
+    }
+}
+
+/// Draw the P.M. dashed bracket and its start label / end tick.
+#[allow(clippy::too_many_arguments)]
+fn draw_palm_mute(items: &mut Vec<Item>, beat: &BeatModel, mb: usize, beat_index: usize, x: f64, x_end: f64, line_ys: &[f64], space: f64) {
+    let Some(top) = line_ys.iter().cloned().fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.min(v)))) else { return; };
+    let y = top - space * 1.65;
+    let data = vec![("mb", mb.to_string()), ("beat", beat_index.to_string())];
+    items.push(Item::DashedLine { x1: x, y1: y, x2: x_end, y2: y, width_mm: 0.22, class: "palm-mute-line", data: data.clone() });
+    if beat.palm_mute_start {
+        items.push(Item::Text {
+            x: x + space * 0.20,
+            y: y - space * 0.32,
+            size_mm: (space * 0.92).max(1.15),
+            text: "P.M.".to_string(),
+            anchor: "start",
+            class: "palm-mute",
+            data: data.clone(),
+        });
+    }
+    if beat.palm_mute_end {
+        items.push(Item::Line {
+            x1: x_end,
+            y1: y - space * 0.50,
+            x2: x_end,
+            y2: y + space * 0.50,
+            width_mm: 0.22,
+            class: "palm-mute-tick",
+            data,
+        });
     }
 }
 
@@ -727,6 +929,8 @@ fn draw_beat(
     opts: &RenderOptions,
     _page: usize,
     ties: &mut Vec<TieEnd>,
+    hopo_starts: &mut Vec<HopoPos>,
+    hopo_ends: &mut Vec<HopoPos>,
 ) -> Option<StemSpan> {
     let dur = beat.duration.to_f64();
     let slot_end = x_end;
@@ -783,6 +987,10 @@ fn draw_beat(
     }
 
 
+    if beat.notes.iter().any(|n| n.palm_muted) {
+        draw_palm_mute(items, beat, mb, beat_index, x, x_end, line_ys, space);
+    }
+
     // The first note of a beat decides the stem direction (GP8 stores it per beat).
     // TAB numbers are centred in their beat slot instead of hugging its left
     // edge; the stem then sits a fixed gap to the right of the whole number
@@ -831,6 +1039,17 @@ fn draw_beat(
                         ("string", n.string.to_string()),
                     ],
                 });
+            }
+            let hopo_y = y + baseline_shift - space * 1.34;
+            if n.hopo_origin {
+                hopo_starts.push(HopoPos { mb, string: n.string, x: text_x, y: hopo_y, mark: n.hopo_mark });
+            }
+            // Every note is a potential slur destination: some GP8 files only
+            // write HopoOrigin on the start and expect the next same-string note
+            // to be the destination.
+            hopo_ends.push(HopoPos { mb, string: n.string, x: text_x, y: hopo_y, mark: n.hopo_mark });
+            if let Some(bend) = &n.bend {
+                draw_bend(items, bend, text_x, y + baseline_shift, space, mb, beat_index, n.string, true);
             }
             // Tablature carries no noteheads, so the **stem is the only cue for
             // the note value**. GP8 draws it from the note's own string line down
@@ -986,6 +1205,15 @@ fn draw_beat(
                         ("string", n.string.to_string()),
                     ],
                 });
+            }
+            let hopo_y = y - space * 0.92;
+            if n.hopo_origin {
+                hopo_starts.push(HopoPos { mb, string: n.string, x, y: hopo_y, mark: n.hopo_mark });
+            }
+            // Every note can be the destination of a preceding HOPO origin.
+            hopo_ends.push(HopoPos { mb, string: n.string, x, y: hopo_y, mark: n.hopo_mark });
+            if let Some(bend) = &n.bend {
+                draw_bend(items, bend, x, y, space, mb, beat_index, n.string, false);
             }
             if let Some(acc) = n.accidental.as_deref() {
                 let code = match acc {
@@ -1421,9 +1649,14 @@ fn parse_time(text: &str) -> Option<(u8, u8)> {
 }
 
 fn fret_text(n: &NoteModel) -> String {
-    match n.fret {
+    let base = match n.fret {
         Some(f) => f.to_string(),
         None => "0".to_string(),
+    };
+    if n.tie_destination {
+        format!("({base})")
+    } else {
+        base
     }
 }
 

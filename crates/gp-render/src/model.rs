@@ -23,6 +23,19 @@ use anyhow::{Context, Result};
 use gp_gpif::Element;
 use gp_layout::Rat;
 
+/// Guitar Pro bend shape. Values are percentages of a whole tone
+/// (100 = two semitones); offsets are percentages of the note's beat (0..100).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BendData {
+    pub origin: f32,
+    pub middle: f32,
+    pub dest: f32,
+    pub origin_offset: f32,
+    pub middle_offset1: f32,
+    pub middle_offset2: f32,
+    pub dest_offset: f32,
+}
+
 /// One drawn note.
 #[derive(Clone, Debug, Default)]
 pub struct NoteModel {
@@ -57,6 +70,10 @@ pub struct NoteModel {
     pub let_ring: bool,
     /// Resolved display mark on a HOPO origin: "H" or "P".
     pub hopo_mark: Option<&'static str>,
+    /// Palm-muted (P.M.) note: GPIF PalmMuted property.
+    pub palm_muted: bool,
+    /// Bend curve, present when GPIF Bended is enabled.
+    pub bend: Option<BendData>,
 }
 
 /// One beat of one voice.
@@ -75,6 +92,10 @@ pub struct BeatModel {
     /// heuristic when it is present.
     pub stem_orientation: Option<String>,
     pub has_freetext: bool,
+    /// First beat of a continuous palm-mute run (annotated across bars).
+    pub palm_mute_start: bool,
+    /// Last beat of a continuous palm-mute run.
+    pub palm_mute_end: bool,
 }
 
 /// One bar of one track slot.
@@ -200,6 +221,8 @@ impl ScoreModel {
                             .child_text("TransposedPitchStemOrientation")
                             .map(|s| s.trim().to_string()),
                         has_freetext: b.child("FreeText").is_some(),
+                        palm_mute_start: false,
+                        palm_mute_end: false,
                     },
                 );
             }
@@ -311,6 +334,54 @@ impl ScoreModel {
             }
         }
 
+        // Palm-mute runs: mark the first and last beat of each uninterrupted
+        // sequence of P.M. notes, across barlines, so one dashed line with a
+        // single "P.M." label spans the whole run.
+        let mut pm_starts: Vec<(i64, usize, usize)> = Vec::new();
+        let mut pm_ends: Vec<(i64, usize, usize)> = Vec::new();
+        if let Some(first) = master_bars.first() {
+            let slots = first.bar_ids.len();
+            for slot in 0..slots {
+                for vi in 0..4 {
+                    let mut prev_muted = false;
+                    let mut last_muted: Option<(i64, usize, usize)> = None;
+                    for mb in &master_bars {
+                        let Some(bid) = mb.bar_ids.get(slot).copied() else { prev_muted = false; last_muted = None; continue; };
+                        let Some(bar) = bars.get(&bid) else { prev_muted = false; last_muted = None; continue; };
+                        let Some(voice) = bar.voices.get(vi) else { prev_muted = false; continue; };
+                        for (bi, beat) in voice.iter().enumerate() {
+                            let muted = beat.notes.iter().any(|n| n.palm_muted);
+                            if muted && !prev_muted {
+                                pm_starts.push((bid, vi, bi));
+                            }
+                            if !muted && prev_muted {
+                                if let Some(pos) = last_muted.take() {
+                                    pm_ends.push(pos);
+                                }
+                            }
+                            if muted {
+                                last_muted = Some((bid, vi, bi));
+                            }
+                            prev_muted = muted;
+                        }
+                    }
+                    if let Some(pos) = last_muted {
+                        pm_ends.push(pos);
+                    }
+                }
+            }
+        }
+        for (bid, vi, bi) in pm_starts {
+            if let Some(beat) = bars.get_mut(&bid).and_then(|b| b.voices.get_mut(vi)).and_then(|v| v.get_mut(bi)) {
+                beat.palm_mute_start = true;
+            }
+        }
+        for (bid, vi, bi) in pm_ends {
+            if let Some(beat) = bars.get_mut(&bid).and_then(|b| b.voices.get_mut(vi)).and_then(|v| v.get_mut(bi)) {
+                beat.palm_mute_end = true;
+            }
+        }
+
         let mut tracks = Vec::new();
         if let Some(container) = root.child("Tracks") {
             for t in container.children_named("Track") {
@@ -392,6 +463,14 @@ impl ScoreModel {
 
 fn note_from(n: &Element) -> NoteModel {
     let mut out = NoteModel::default();
+    let mut bended = false;
+    let mut bend_origin_value: Option<f32> = None;
+    let mut bend_middle_value: Option<f32> = None;
+    let mut bend_dest_value: Option<f32> = None;
+    let mut bend_origin_offset: Option<f32> = None;
+    let mut bend_middle_offset1: Option<f32> = None;
+    let mut bend_middle_offset2: Option<f32> = None;
+    let mut bend_dest_offset: Option<f32> = None;
     if let Some(p) = n.child("Properties") {
         for prop in p.children_named("Property") {
             let Some(name) = prop.attr("name") else { continue };
@@ -462,6 +541,21 @@ fn note_from(n: &Element) -> NoteModel {
                 "LetRing" => {
                     out.let_ring = true;
                 }
+                "PalmMuted" | "PalmMute" => {
+                    if prop.child("Enable").is_some() || prop.children.is_empty() || !prop.text.trim().is_empty() {
+                        out.palm_muted = true;
+                    }
+                }
+                "Bended" => {
+                    bended = prop.child("Enable").is_some() || prop.children.is_empty() || !prop.text.trim().is_empty();
+                }
+                "BendOriginValue" => bend_origin_value = prop_float(prop),
+                "BendMiddleValue" => bend_middle_value = prop_float(prop),
+                "BendDestinationValue" => bend_dest_value = prop_float(prop),
+                "BendOriginOffset" => bend_origin_offset = prop_float(prop),
+                "BendMiddleOffset1" => bend_middle_offset1 = prop_float(prop),
+                "BendMiddleOffset2" => bend_middle_offset2 = prop_float(prop),
+                "BendDestinationOffset" => bend_dest_offset = prop_float(prop),
                 _ => {}
             }
         }
@@ -483,7 +577,28 @@ fn note_from(n: &Element) -> NoteModel {
     if n.child("Tapped").is_some() {
         out.tapped = true;
     }
+    if n.child("PalmMuted").is_some() || n.child("PalmMute").is_some() {
+        out.palm_muted = true;
+    }
+    if bended {
+        let origin = bend_origin_value.unwrap_or(0.0);
+        let dest = bend_dest_value.unwrap_or(100.0);
+        let middle = bend_middle_value.unwrap_or(dest.max(origin));
+        out.bend = Some(BendData {
+            origin,
+            middle,
+            dest,
+            origin_offset: bend_origin_offset.unwrap_or(0.0),
+            middle_offset1: bend_middle_offset1.unwrap_or(50.0),
+            middle_offset2: bend_middle_offset2.unwrap_or(50.0),
+            dest_offset: bend_dest_offset.unwrap_or(100.0),
+        });
+    }
     out
+}
+
+fn prop_float(prop: &Element) -> Option<f32> {
+    prop.child_text_ref("Float").and_then(|s| s.trim().parse::<f32>().ok())
 }
 
 /// Accidental text -> semitone offset.
@@ -576,6 +691,15 @@ mod tests {
                     <Property name="Fret"><Fret>5</Fret></Property>
                     <Property name="Midi"><Number>50</Number></Property>
                     <Property name="HopoOrigin"><Enable /></Property>
+                    <Property name="PalmMuted"><Enable /></Property>
+                    <Property name="Bended"><Enable /></Property>
+                    <Property name="BendOriginValue"><Float>0.000000</Float></Property>
+                    <Property name="BendMiddleValue"><Float>100.000000</Float></Property>
+                    <Property name="BendDestinationValue"><Float>100.000000</Float></Property>
+                    <Property name="BendOriginOffset"><Float>0.000000</Float></Property>
+                    <Property name="BendMiddleOffset1"><Float>50.000000</Float></Property>
+                    <Property name="BendMiddleOffset2"><Float>50.000000</Float></Property>
+                    <Property name="BendDestinationOffset"><Float>100.000000</Float></Property>
                 </Properties></Note>
                 <Note id="2"><Properties>
                     <Property name="String"><String>2</String></Property>
@@ -604,6 +728,9 @@ mod tests {
         let model = ScoreModel::from_dom(&root).expect("model parses");
         let beats = &model.bars.get(&10).expect("bar").voices[0];
         assert!(beats[0].notes[0].let_ring);
+        assert!(beats[0].notes[0].palm_muted, "PalmMuted property becomes P.M.");
+        let bend = beats[0].notes[0].bend.expect("Bended with full bend values parses");
+        assert_eq!((bend.origin, bend.middle, bend.dest), (0.0, 100.0, 100.0));
         assert_eq!(beats[0].notes[0].hopo_mark, Some("H"), "higher next fret is a hammer-on");
         assert!(beats[1].notes[0].hopo_origin && beats[1].notes[0].hopo_destination);
         assert_eq!(beats[1].notes[0].hopo_mark, Some("P"), "lower next fret is a pull-off");
