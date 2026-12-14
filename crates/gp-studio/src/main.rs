@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! GP Studio - native Rust desktop UI for reading and practising Guitar Pro scores.
 //!
 //! The application is a single native process: eframe/egui draws the window,
@@ -323,9 +325,12 @@ impl GpStudio {
 
     fn reload_current(&mut self, ctx: &egui::Context) {
         let Some(path) = self.current.as_ref().map(|d| d.info.path.clone()) else { return; };
-        self.pause();
+        let was_playing = self.playing;
         let old_pos = self.pos;
         let old_mix = std::mem::take(&mut self.mix);
+        // Keep the transport state. Rendering the newly selected track's pages
+        // takes a moment, after which the same playhead continues with the mix.
+        self.audio.clear();
         match score::load_document(ctx, &path, self.track, self.voice, self.staff) {
             Ok(doc) => {
                 let total = doc.timeline.total_sec;
@@ -339,6 +344,7 @@ impl GpStudio {
                 }).collect();
                 self.current = Some(doc);
                 self.pos = old_pos.min(total);
+                self.playing = was_playing;
                 self.next_note = self.mix.iter().map(|t| lower_note(&t.notes, self.pos)).collect();
                 self.last_tick = Instant::now();
                 self.follow_key = None;
@@ -347,10 +353,16 @@ impl GpStudio {
                 self.rebuild_clicks();
                 self.next_click = self.lower_click(self.pos);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{title} - GP Studio")));
+                ctx.request_repaint();
             }
             Err(e) => {
                 self.mix = old_mix;
                 self.error = Some(format!("{e:#}"));
+                self.playing = was_playing;
+                self.last_tick = Instant::now();
+                self.apply_mix();
+                self.reset_note_cursors();
+                self.next_click = self.lower_click(self.pos);
             }
         }
     }
@@ -667,7 +679,11 @@ impl GpStudio {
                     ui.horizontal(|ui| {
                         let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(3.0, 15.0), egui::Sense::hover());
                         ui.painter().rect_filled(bar_rect, 1.0, if audible { color } else { Color32::from_rgb(62, 68, 78) });
-                        let name_resp = ui.add(egui::Button::new(RichText::new(format!("{}. {}", i + 1, track.name)).size(11.5).strong().color(if active { TEXT } else if audible { Color32::from_rgb(203, 207, 214) } else { MUTED_2 })).frame(false)).on_hover_text("切换显示这条音轨的谱面");
+                        let name_w = (ui.available_width() - 54.0).max(90.0);
+                        let name_resp = ui.add_sized(
+                            Vec2::new(name_w, 22.0),
+                            egui::Button::new(RichText::new(format!("{}. {}", i + 1, track.name)).size(11.5).strong().color(if active { TEXT } else if audible { Color32::from_rgb(203, 207, 214) } else { MUTED_2 })).frame(false),
+                        ).on_hover_text("点击整行切换显示这条音轨的谱面");
                         if name_resp.clicked() { select_track = Some(i); }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let solo_color = if track.solo { ACCENT_DARK } else { TEXT };
@@ -692,12 +708,16 @@ impl GpStudio {
                     } else {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("音色").size(9.0).color(MUTED_2));
-                            egui::ComboBox::from_id_salt(("track-inst", i)).width(150.0).selected_text(track.instrument.as_str()).show_ui(ui, |ui| {
-                                for (program, label) in score::INSTRUMENTS {
-                                    if ui.selectable_value(&mut track.program, *program, *label).changed() {
-                                        track.instrument = (*label).to_string();
-                                        reset_mix = true;
+                            egui::ComboBox::from_id_salt(("track-inst", i)).width(158.0).selected_text(track.instrument.as_str()).show_ui(ui, |ui| {
+                                for (group, items) in score::INSTRUMENT_GROUPS {
+                                    ui.label(RichText::new(*group).size(8.5).strong().color(ACCENT));
+                                    for (program, label) in *items {
+                                        if ui.selectable_value(&mut track.program, *program, *label).changed() {
+                                            track.instrument = (*label).to_string();
+                                            reset_mix = true;
+                                        }
                                     }
+                                    ui.separator();
                                 }
                             });
                         });
@@ -748,15 +768,23 @@ impl GpStudio {
                 ui.label(RichText::new("当前乐谱").size(9.0).color(MUTED_2));
                 if let Some(doc) = &self.current {
                     ui.label(RichText::new(&doc.info.title).size(15.0).strong().color(TEXT));
-                    let artist = if doc.info.artist.is_empty() { String::new() } else { format!("{} · ", doc.info.artist) };
-                    ui.label(RichText::new(format!("{}{} · {} 轨 · {} 小节 · {} 页", artist, doc.info.format, doc.info.tracks.len(), doc.info.bars, doc.pages.len())).size(10.0).color(MUTED_2));
+                    let mut parts: Vec<String> = Vec::new();
+                    if let Some(name) = doc.info.tracks.get(self.track) {
+                        parts.push(format!("查看 {}. {}", self.track + 1, name));
+                    }
+                    if !doc.info.artist.trim().is_empty() {
+                        parts.push(doc.info.artist.trim().to_string());
+                    }
+                    let prefix = if parts.is_empty() { String::new() } else { format!("{} · ", parts.join(" · ")) };
+                    ui.label(RichText::new(format!("{prefix}{} · {} 轨 · {} 小节 · {} 页", doc.info.format, doc.info.tracks.len(), doc.info.bars, doc.pages.len())).size(10.0).color(MUTED_2));
                 } else {
                     ui.label(RichText::new("未打开文件").size(15.0).strong().color(MUTED));
                     ui.label(RichText::new("选择一个 Guitar Pro 文件开始").size(10.0).color(MUTED_2));
                 }
             });
             if self.current.is_some() {
-                let tracks = self.current.as_ref().map(|d| d.info.tracks.clone()).unwrap_or_default();
+                // Track selection lives exclusively in the mixer on the left;
+                // the top bar only changes notation view settings.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     egui::ComboBox::from_id_salt("top-staff").width(84.0).selected_text(self.staff.label()).show_ui(ui, |ui| {
                         for i in 0..3 {
@@ -767,12 +795,6 @@ impl GpStudio {
                     egui::ComboBox::from_id_salt("top-voice").width(78.0).selected_text(format!("声部 {}", self.voice + 1)).show_ui(ui, |ui| {
                         for v in 0..2usize {
                             if ui.selectable_value(&mut self.voice, v, format!("声部 {}", v + 1)).changed() { reload = true; }
-                        }
-                    });
-                    let track_label = tracks.get(self.track).map(|n| format!("{}. {}", self.track + 1, n)).unwrap_or_else(|| "轨道".into());
-                    egui::ComboBox::from_id_salt("top-track").width(180.0).selected_text(track_label).show_ui(ui, |ui| {
-                        for (i, name) in tracks.iter().enumerate() {
-                            if ui.selectable_value(&mut self.track, i, format!("{}. {}", i + 1, name)).changed() { reload = true; }
                         }
                     });
                 });
@@ -912,7 +934,7 @@ impl GpStudio {
         let scroll_key = if follow_key.is_some() && follow_key != self.follow_key { self.follow_key = follow_key; follow_key } else { None };
 
         let mut seek_request: Option<f64> = None;
-        egui::ScrollArea::both().id_salt("score-stage").auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::both().id_salt(("score-stage", self.track, self.voice, self.staff.label())).auto_shrink([false, false]).show(ui, |ui| {
             ui.with_layout(Layout::top_down(Align::Center), |ui| {
                 ui.add_space(18.0);
                 for (idx, (tex, wmm, hmm)) in pages.iter().enumerate() {

@@ -33,6 +33,14 @@ pub struct NoteModel {
     pub midi: Option<i32>,
     /// Written pitch (Property name="TransposedPitch"): (step 0..6, octave, accidental -1/0/1).
     pub written: Option<(i32, i32, i32)>,
+    /// GPX chromatic pitch class from Property name="Tone"/<Step> (0 = C, 11 = B).
+    pub tone: Option<i32>,
+    /// GPX written octave from Property name="Octave"/<Number>.
+    pub octave: Option<i32>,
+    /// GPX percussion element id from Property name="Element"/<Element>.
+    pub element: Option<i32>,
+    /// GPX percussion variation id from Property name="Variation"/<Variation>.
+    pub variation: Option<i32>,
     /// Sharp / Natural / Flat from Property name="Element"; None = nothing drawn.
     pub accidental: Option<String>,
     pub tie_origin: bool,
@@ -89,6 +97,12 @@ pub struct TrackModel {
     pub tuning: Vec<i32>,
     /// True when the instrument reads as a guitar/bass family (tablature candidate).
     pub tab: bool,
+    /// General MIDI program declared by the track, when present (0-based).
+    pub midi_program: Option<u8>,
+    /// True when <GeneralMidi table="Percussion"> marks a drum track.
+    pub percussion: bool,
+    /// Sounding = written + transposition (GPX <PartSounding>/<TranspositionPitch>).
+    pub transposition: i32,
 }
 
 /// Everything the renderer needs beyond [gp_layout::Score].
@@ -249,24 +263,59 @@ impl ScoreModel {
         let mut tracks = Vec::new();
         if let Some(container) = root.child("Tracks") {
             for t in container.children_named("Track") {
-                let (strings, tuning) = t
+                let (mut strings, mut tuning) = t
                     .child("Staves")
                     .and_then(|s| s.child("Staff"))
                     .map(tuning_of)
                     .unwrap_or((0, Vec::new()));
-                let tab = t
-                    .child("InstrumentSet")
-                    .and_then(|i| i.child("Type"))
-                    .map(|c| {
-                        let v = c.text.trim().to_ascii_lowercase();
-                        v.contains("guitar") || v.contains("bass") || v.contains("stringed")
-                    })
+                // GPX stores the string tuning directly on the Track's Properties,
+                // while older GPIF stores it on Staff/Properties.
+                if tuning.is_empty() {
+                    let (s2, t2) = tuning_of(t);
+                    if !t2.is_empty() {
+                        strings = s2;
+                        tuning = t2;
+                    }
+                }
+                let instrument_ref = t
+                    .child("Instrument")
+                    .and_then(|i| i.attr("ref"))
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let tab = !tuning.is_empty()
+                    || instrument_ref.contains("gtr")
+                    || instrument_ref.contains("bass")
+                    || instrument_ref.contains("guitar")
+                    || t.child("InstrumentSet")
+                        .and_then(|i| i.child("Type"))
+                        .map(|c| {
+                            let v = c.text.trim().to_ascii_lowercase();
+                            v.contains("guitar") || v.contains("bass") || v.contains("stringed")
+                        })
+                        .unwrap_or(false);
+                let gm = t.child("GeneralMidi");
+                let midi_program = gm
+                    .and_then(|g| g.child_text("Program"))
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    .filter(|p| (0..=127).contains(p))
+                    .map(|p| p as u8);
+                let percussion = gm
+                    .and_then(|g| g.attr("table"))
+                    .map(|v| v.eq_ignore_ascii_case("Percussion"))
                     .unwrap_or(false);
+                let transposition = t
+                    .child("PartSounding")
+                    .and_then(|p| p.child_text("TranspositionPitch"))
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    .unwrap_or(0);
                 tracks.push(TrackModel {
                     name: t.child_text("Name").unwrap_or_default().trim().to_string(),
                     strings,
                     tuning,
                     tab,
+                    midi_program,
+                    percussion,
+                    transposition,
                 });
             }
         }
@@ -312,6 +361,16 @@ fn note_from(n: &Element) -> NoteModel {
                         .child_text_ref("Number")
                         .and_then(|s| s.trim().parse().ok())
                 }
+                "Tone" => {
+                    out.tone = prop
+                        .child_text_ref("Step")
+                        .and_then(|s| s.trim().parse().ok())
+                }
+                "Octave" => {
+                    out.octave = prop
+                        .child_text_ref("Number")
+                        .and_then(|s| s.trim().parse().ok())
+                }
                 "TransposedPitch" => {
                     if let Some(pitch) = prop.child("Pitch") {
                         let step = pitch
@@ -328,9 +387,15 @@ fn note_from(n: &Element) -> NoteModel {
                 }
                 "Element" => {
                     let v = prop.child_text("Element").unwrap_or_default().trim().to_string();
+                    out.element = v.parse::<i32>().ok();
                     if !v.is_empty() {
                         out.accidental = Some(v);
                     }
+                }
+                "Variation" => {
+                    out.variation = prop
+                        .child_text_ref("Variation")
+                        .and_then(|s| s.trim().parse().ok())
                 }
                 _ => {}
             }

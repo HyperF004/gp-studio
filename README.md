@@ -15,7 +15,7 @@ WebView, no WebAudio**.
 - **Open real GP files** - GP8 `.gp` (ZIP + GPIF), `.gpx` (BCFZ/BCFS + GPIF), bare `.gpif`; button, Ctrl+O or drag-and-drop.
 - **Full score view** - every page and system; TAB and five-line notation; zoom from fit-width to 200%.
 - **Guitar Pro-style track system** - every track is played at once with its own instrument, mute, solo, volume and pan; click a track name to switch the score page while the mix keeps playing.
-- **Sampled instruments** - RustySynth + GeneralUser GS SoundFont: nylon/steel acoustic, clean, muted, overdrive and distortion guitars, electric bass, piano, strings, voice and GM percussion. 16 instrument programs can be selected per track; drums are mapped to GM channel 10.
+- **Sampled instruments** - RustySynth + GeneralUser GS SoundFont with **62 grouped General MIDI instruments**: guitars, basses, keys and organ, strings and voices, brass and winds, synth and world. Every track has its own instrument dropdown; the score's declared GM program is used when known and drums are mapped to GM channel 10.
 - **Independent metronome** - GM wood-block clicks with accent, subdivisions and master volume; separate from the track mix.
 - **Practice tools** - speed 0.5-2x, loop, follow-scroll, click the score to seek, keyboard Space / arrows / Home / End.
 - **File library** - recent projects with title, format and bar count, persisted locally under `%LOCALAPPDATA%\GPStudio`.
@@ -61,7 +61,7 @@ crates/
   gp-render/      note engraving, SVG, timeline, pitch extraction and shared bar clock
   gp-studio/      native desktop application
     src/main.rs   eframe/egui window, file library, track mixer, transport, playhead
-    src/score.rs  GPIF load, SVG pages, resvg rasterisation, all-track MIDI event extraction
+    src/score.rs  GPIF load, SVG pages, resvg rasterisation, GPX pitch fallback (Midi / tuning+fret / Tone+Octave) and drum element mapping
     src/audio.rs  RustySynth SoundFont engine, cpal output, delayed MIDI event queue
 assets/
   GeneralUser-GS.sf2          embedded GM/GS SoundFont (2.0.3)
@@ -105,7 +105,7 @@ cargo test --workspace
 ~~~
 
 The suite covers the engine crates, GP8/GPX smoke loading, embedded SoundFont
-parsing and guitar preset presence, MIDI render producing non-silent PCM, and
+parsing and guitar preset presence, the queued MIDI-to-PCM render path, and
 delayed MIDI message ordering.
 
 ## License

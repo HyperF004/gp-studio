@@ -238,13 +238,10 @@ mod tests {
         state.schedule_midi(0.0, 0, 0xC0, 27, 0);
         state.schedule_midi(0.08, 0, 0x80, 60, 0);
         assert!(state.queue.windows(2).all(|w| w[0].frames <= w[1].frames));
-        let mut left = vec![0.0f32; 7000];
-        let mut right = vec![0.0f32; 7000];
-        let Some(synth) = &mut state.synth else { panic!("synth missing"); };
-        synth.process_midi_message(0, 0xC0, 27, 0);
-        synth.note_on(0, 60, 110);
-        synth.render(&mut left[..4800], &mut right[..4800]);
-        let peak = left.iter().chain(right.iter()).fold(0.0f32, |a, s| a.max(s.abs()));
+        // Drive the exact queue/fill path used by the cpal callback.
+        let mut pcm = vec![0.0f32; 2 * 24_000];
+        state.fill(&mut pcm, 2);
+        let peak = pcm.iter().fold(0.0f32, |a, s| a.max(s.abs()));
         assert!(peak > 0.005, "guitar note should produce audible PCM, peak={peak}");
         state.clear();
         assert!(state.queue.is_empty());

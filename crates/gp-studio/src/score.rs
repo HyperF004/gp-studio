@@ -74,28 +74,95 @@ pub struct LoadedDoc {
 }
 
 /// Instrument programs selectable in the track mixer. All are General MIDI
-/// programs present in GeneralUser GS; the first group covers guitar tracks.
-pub const INSTRUMENTS: &[(u8, &str)] = &[
-    (24, "Nylon Guitar"),
-    (25, "Steel Guitar"),
-    (27, "Clean Guitar"),
-    (28, "Muted Guitar"),
-    (29, "Overdrive Guitar"),
-    (30, "Distortion Guitar"),
-    (31, "Guitar Harmonics"),
-    (33, "Electric Bass"),
-    (34, "Pick Bass"),
-    (35, "Fretless Bass"),
-    (32, "Acoustic Bass"),
-    (0, "Piano"),
-    (16, "Organ"),
-    (48, "Strings"),
-    (52, "Choir"),
-    (53, "Voice Oohs"),
+/// programs present in GeneralUser GS, grouped like a Guitar Pro instrument list.
+pub const INSTRUMENT_GROUPS: &[(&str, &[(u8, &str)])] = &[
+    ("GUITARS", &[
+        (24, "Nylon Guitar"),
+        (25, "Steel Guitar"),
+        (26, "Jazz Guitar"),
+        (27, "Clean Guitar"),
+        (28, "Muted Guitar"),
+        (29, "Overdrive Guitar"),
+        (30, "Distortion Guitar"),
+        (31, "Guitar Harmonics"),
+    ]),
+    ("BASSES", &[
+        (32, "Acoustic Bass"),
+        (33, "Electric Bass"),
+        (34, "Pick Bass"),
+        (35, "Fretless Bass"),
+        (36, "Slap Bass 1"),
+        (37, "Slap Bass 2"),
+        (38, "Synth Bass 1"),
+        (39, "Synth Bass 2"),
+    ]),
+    ("KEYS & ORGAN", &[
+        (0, "Grand Piano"),
+        (1, "Bright Piano"),
+        (4, "Electric Piano 1"),
+        (5, "Electric Piano 2"),
+        (6, "Harpsichord"),
+        (7, "Clavinet"),
+        (16, "Drawbar Organ"),
+        (17, "Percussive Organ"),
+        (18, "Rock Organ"),
+        (19, "Church Organ"),
+        (21, "Accordion"),
+        (22, "Harmonica"),
+    ]),
+    ("STRINGS & VOICES", &[
+        (40, "Violin"),
+        (42, "Cello"),
+        (45, "Pizzicato Strings"),
+        (46, "Harp"),
+        (48, "String Ensemble"),
+        (49, "Slow Strings"),
+        (50, "Synth Strings 1"),
+        (51, "Synth Strings 2"),
+        (52, "Choir Aahs"),
+        (53, "Voice Oohs"),
+        (54, "Synth Voice"),
+    ]),
+    ("BRASS & WINDS", &[
+        (56, "Trumpet"),
+        (57, "Trombone"),
+        (58, "Tuba"),
+        (60, "French Horn"),
+        (61, "Brass Section"),
+        (65, "Alto Sax"),
+        (66, "Tenor Sax"),
+        (68, "Oboe"),
+        (71, "Clarinet"),
+        (73, "Flute"),
+        (75, "Pan Flute"),
+    ]),
+    ("SYNTH & WORLD", &[
+        (80, "Square Lead"),
+        (81, "Saw Lead"),
+        (85, "Lead 6 (Voice)"),
+        (88, "New Age Pad"),
+        (89, "Warm Pad"),
+        (90, "Polysynth Pad"),
+        (94, "Halo Pad"),
+        (98, "Crystal"),
+        (104, "Sitar"),
+        (105, "Banjo"),
+        (106, "Shamisen"),
+        (107, "Koto"),
+    ]),
 ];
 
+pub fn is_known_instrument(program: u8) -> bool {
+    INSTRUMENT_GROUPS.iter().any(|(_, items)| items.iter().any(|(p, _)| *p == program))
+}
+
 pub fn instrument_label(program: u8) -> &'static str {
-    INSTRUMENTS.iter().find(|(p, _)| *p == program).map(|(_, n)| *n).unwrap_or("Clean Guitar")
+    INSTRUMENT_GROUPS
+        .iter()
+        .flat_map(|(_, items)| items.iter())
+        .find(|(p, _)| *p == program)
+        .map(|(_, n)| *n)
+        .unwrap_or("Clean Guitar")
 }
 
 fn default_track_instrument(name: &str, tab: bool) -> (u8, bool) {
@@ -146,6 +213,63 @@ fn default_track_instrument(name: &str, tab: bool) -> (u8, bool) {
     (0, false)
 }
 
+const STEP_SEMITONES: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
+
+/// GP6/GP7/GP8 percussion element id -> GM drum note, indexed by Variation.
+/// Mapping derived from the community GPIF reverse-engineering work in alphaTab
+/// (PercussionMapper._gp6ElementAndVariationToArticulation).
+const DRUM_ELEMENTS: &[&[i32]] = &[
+    &[35, 35, 35],       // 0  Kick
+    &[38, 91, 37],       // 1  Snare: hit, rim shot, side stick
+    &[99, 100, 99],      // 2  Cowbell low
+    &[56, 100, 56],      // 3  Cowbell medium
+    &[102, 103, 102],    // 4  Cowbell high
+    &[43, 43, 43],       // 5  Tom very low
+    &[45, 45, 45],       // 6  Tom low
+    &[47, 47, 47],       // 7  Tom medium
+    &[48, 48, 48],       // 8  Tom high
+    &[50, 50, 50],       // 9  Tom very high
+    &[42, 92, 46],       // 10 Hi-Hat: closed, half, open
+    &[44, 44, 44],       // 11 Pedal Hi-Hat
+    &[57, 98, 57],       // 12 Crash medium
+    &[49, 97, 49],       // 13 Crash high
+    &[55, 95, 55],       // 14 Splash
+    &[51, 93, 53],       // 15 Ride: middle, edge, bell
+    &[52, 96, 52],       // 16 China
+];
+
+fn drum_note(element: Option<i32>, variation: Option<i32>) -> Option<i32> {
+    let row = DRUM_ELEMENTS.get(element? as usize)?;
+    let var = variation.unwrap_or(0).max(0) as usize;
+    Some(row[var.min(row.len() - 1)])
+}
+
+/// Resolve a sounding pitch from whichever representation a GPIF flavour uses:
+/// explicit Midi (GP8 .gp), string+fret with the track tuning (GPX guitars and
+/// basses), Tone+Octave (GPX synth/voice/piano), or TransposedPitch (older GPIF).
+fn note_sounding_midi(n: &model::NoteModel, tuning: &[i32], transposition: i32, drum: bool) -> Option<i32> {
+    if let Some(m) = n.midi {
+        return Some(m);
+    }
+    if drum {
+        if let Some(gm) = drum_note(n.element, n.variation) {
+            return Some(gm);
+        }
+    }
+    if let Some(fret) = n.fret {
+        if let Some(base) = tuning.get(n.string.max(0) as usize) {
+            return Some(base + fret);
+        }
+    }
+    if let (Some(tone), Some(octave)) = (n.tone, n.octave) {
+        return Some(12 * (octave + 1) + tone + transposition);
+    }
+    if let Some((step, octave, acc)) = n.written {
+        return Some(12 * (octave + 1) + STEP_SEMITONES[step.rem_euclid(7) as usize] + acc + transposition);
+    }
+    None
+}
+
 fn build_track_audio(
     layout: &gp_layout::Score,
     model: &model::ScoreModel,
@@ -155,8 +279,22 @@ fn build_track_audio(
     let mut result = Vec::with_capacity(names.len());
     for (ti, name) in names.iter().enumerate() {
         let slot = layout.staff_slot_of_track(ti);
-        let tab = model.tracks.get(ti).map(|t| t.tab).unwrap_or(false);
-        let (program, drum) = default_track_instrument(name, tab);
+        let track_meta = model.tracks.get(ti);
+        let tab = track_meta.map(|t| t.tab).unwrap_or(false);
+        let (mut program, mut drum) = default_track_instrument(name, tab);
+        let tuning: Vec<i32> = track_meta.map(|t| t.tuning.clone()).unwrap_or_default();
+        let transposition = track_meta.map(|t| t.transposition).unwrap_or(0);
+        if let Some(t) = track_meta {
+            if t.percussion {
+                drum = true;
+                program = 0;
+            } else if let Some(p) = t.midi_program {
+                if is_known_instrument(p) {
+                    program = p;
+                    drum = false;
+                }
+            }
+        }
         let mut notes: Vec<TrackNote> = Vec::new();
         for (instance, step) in timeline.order.iter().enumerate() {
             let Some(clock) = timeline.bars.get(instance) else { continue; };
@@ -173,8 +311,9 @@ fn build_track_audio(
                         let mut pitches: Vec<i32> = beat
                             .notes
                             .iter()
-                            .filter(|n| n.midi.is_some() && !n.tie_destination && !n.ghost)
-                            .filter_map(|n| n.midi)
+                            .filter(|n| !n.tie_destination && !n.ghost)
+                            .filter_map(|n| note_sounding_midi(n, &tuning, transposition, drum))
+                            .filter(|m| (0..=127).contains(m))
                             .collect();
                         pitches.sort_unstable();
                         pitches.dedup();
