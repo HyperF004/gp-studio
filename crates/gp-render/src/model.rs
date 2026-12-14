@@ -279,12 +279,13 @@ impl ScoreModel {
                         if !voice[bi].notes[ni].hopo_origin {
                             continue;
                         }
-                        let mark = {
+                        let (mark, dest_pos) = {
                             let origin = &voice[bi].notes[ni];
                             let string = origin.string;
                             let mut mark = "H";
+                            let mut dest_pos = None;
                             'search: for bj in (bi + 1)..beat_count {
-                                for dest in &voice[bj].notes {
+                                for (di, dest) in voice[bj].notes.iter().enumerate() {
                                     if dest.string == string && !dest.ghost {
                                         let lower = match (origin.fret, dest.fret) {
                                             (Some(a), Some(b)) => b < a,
@@ -296,13 +297,20 @@ impl ScoreModel {
                                         if lower {
                                             mark = "P";
                                         }
+                                        dest_pos = Some((bj, di));
                                         break 'search;
                                     }
                                 }
                             }
-                            mark
+                            (mark, dest_pos)
                         };
                         voice[bi].notes[ni].hopo_mark = Some(mark);
+                        // Some older GP8 files only write HopoOrigin. The next
+                        // same-string note is still the legato destination, so
+                        // record that fact for both slur drawing and playback.
+                        if let Some((bj, di)) = dest_pos {
+                            voice[bj].notes[di].hopo_destination = true;
+                        }
                     }
                 }
             }

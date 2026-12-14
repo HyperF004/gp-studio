@@ -51,18 +51,34 @@ pub struct PageTex {
     pub height_mm: f32,
 }
 
+/// One sounding pitch plus the articulations needed by the playback scheduler.
+#[derive(Clone, Debug)]
+pub struct TrackPitch {
+    pub midi: i32,
+    /// Velocity scale (1.0 = normal pluck). Legato destinations, taps and palm
+    /// mutes use softer attacks where the SoundFont has no dedicated sample.
+    pub velocity: f32,
+    /// Bend curve from the score, if this note is bent.
+    pub bend: Option<model::BendData>,
+    /// Duration of the originating rhythmic beat, used for bend timing offsets.
+    pub beat_sec: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct TrackNote {
     pub start: f64,
     pub dur: f64,
-    pub pitches: Vec<i32>,
+    pub pitches: Vec<TrackPitch>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct PitchEvent {
     start: f64,
     dur: f64,
     pitch: i32,
+    velocity: f32,
+    bend: Option<model::BendData>,
+    beat_sec: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -373,8 +389,33 @@ fn build_track_audio(
                                 dur = ring_end - beat_start;
                             }
                         }
+                        // Technique-sensitive attack and lifetime. These are
+                        // applied to each pitch independently so bends/taps can
+                        // coexist with normal notes in a chord.
+                        let mut velocity = 1.0f32;
+                        let palm_muted = n.palm_muted && !drum;
+                        let tapped = n.tapped && !drum;
+                        let hopo_destination = n.hopo_destination && !drum;
+                        if palm_muted {
+                            // P.M.: softer, damped chug rather than full ringing sustain.
+                            velocity *= 0.58;
+                            dur = (dur * 0.70).max(0.06);
+                        } else if tapped {
+                            velocity *= 0.90;
+                        } else if hopo_destination {
+                            // Hammer-on/pull-off is not a fresh pick attack: use a
+                            // softer legato attack over the previous note's release.
+                            velocity *= 0.68;
+                        }
                         let idx = pitch_notes.len();
-                        pitch_notes.push(PitchEvent { start: beat_start, dur, pitch });
+                        pitch_notes.push(PitchEvent {
+                            start: beat_start,
+                            dur,
+                            pitch,
+                            velocity,
+                            bend: if drum { None } else { n.bend },
+                            beat_sec: dur_sec,
+                        });
                         if n.tie_origin {
                             ties[vi].insert(pitch, idx);
                         } else {
@@ -384,16 +425,23 @@ fn build_track_audio(
                 }
             }
         }
-        // Re-group simultaneous pitches with the same lifetime into chord events.
-        let mut grouped: std::collections::BTreeMap<(u64, u64), Vec<i32>> = std::collections::BTreeMap::new();
+        // Re-group simultaneous pitches with the same lifetime into chord events,
+        // preserving each pitch's articulation metadata.
+        let mut grouped: std::collections::BTreeMap<(u64, u64), Vec<TrackPitch>> = std::collections::BTreeMap::new();
         for e in pitch_notes {
-            grouped.entry((e.start.to_bits(), e.dur.to_bits())).or_default().push(e.pitch);
+            let p = TrackPitch {
+                midi: e.pitch,
+                velocity: e.velocity,
+                bend: e.bend,
+                beat_sec: e.beat_sec,
+            };
+            grouped.entry((e.start.to_bits(), e.dur.to_bits())).or_default().push(p);
         }
         let mut notes: Vec<TrackNote> = grouped
             .into_iter()
             .map(|((start_bits, dur_bits), mut pitches)| {
-                pitches.sort_unstable();
-                pitches.dedup();
+                pitches.sort_by_key(|p| p.midi);
+                pitches.dedup_by_key(|p| p.midi);
                 TrackNote { start: f64::from_bits(start_bits), dur: f64::from_bits(dur_bits), pitches }
             })
             .collect();

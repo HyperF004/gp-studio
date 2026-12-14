@@ -149,6 +149,76 @@ fn channel_for(index: usize, drum: bool) -> i32 {
     }
 }
 
+/// Give tracks that contain bends a secondary MIDI channel carrying the same
+/// program/volume/pan. Pitch bend is channel-wide in General MIDI, so isolating
+/// bent tracks keeps their bends from detuning ordinary accompaniment notes.
+/// MIDI pitch wheel value for a GPIF bend percentage. Bend channels are set
+/// to a ±12 semitone range (RPN 0), so one GPIF unit is always 0.02 semitone:
+/// 50% = +1 st, 100% = +2 st (full), 150% = +3 st. Using a wide range keeps
+/// three-semitone bends reachable while the 14-bit wheel stays sub-cent accurate.
+pub(crate) const BEND_RANGE_SEMITONES: f32 = 12.0;
+fn push_pitch_bend(batch: &mut Vec<audio::MidiBatchEvent>, ch: i32, percent: f32, delay: f32) {
+    let semitones = percent * 0.02;
+    let norm = (semitones / BEND_RANGE_SEMITONES).clamp(-1.0, 1.0);
+    let raw = (8192.0 + norm * 8191.0).round().clamp(0.0, 16383.0) as i32;
+    batch.push(audio::MidiBatchEvent { channel: ch, command: 0xE0, data1: raw & 0x7F, data2: raw >> 7, delay_secs: delay.max(0.0) });
+}
+
+/// Convert a GPIF bend shape (origin -> middle plateau -> destination, with
+/// offsets in percent of the beat) into a smooth stream of pitch-bend messages.
+fn schedule_bend_curve(batch: &mut Vec<audio::MidiBatchEvent>, ch: i32, bend: &gp_render::model::BendData, start_delay: f32, beat_sec: f32) {
+    let mut points = [
+        (bend.origin_offset, bend.origin),
+        (bend.middle_offset1, bend.middle),
+        (bend.middle_offset2, bend.middle),
+        (bend.dest_offset, bend.dest),
+    ];
+    points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    // Starting pitch (handles pre-bends and bends that begin after the attack).
+    push_pitch_bend(batch, ch, bend.origin, start_delay);
+    let mut prev_t = 0.0f32;
+    let mut prev_v = bend.origin;
+    for (t_raw, v) in points {
+        let t = t_raw.clamp(0.0, 100.0).max(prev_t);
+        if (v - prev_v).abs() < 0.01 && t <= prev_t {
+            continue;
+        }
+        let span = ((t - prev_t) / 100.0 * beat_sec).max(0.0);
+        let steps = if (v - prev_v).abs() < 0.01 { 1 } else { (span / 0.025).ceil().max(2.0) as usize };
+        let steps = steps.min(40);
+        for i in 1..=steps {
+            let f = i as f32 / steps as f32;
+            let value = prev_v + (v - prev_v) * f;
+            let when = start_delay + (prev_t + (t - prev_t) * f) / 100.0 * beat_sec;
+            push_pitch_bend(batch, ch, value, when);
+        }
+        prev_t = t;
+        prev_v = v;
+    }
+}
+
+fn assign_bend_channels(mix: &mut [MixTrack]) {
+    let mut used: Vec<i32> = mix.iter().enumerate().map(|(i, t)| channel_for(i, t.drum)).collect();
+    for (i, track) in mix.iter_mut().enumerate() {
+        track.bend_channel = None;
+        if track.drum {
+            continue;
+        }
+        let has_bend = track.notes.iter().any(|n| n.pitches.iter().any(|p| p.bend.is_some()));
+        if !has_bend {
+            continue;
+        }
+        let primary = channel_for(i, false);
+        let free = (0..16).find(|c| *c != 9 && !used.contains(c));
+        if let Some(ch) = free {
+            used.push(ch);
+            track.bend_channel = Some(ch);
+        } else {
+            track.bend_channel = Some(primary);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct MixTrack {
     name: String,
@@ -160,6 +230,8 @@ struct MixTrack {
     solo: bool,
     volume: f32,
     pan: f32,
+    /// Auxiliary MIDI channel used only for bent pitches of this track.
+    bend_channel: Option<i32>,
 }
 
 impl MixTrack {
@@ -174,6 +246,7 @@ impl MixTrack {
             solo: false,
             volume: 0.8,
             pan: 0.5,
+            bend_channel: None,
         };
         if let Some(o) = old {
             track.program = o.program;
@@ -293,6 +366,7 @@ impl GpStudio {
             m.name = names.get(i).cloned().unwrap_or_else(|| format!("轨道 {}", i + 1));
             m
         }).collect();
+        assign_bend_channels(&mut self.mix);
         self.current = Some(doc);
         self.playing = false;
         self.pos = 0.0;
@@ -342,6 +416,7 @@ impl GpStudio {
                     m.name = names.get(i).cloned().unwrap_or_else(|| format!("轨道 {}", i + 1));
                     m
                 }).collect();
+                assign_bend_channels(&mut self.mix);
                 self.current = Some(doc);
                 self.pos = old_pos.min(total);
                 self.playing = was_playing;
@@ -391,12 +466,28 @@ impl GpStudio {
         self.audio.midi(9, 0xB0, 93, 12);
         for (i, t) in self.mix.iter().enumerate() {
             if t.drum { continue; }
-            let ch = channel_for(i, false);
-            self.audio.midi(ch, 0xC0, t.program as i32, 0);
-            self.audio.midi(ch, 0xB0, 7, (t.volume.clamp(0.0, 1.0) * 127.0).round() as i32);
-            self.audio.midi(ch, 0xB0, 10, (t.pan.clamp(0.0, 1.0) * 127.0).round() as i32);
-            self.audio.midi(ch, 0xB0, 91, 26);
-            self.audio.midi(ch, 0xB0, 93, 18);
+            let primary = channel_for(i, false);
+            let mut channels = vec![primary];
+            if let Some(aux) = t.bend_channel {
+                if aux != primary {
+                    channels.push(aux);
+                }
+            }
+            for ch in channels {
+                self.audio.midi(ch, 0xC0, t.program as i32, 0);
+                self.audio.midi(ch, 0xB0, 7, (t.volume.clamp(0.0, 1.0) * 127.0).round() as i32);
+                self.audio.midi(ch, 0xB0, 10, (t.pan.clamp(0.0, 1.0) * 127.0).round() as i32);
+                self.audio.midi(ch, 0xB0, 91, 26);
+                self.audio.midi(ch, 0xB0, 93, 18);
+                // RPN 0: pitch-bend sensitivity = 12 semitones / 0 cents.
+                self.audio.midi(ch, 0xB0, 101, 0);
+                self.audio.midi(ch, 0xB0, 100, 0);
+                self.audio.midi(ch, 0xB0, 6, BEND_RANGE_SEMITONES as i32);
+                self.audio.midi(ch, 0xB0, 38, 0);
+                // Centre the pitch wheel (8192 = LSB 0 / MSB 64) on every
+                // resynchronisation so a stopped bend never leaves a channel detuned.
+                self.audio.midi(ch, 0xE0, 0, 64);
+            }
         }
     }
 
@@ -538,9 +629,27 @@ impl GpStudio {
                 } else {
                     100
                 };
-                for midi in &note.pitches {
-                    push(&mut batch, ch, 0x90, *midi, velocity, delay);
-                    push(&mut batch, ch, 0x80, *midi, 0, delay + dur);
+                for pitch in &note.pitches {
+                    // Bent pitches live on the track's auxiliary channel so a
+                    // channel-wide wheel movement never detunes held chord tones.
+                    let note_ch = if pitch.bend.is_some() { track.bend_channel.unwrap_or(ch) } else { ch };
+                    let velocity = if track.drum {
+                        velocity
+                    } else {
+                        (velocity as f32 * pitch.velocity).round().clamp(1.0, 127.0) as i32
+                    };
+                    if let Some(bend) = &pitch.bend {
+                        schedule_bend_curve(&mut batch, note_ch, bend, delay, (pitch.beat_sec / speed) as f32);
+                    }
+                    push(&mut batch, note_ch, 0x90, pitch.midi, velocity, delay);
+                    push(&mut batch, note_ch, 0x80, pitch.midi, 0, delay + dur);
+                    if pitch.bend.is_some() {
+                        // Release the wheel back to centre at note-off. For two
+                        // consecutive bent notes the reset is queued first and
+                        // the next note's bend curve is queued after it on the
+                        // same frame, so the new bend starts from its own value.
+                        push(&mut batch, note_ch, 0xE0, 0, 64, delay + dur);
+                    }
                 }
             }
         }
@@ -1098,5 +1207,77 @@ impl eframe::App for GpStudio {
             self.apply_mix();
         }
         self.popup(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod bend_tests {
+    use super::*;
+
+    fn raw(e: &audio::MidiBatchEvent) -> i32 {
+        e.data1 | (e.data2 << 7)
+    }
+
+    #[test]
+    fn bend_curve_rises_to_full_and_releases_to_centre() {
+        let bend = gp_render::model::BendData {
+            origin: 0.0,
+            middle: 100.0,
+            dest: 100.0,
+            origin_offset: 0.0,
+            middle_offset1: 25.0,
+            middle_offset2: 25.0,
+            dest_offset: 100.0,
+        };
+        let mut batch = Vec::new();
+        schedule_bend_curve(&mut batch, 5, &bend, 0.0, 0.5);
+        assert!(batch.len() >= 5, "curve should be streamed smoothly, got {}", batch.len());
+        assert!(batch.iter().all(|e| e.channel == 5 && e.command == 0xE0));
+        assert_eq!(raw(batch.first().unwrap()), 8192, "starts centred");
+        assert!(batch.windows(2).all(|w| w[0].delay_secs <= w[1].delay_secs), "events stay sorted");
+        let peak = batch.iter().map(raw).max().unwrap();
+        let expected_full = (8192.0 + (2.0 / BEND_RANGE_SEMITONES) * 8191.0).round() as i32;
+        assert!((peak - expected_full).abs() <= 1, "GPIF 100% full bend maps to +2 semitones, raw={peak}");
+        assert!((batch.last().unwrap().delay_secs - 0.5).abs() < 0.03, "curve reaches destination by beat end");
+
+        let release = gp_render::model::BendData {
+            origin: 0.0,
+            middle: 100.0,
+            dest: 0.0,
+            origin_offset: 0.0,
+            middle_offset1: 40.0,
+            middle_offset2: 40.0,
+            dest_offset: 100.0,
+        };
+        let mut rel_batch = Vec::new();
+        schedule_bend_curve(&mut rel_batch, 5, &release, 0.0, 0.5);
+        assert!(rel_batch.iter().map(raw).max().unwrap() > 9500, "release bend rises to +2 semitones");
+        assert_eq!(raw(rel_batch.last().unwrap()), 8192, "bend-and-release returns to pitch centre");
+    }
+
+    #[test]
+    fn bend_percentages_map_to_the_expected_semitones() {
+        let mut batch = Vec::new();
+        push_pitch_bend(&mut batch, 3, 50.0, 0.1);
+        push_pitch_bend(&mut batch, 3, 150.0, 0.2);
+        let expected = |semitones: f32| (8192.0 + (semitones / BEND_RANGE_SEMITONES) * 8191.0).round() as i32;
+        assert!((raw(&batch[0]) - expected(1.0)).abs() <= 1, "50% = +1 semitone, raw={}", raw(&batch[0]));
+        assert!((raw(&batch[1]) - expected(3.0)).abs() <= 1, "150% = +3 semitones, raw={}", raw(&batch[1]));
+    }
+
+    #[test]
+    fn bent_track_gets_a_dedicated_channel_away_from_other_tracks() {
+        let bend = gp_render::model::BendData { origin: 0.0, middle: 100.0, dest: 100.0, origin_offset: 0.0, middle_offset1: 25.0, middle_offset2: 25.0, dest_offset: 100.0 };
+        let make = |name: &str, bend: Option<gp_render::model::BendData>, drum: bool| MixTrack {
+            name: name.to_string(),
+            notes: vec![TrackNote { start: 0.0, dur: 0.5, pitches: vec![score::TrackPitch { midi: 60, velocity: 1.0, bend, beat_sec: 0.5 }] }],
+            program: 30, drum, instrument: "Guitar".into(), mute: false, solo: false, volume: 0.8, pan: 0.5, bend_channel: None,
+        };
+        let mut mix = vec![make("Rhythm", None, false), make("Lead", Some(bend), false), make("Drumkit", None, true)];
+        assign_bend_channels(&mut mix);
+        assert_eq!(mix[0].bend_channel, None, "unbent track stays on its primary channel");
+        let aux = mix[1].bend_channel.expect("bent track gets an auxiliary channel");
+        assert!(aux != 9 && ![0, 1, 9].contains(&aux), "aux channel {aux} must be free and non-percussion");
+        assert_eq!(mix[2].bend_channel, None);
     }
 }
