@@ -295,6 +295,46 @@ struct GpStudio {
     notice: Option<(String, Instant)>,
     /// Plugin discovery, commands and the report window state.
     plugins: plugins::PluginPanel,
+    /// Sidebar section fold state (true = expanded).
+    lib_open: bool,
+    plugins_open: bool,
+    tracks_open: bool,
+}
+
+/// Draw a clickable sidebar section title with a fold arrow. Clicking either
+/// the arrow or the title toggles `open`; the caller hides the section body
+/// while it is false. The arrow is painted rather than a font glyph so it
+/// renders on every bundled font.
+fn section_toggle(ui: &mut egui::Ui, title: &str, open: &mut bool) {
+    let mut clicked = false;
+    let (arrow_rect, arrow_resp) = ui.allocate_exact_size(Vec2::new(9.0, 12.0), egui::Sense::click());
+    let c = arrow_rect.center();
+    let pts = if *open {
+        vec![c + Vec2::new(-4.0, -2.0), c + Vec2::new(4.0, -2.0), c + Vec2::new(0.0, 3.0)]
+    } else {
+        vec![c + Vec2::new(-2.0, -4.0), c + Vec2::new(3.0, 0.0), c + Vec2::new(-2.0, 4.0)]
+    };
+    let arrow_color = if arrow_resp.hovered() { TEXT } else { MUTED_2 };
+    ui.painter().add(egui::Shape::convex_polygon(pts, arrow_color, Stroke::NONE));
+    if arrow_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if arrow_resp.on_hover_text(if *open { "点击折叠" } else { "点击展开" }).clicked() {
+        clicked = true;
+    }
+    // Clicking the title text toggles too; the text is a clickable Label.
+    let label = egui::Label::new(RichText::new(title).size(10.0).strong().color(ACCENT))
+        .sense(egui::Sense::click());
+    let resp = ui.add(label);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.on_hover_text(if *open { "点击折叠" } else { "点击展开" }).clicked() {
+        clicked = true;
+    }
+    if clicked {
+        *open = !*open;
+    }
 }
 
 impl GpStudio {
@@ -328,6 +368,9 @@ impl GpStudio {
             follow_key: None,
             notice: None,
             plugins: plugins::PluginPanel::new(),
+            lib_open: true,
+            plugins_open: true,
+            tracks_open: true,
         };
         if let Some(path) = start {
             app.open_path(&cc.egui_ctx, &path);
@@ -708,15 +751,16 @@ impl GpStudio {
         }
         ui.add_space(7.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("文件库").size(9.5).color(MUTED_2));
+            section_toggle(ui, "文件库", &mut self.lib_open);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(format!("{}", self.library.len())).size(9.5).color(MUTED_2));
+                ui.label(RichText::new(format!("{}", self.library.len())).size(9.0).color(MUTED_2));
             });
         });
 
         let mut pick: Option<PathBuf> = None;
         let mut remove: Option<PathBuf> = None;
         let current_path = self.current.as_ref().map(|d| d.info.path.clone());
+        if self.lib_open {
         egui::ScrollArea::vertical().id_salt("library-scroll").max_height(128.0).auto_shrink([false, true]).show(ui, |ui| {
             if self.library.is_empty() {
                 ui.add_space(10.0);
@@ -751,6 +795,7 @@ impl GpStudio {
                 if resp.clicked() { pick = Some(item.path.clone()); }
             }
         });
+        }
 
         if let Some(path) = remove {
             self.library.retain(|d| d.path != path);
@@ -773,11 +818,12 @@ impl GpStudio {
         let any_solo = self.mix.iter().any(|t| t.solo);
         let track_count = self.mix.len();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("音轨 / MIXER").size(10.0).strong().color(ACCENT));
+            section_toggle(ui, "音轨 / MIXER", &mut self.tracks_open);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new(format!("{track_count} 轨")).size(9.0).color(MUTED_2));
             });
         });
+        if self.tracks_open {
         if !self.mix.is_empty() {
             ui.label(RichText::new("点击轨道名切换谱面 · M 静音 · S 独奏").size(8.5).color(MUTED_2));
         }
@@ -862,6 +908,7 @@ impl GpStudio {
                 ui.add_space(4.0);
             }
         });
+        }
 
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
             ui.add_space(2.0);
@@ -881,7 +928,7 @@ impl GpStudio {
     /// 插件：就绪状态、每个命令一个按钮，以及调用失败时的红色错误行。
     fn plugin_section(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("插件").size(10.0).strong().color(ACCENT));
+            section_toggle(ui, "插件", &mut self.plugins_open);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let rescan = egui::Button::new(RichText::new("重新扫描").size(8.5).color(MUTED_2)).frame(false);
                 if ui.add(rescan).on_hover_text("重新扫描 plugins/ 目录").clicked() {
@@ -890,6 +937,9 @@ impl GpStudio {
                 ui.label(RichText::new(format!("{} 个", self.plugins.entries.len())).size(8.5).color(MUTED_2));
             });
         });
+        if !self.plugins_open {
+            return;
+        }
         let has_doc = self.current.is_some();
         let mut pending: Option<(usize, String)> = None;
         if self.plugins.entries.is_empty() {
