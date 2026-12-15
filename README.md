@@ -91,6 +91,12 @@ scaffold, not the final architecture. The current app uses:
 There is no listener and no browser process: check with Task Manager or
 `Get-NetTCPConnection -OwningProcess <pid>`.
 
+## 插件系统
+
+第三方分析插件以动态库形式加载：每个插件是一个目录，内含 `plugin.json` 与一个导出 C ABI 的 DLL，宿主在进程内调用并把结果渲染成报告；插件只能读取乐谱的只读投影，不能修改乐谱。
+完整契约、目录约定、`plugin.json` 字段表，以及 Rust / C / C++ / Python 上手示例见 [docs/plugins.md](docs/plugins.md)。
+示例插件（`examples/plugins/note-counter`、`examples/plugins/practice-plan`）由 `scripts/build_plugins.ps1` 构建并安装到仓库根 `plugins/`；`build.ps1` 打包时会把 `plugins/` 复制到 `dist/GPStudio/plugins`，本指南复制为 `plugins.md`。
+
 ## Third-party audio
 
 - **RustySynth 1.3.8** - pure-Rust SoundFont synthesizer by Sinshu, MIT license:

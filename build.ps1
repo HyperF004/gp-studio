@@ -24,6 +24,18 @@ $assets = Join-Path $dist "assets"
 New-Item -ItemType Directory -Path $assets -Force | Out-Null
 Copy-Item (Join-Path $Root "assets\GeneralUser-GS-LICENSE.txt") $assets -Force
 
+# Plugins: optional example plugins installed by scripts/build_plugins.ps1.
+# The whole plugins/ tree is copied as-is so plugin.json and the DLLs stay
+# next to each other; the developer guide ships beside the executable.
+$plugins = Join-Path $Root "plugins"
+if (Test-Path $plugins) {
+  $distPlugins = Join-Path $dist "plugins"
+  if (Test-Path $distPlugins) { Remove-Item $distPlugins -Recurse -Force }
+  Copy-Item $plugins $distPlugins -Recurse -Force
+}
+$pluginDocs = Join-Path $Root "docs\plugins.md"
+if (Test-Path $pluginDocs) { Copy-Item $pluginDocs (Join-Path $dist "plugins.md") -Force }
+
 if (-not $NoZip) {
   $zip = Join-Path $Root "dist\GPStudio-win64.zip"
   if (Test-Path $zip) { Remove-Item $zip -Force }

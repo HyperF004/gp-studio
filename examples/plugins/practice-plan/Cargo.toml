@@ -1,0 +1,14 @@
+[package]
+name = "gp-plugin-practice-plan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Example GP Studio plugin: practice suggestions derived from score statistics"
+
+[lib]
+name = "gp_practice_plan"
+crate-type = ["cdylib"]
+
+[dependencies]
+gp-plugin-sdk = { path = "../../../crates/gp-plugin-sdk" }

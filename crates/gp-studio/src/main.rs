@@ -7,6 +7,7 @@
 //! multi-timbral SoundFont mix. There is no HTTP server and no browser shell.
 
 mod audio;
+mod plugins;
 mod score;
 
 use std::path::{Path, PathBuf};
@@ -292,6 +293,8 @@ struct GpStudio {
     about: bool,
     follow_key: Option<(usize, usize)>,
     notice: Option<(String, Instant)>,
+    /// Plugin discovery, commands and the report window state.
+    plugins: plugins::PluginPanel,
 }
 
 impl GpStudio {
@@ -324,6 +327,7 @@ impl GpStudio {
             about: false,
             follow_key: None,
             notice: None,
+            plugins: plugins::PluginPanel::new(),
         };
         if let Some(path) = start {
             app.open_path(&cc.egui_ctx, &path);
@@ -761,6 +765,10 @@ impl GpStudio {
 
         ui.add_space(5.0);
         ui.separator();
+        ui.add_space(3.0);
+        self.plugin_section(ui);
+        ui.add_space(4.0);
+        ui.separator();
         ui.add_space(2.0);
         let any_solo = self.mix.iter().any(|t| t.solo);
         let track_count = self.mix.len();
@@ -868,6 +876,109 @@ impl GpStudio {
             ui.separator();
         });
         (live, reset_mix, select_track)
+    }
+
+    /// 插件：就绪状态、每个命令一个按钮，以及调用失败时的红色错误行。
+    fn plugin_section(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("插件").size(10.0).strong().color(ACCENT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let rescan = egui::Button::new(RichText::new("重新扫描").size(8.5).color(MUTED_2)).frame(false);
+                if ui.add(rescan).on_hover_text("重新扫描 plugins/ 目录").clicked() {
+                    self.plugins.reload();
+                }
+                ui.label(RichText::new(format!("{} 个", self.plugins.entries.len())).size(8.5).color(MUTED_2));
+            });
+        });
+        let has_doc = self.current.is_some();
+        let mut pending: Option<(usize, String)> = None;
+        if self.plugins.entries.is_empty() {
+            Frame::NONE
+                .fill(Color32::from_rgb(22, 26, 34))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(34, 40, 52)))
+                .corner_radius(8.0)
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("未找到插件").size(10.5).color(MUTED));
+                    ui.label(RichText::new("把插件放进 plugins/ 目录后点「重新扫描」").size(8.5).color(MUTED_2));
+                });
+        } else {
+            egui::ScrollArea::vertical().id_salt("plugins-panel").max_height(188.0).auto_shrink([false, true]).show(ui, |ui| {
+                for index in 0..self.plugins.entries.len() {
+                    let entry = &self.plugins.entries[index];
+                    let stroke = if entry.ready { Stroke::new(1.0, Color32::from_rgb(41, 49, 63)) } else { Stroke::new(1.0, Color32::from_rgb(34, 40, 52)) };
+                    Frame::NONE
+                        .fill(Color32::from_rgb(22, 26, 34))
+                        .stroke(stroke)
+                        .corner_radius(8.0)
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&entry.name).size(11.5).strong().color(TEXT));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new(format!("v{}", entry.version)).size(8.5).color(MUTED_2));
+                                });
+                            });
+                            let state_color = if entry.ready { GREEN } else { MUTED_2 };
+                            let state = ui
+                                .horizontal(|ui| {
+                                    ui.label(RichText::new("●").size(7.0).color(state_color));
+                                    ui.label(RichText::new(&entry.state).size(9.0).color(state_color));
+                                })
+                                .response;
+                            if !entry.detail.is_empty() {
+                                state.on_hover_text(&entry.detail);
+                            }
+                            if entry.ready && !entry.commands.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    for command in &entry.commands {
+                                        let label = plugins::command_label(command);
+                                        let button = egui::Button::new(RichText::new(label).size(10.5).color(if has_doc { TEXT } else { MUTED_2 }))
+                                            .fill(Color32::from_rgb(33, 40, 51))
+                                            .stroke(Stroke::new(1.0, LINE))
+                                            .corner_radius(6.0)
+                                            .min_size(Vec2::new(52.0, 22.0));
+                                        let resp = if has_doc {
+                                            ui.add(button).on_hover_text(format!("运行 {}", entry.name))
+                                        } else {
+                                            ui.add_enabled(false, button).on_hover_text("先打开一个乐谱文件")
+                                        };
+                                        if resp.clicked() {
+                                            pending = Some((index, command.clone()));
+                                        }
+                                    }
+                                });
+                            }
+                            if entry.ready && !has_doc {
+                                ui.label(RichText::new("先打开乐谱，插件命令才可用").size(8.5).color(MUTED_2));
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+        }
+
+        if let Some((index, command)) = pending {
+            let plugin_name = self.plugins.entries.get(index).map(|e| e.name.clone()).unwrap_or_default();
+            let names: Vec<String> = self.mix.iter().map(|m| m.name.clone()).collect();
+            let document = self.current.as_ref().map(|doc| plugins::document_info(doc, &names));
+            match self.plugins.invoke(index, &command, document) {
+                Ok(report) => {
+                    self.plugins.report = Some(plugins::PluginReport::new(&plugin_name, &command, report));
+                    self.plugins.report_open = true;
+                    self.plugins.error = None;
+                }
+                Err(message) => {
+                    self.plugins.error = Some(format!("{} 失败：{message}", plugins::command_label(&command)));
+                }
+            }
+        }
+        if let Some(error) = self.plugins.error.clone() {
+            ui.label(RichText::new(error).size(9.0).color(RED));
+        }
     }
 
     fn open_dialog_path(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -1146,6 +1257,39 @@ impl GpStudio {
                 if ui.button("返回").clicked() { self.error = None; }
             });
             if !open { self.error = None; }
+        }
+        if self.plugins.report_open {
+            let mut open = true;
+            if let Some(report) = &self.plugins.report {
+                let frame = Frame::NONE
+                    .fill(PANEL_2)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .corner_radius(10.0)
+                    .inner_margin(Margin::symmetric(14, 12));
+                egui::Window::new(report.title.as_str())
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(true)
+                    .frame(frame)
+                    .default_width(430.0)
+                    .show(ctx, |ui| {
+                        ui.label(RichText::new(&report.subtitle).size(9.5).color(MUTED_2));
+                        ui.add_space(5.0);
+                        egui::ScrollArea::vertical().id_salt("plugin-report").auto_shrink([false, true]).max_height(420.0).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for (heading, lines) in &report.sections {
+                                ui.label(RichText::new(heading).size(11.5).strong().color(ACCENT));
+                                for line in lines {
+                                    ui.label(RichText::new(line).size(10.5).color(TEXT));
+                                }
+                                ui.add_space(7.0);
+                            }
+                        });
+                    });
+            }
+            if !open {
+                self.plugins.report_open = false;
+            }
         }
         if let Some((text, at)) = &self.notice {
             if at.elapsed() < Duration::from_secs(3) {

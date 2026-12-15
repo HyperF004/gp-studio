@@ -916,6 +916,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "gp-plugin-api"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "gp-plugin-host"
+version = "0.1.0"
+dependencies = [
+ "gp-plugin-api",
+ "libloading",
+ "serde_json",
+]
+
+[[package]]
+name = "gp-plugin-note-counter"
+version = "0.1.0"
+dependencies = [
+ "gp-plugin-sdk",
+]
+
+[[package]]
+name = "gp-plugin-practice-plan"
+version = "0.1.0"
+dependencies = [
+ "gp-plugin-sdk",
+]
+
+[[package]]
+name = "gp-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "gp-plugin-api",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gp-render"
 version = "0.1.0"
 dependencies = [
@@ -938,6 +978,8 @@ dependencies = [
  "fontdb",
  "gp-gpif",
  "gp-layout",
+ "gp-plugin-api",
+ "gp-plugin-host",
  "gp-render",
  "resvg",
  "rfd",

@@ -1,0 +1,12 @@
+[package]
+name = "gp-plugin-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Plugin discovery, loading and sandboxed invocation for GP Studio"
+
+[dependencies]
+gp-plugin-api = { path = "../gp-plugin-api" }
+libloading = "0.8"
+serde_json.workspace = true
