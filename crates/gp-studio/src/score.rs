@@ -8,6 +8,8 @@ use gp_render::timeline::{Playback, Timeline};
 use gp_render::{model, render_page, svg, RenderOptions, StaffChoice, PLAYER_DEFAULT_STRETCH};
 use serde::{Deserialize, Serialize};
 
+use crate::rse_fx::FxSpec;
+
 /// 5 px per paper millimetre: sharp at 100% zoom and reasonable at 150%.
 const RASTER_PX_PER_MM: f32 = 5.0;
 
@@ -94,6 +96,212 @@ pub struct LoadedDoc {
     pub timeline: Timeline,
     pub pages: Vec<PageTex>,
     pub tracks_audio: Vec<TrackAudio>,
+    /// Per-track RSE patch/pickup references, aligned with `tracks_audio`.
+    pub rse_tracks: Vec<TrackRse>,
+}
+
+/// One selectable GP8 RSE sound preset (`<Sounds><Sound>`).
+///
+/// Modern `.gp` files store a whole preset per sound: name, RSE bank patch,
+/// pickup position and its own `<EffectChain>` (direct `<Effect>` children,
+/// no rail wrapper). A track can have several presets (e.g. Clean/Overdrive/
+/// Tremolo) that were previously invisible because only `<Track><RSE>` was read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RseSound {
+    pub name: String,
+    pub bank: Option<String>,
+    pub pickup: Option<String>,
+    pub fx: Vec<FxSpec>,
+}
+
+/// One track's RSE references, covering both GPIF generations.
+///
+/// * Old `.gpx`: `<Track><RSE><BankChanges><BankChange bankId=…>` plus
+///   `<EffectChains><EffectChain>` variations. Pickup ids 0/1/2 =
+///   neck/middle/bridge.
+/// * Modern `.gp`: `<Track><Sounds><Sound><Name>` + `<RSE><SoundbankPatch>`,
+///   `<Pickups><OverloudPosition>` and a flat `<EffectChain>`. Every Sound is
+///   exposed in `sounds`; the initial/forced sound becomes the active one.
+///
+/// `bank` / `pickup` / `fx` mirror the active preset for the playback path.
+/// GP8's AMOverloud DSP is proprietary; `fx` holds GP Studio's approximations.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TrackRse {
+    pub bank: Option<String>,
+    pub pickup: Option<String>,
+    pub fx: Vec<FxSpec>,
+    /// All RSE sound presets found for the track (at least one when a bank/fx
+    /// reference exists). Modern GP8 files commonly have 2–4.
+    pub sounds: Vec<RseSound>,
+    /// Index of the active preset (0 unless `<ForcedSound>` selects another).
+    pub active_sound: usize,
+}
+
+fn pickup_from_id(id: &str) -> Option<&'static str> {
+    match id.trim() {
+        "0" => Some("neck"),
+        "1" => Some("middle"),
+        "2" => Some("bridge"),
+        _ => None,
+    }
+}
+
+fn pickup_from_pickups(pickups: &gp_gpif::Element) -> Option<String> {
+    if let Some(pos) = pickups.child_text_ref("OverloudPosition") {
+        if let Some(p) = pickup_from_id(pos) {
+            return Some(p.to_string());
+        }
+    }
+    pickups
+        .children_named("Pickup")
+        .find_map(|p| p.attr("id").and_then(pickup_from_id))
+        .map(str::to_string)
+}
+
+fn collect_effects(el: &gp_gpif::Element, out: &mut Vec<FxSpec>) {
+    for child in &el.children {
+        if child.name == "Effect" {
+            let Some(id) = child.attr("id").map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let params: Vec<f32> = child
+                .child_text_ref("Parameters")
+                .map(|t| t.split_whitespace().filter_map(|x| x.parse::<f32>().ok()).collect())
+                .unwrap_or_default();
+            let Some(mut spec) = FxSpec::from_gp_effect(id, &params) else { continue; };
+            spec.bypass = child
+                .child("ByPass")
+                .or_else(|| child.child("Bypass"))
+                .map(|b| {
+                    let t = b.text.trim();
+                    !(t.eq_ignore_ascii_case("false") || t == "0")
+                })
+                .unwrap_or(false);
+            spec.sanitize();
+            out.push(spec);
+        } else {
+            collect_effects(child, out);
+        }
+    }
+}
+
+fn parse_effect_chain(chain: &gp_gpif::Element) -> Vec<FxSpec> {
+    let mut fx = Vec::new();
+    collect_effects(chain, &mut fx);
+    fx
+}
+
+/// Read the active effect chain of an RSE block. Supports both the modern flat
+/// `<EffectChain><Effect …>` and the legacy `<EffectChains><EffectChain>`.
+fn parse_rse_fx(rse: &gp_gpif::Element) -> Vec<FxSpec> {
+    if let Some(chain) = rse.child("EffectChain") {
+        let fx = parse_effect_chain(chain);
+        if !fx.is_empty() {
+            return fx;
+        }
+    }
+    if let Some(chains) = rse.child("EffectChains") {
+        for chain in chains.children_named("EffectChain") {
+            let fx = parse_effect_chain(chain);
+            if !fx.is_empty() {
+                return fx;
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn sound_from_element(sound: &gp_gpif::Element, index: usize) -> RseSound {
+    let name = sound
+        .child_text_ref("Name")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("音色 {}", index + 1));
+    let Some(rse) = sound.child("RSE") else {
+        return RseSound { name, ..RseSound::default() };
+    };
+    let bank = rse
+        .child_text_ref("SoundbankPatch")
+        .or_else(|| rse.child_text_ref("Bank"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let pickup = rse.child("Pickups").and_then(pickup_from_pickups);
+    let fx = parse_rse_fx(rse);
+    RseSound { name, bank, pickup, fx }
+}
+
+/// Legacy track-level RSE fields (old `.gpx` with no `<Sounds>`).
+fn legacy_track_rse(rse: &gp_gpif::Element) -> (Option<String>, Option<String>, Vec<FxSpec>) {
+    let mut bank = rse
+        .child_text_ref("Bank")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut pickup = rse.child("Pickups").and_then(pickup_from_pickups);
+    if let Some(bc) = rse.child("BankChanges") {
+        if let Some(change) = bc.children_named("BankChange").next() {
+            if let Some(id) = change.attr("bankId").map(str::trim).filter(|s| !s.is_empty()) {
+                bank = Some(id.to_string());
+            }
+            if let Some(pickups) = change.child("Pickups") {
+                if let Some(p) = pickup_from_pickups(pickups) {
+                    pickup = Some(p);
+                }
+            }
+        }
+    }
+    let fx = parse_rse_fx(rse);
+    (bank, pickup, fx)
+}
+
+/// Read the per-track RSE references from GPIF. Non-GPIF inputs yield an empty
+/// list, and the caller falls back to the SoundFont engine for those tracks.
+pub(crate) fn extract_rse_tracks(data: &[u8]) -> Vec<TrackRse> {
+    let Ok(xml) = gp_gpif::extract_score_xml(data) else { return Vec::new(); };
+    let Ok(root) = gp_gpif::xml::parse(&xml) else { return Vec::new(); };
+    let Some(tracks) = root.child("Tracks") else { return Vec::new(); };
+    tracks
+        .children_named("Track")
+        .map(|tr| {
+            let track_rse = tr.child("RSE");
+            let mut sounds: Vec<RseSound> = track_rse
+                .and_then(|_| tr.child("Sounds"))
+                .map(|sounds| {
+                    sounds
+                        .children_named("Sound")
+                        .enumerate()
+                        .map(|(i, s)| sound_from_element(s, i))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (legacy_bank, legacy_pickup, legacy_fx) = match track_rse {
+                Some(rse) => legacy_track_rse(rse),
+                None => (None, None, Vec::new()),
+            };
+            // Old .gpx files have no <Sounds>: expose a synthetic single preset so
+            // the rest of the app always sees a uniform preset list.
+            if sounds.is_empty() && (legacy_bank.is_some() || legacy_pickup.is_some() || !legacy_fx.is_empty()) {
+                sounds.push(RseSound {
+                    name: "默认 RSE 音色".into(),
+                    bank: legacy_bank.clone(),
+                    pickup: legacy_pickup.clone(),
+                    fx: legacy_fx.clone(),
+                });
+            }
+            let forced = tr
+                .child_text_ref("ForcedSound")
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(-1);
+            let active_sound = if forced >= 0 { forced as usize } else { 0 }.min(sounds.len().saturating_sub(1));
+            let active = sounds.get(active_sound);
+            let bank = active.and_then(|s| s.bank.clone()).or(legacy_bank);
+            let pickup = active.and_then(|s| s.pickup.clone()).or(legacy_pickup);
+            let fx = active.map(|s| s.fx.clone()).filter(|fx| !fx.is_empty()).unwrap_or(legacy_fx);
+            TrackRse { bank, pickup, fx, sounds, active_sound }
+        })
+        .collect()
 }
 
 /// Instrument programs selectable in the track mixer. All are General MIDI
@@ -552,10 +760,179 @@ pub fn load_document(ctx: &egui::Context, path: &Path, track: usize, voice: usiz
     }
     let timeline = gp_render::timeline::build_with(&layout, &pages_geom, Playback { track, voice })?;
     let tracks_audio = build_track_audio(&layout, &model, &timeline, &tracks);
+    let rse_tracks = extract_rse_tracks(&data);
     Ok(LoadedDoc {
         info: DocInfo { path: path.to_path_buf(), name, title, artist, format, bars: layout.master_bars.len(), tracks },
         timeline,
         pages: pages_tex,
         tracks_audio,
+        rse_tracks,
     })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rse_bank_and_pickup_are_extracted_from_real_gpx() {
+        // Machine-local Guitar Pro fixture; other checkouts simply skip.
+        let path = Path::new(r"E:\re-guitarpro\samples\言って.gpx");
+        let Ok(data) = std::fs::read(path) else {
+            eprintln!("跳过：缺少样本 {}", path.display());
+            return;
+        };
+        let rse = extract_rse_tracks(&data);
+        assert_eq!(rse.len(), 6, "six tracks in the fixture");
+        assert_eq!(rse[0].bank.as_deref(), Some("Vox-Pad"));
+        assert_eq!(rse[1].bank.as_deref(), Some("Strat-Guitar"));
+        assert_eq!(rse[1].pickup.as_deref(), Some("bridge"));
+        assert_eq!(rse[2].bank.as_deref(), Some("Classic-Guitar"));
+        assert_eq!(rse[2].pickup.as_deref(), Some("neck"));
+        assert_eq!(rse[3].bank.as_deref(), Some("Pre-Bass"));
+        assert_eq!(rse[3].pickup.as_deref(), Some("neck"));
+        assert_eq!(rse[4].bank.as_deref(), Some("Strat-Guitar"));
+        assert_eq!(rse[4].pickup.as_deref(), Some("neck"));
+        assert_eq!(rse[5].bank.as_deref(), Some("Drumkit-Master"));
+        // Old GPX has no <Sounds>; a synthetic single preset keeps the API uniform.
+        assert!(rse.iter().all(|t| t.sounds.len() == 1 && t.active_sound == 0));
+        assert_eq!(rse[0].sounds[0].name, "默认 RSE 音色");
+        // GPIF RSE effect chains are mapped to our own approximations, in rail order.
+        let names = |i: usize| rse[i].fx.iter().map(|f| f.display_name()).collect::<Vec<_>>();
+        assert_eq!(names(0), ["M08_GraphicEQ10Band", "M04_StudioReverbRoomAmbience", "M07_DynamicClassicDynamic"], "Voice chain M08/M04/M07");
+        assert_eq!(names(1), ["E03_OverdriveScreamer", "A05_StackBritishVintage", "E30_EqGEq"], "Lead chain E03/A05/E30");
+        assert_eq!(names(2), ["E03_OverdriveScreamer", "A05_StackBritishVintage", "E30_EqGEq"], "Rhythm chain");
+        assert_eq!(names(3), ["A10_StackClassic", "E31_EqBEq", "E26_CompressorOrange"], "Bass chain A10/E31/E26");
+        assert_eq!(names(4), ["A01_ComboTop30", "E30_EqGEq"], "Clean chain A01/E30");
+        assert!(rse[1].fx.iter().all(|f| !f.bypass));
+        // Drumkit chain is parsed but the drum track is not routed to RSE samples.
+        assert_eq!(names(5), ["M06_DynamicAnalogDynamic", "M08_GraphicEQ10Band", "M05_StudioReverbPlatePercussive"]);
+    }
+
+    #[test]
+    fn plain_bytes_yield_no_rse_references() {
+        assert!(extract_rse_tracks(b"not a guitar pro document").is_empty());
+    }
+
+    #[test]
+    fn real_gp8_triplet_hopo_notes_reach_audio_events_with_triplet_timing() {
+        let path = Path::new(r"E:\re-guitarpro\out\export\MIDI\revalidate\dot_tuplet.gp");
+        if !path.exists() {
+            eprintln!("跳过：缺少 {}", path.display());
+            return;
+        }
+        let ctx = egui::Context::default();
+        let doc = load_document(&ctx, path, 2, 0, StaffView::Auto).expect("GP8 triplet fixture loads");
+        let track = &doc.tracks_audio[2];
+        assert!(!doc.rse_tracks.is_empty(), "GP8 container still exposes RSE references");
+        let mut found = false;
+        for w in track.notes.windows(3) {
+            let p: Vec<i32> = w.iter().map(|n| n.pitches[0].midi).collect();
+            let v: Vec<f32> = w.iter().map(|n| n.pitches[0].velocity).collect();
+            if p == [66, 68, 66] && (v[0] - 1.0).abs() < 1e-4 && (v[1] - 0.68).abs() < 1e-4 && (v[2] - 0.68).abs() < 1e-4 {
+                // Hammer-on 66->68 and pull-off 68->66: the destination notes are
+                // present and marked as soft legato attacks (not dropped).
+                let d1 = w[1].start - w[0].start;
+                let d2 = w[2].start - w[1].start;
+                assert!(d1 > 0.0 && (d1 - d2).abs() < 1e-6, "triplet onsets equally spaced: {d1} vs {d2}");
+                for n in w {
+                    assert!((n.dur - d1).abs() < 1e-6, "16th-triplet note lasts 1/3 of the old straight-16th value: dur={} step={d1}", n.dur);
+                    assert!((n.pitches[0].beat_sec - d1).abs() < 1e-6);
+                }
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "guitar track should contain the 66/68/66 hammer-on/pull-off triplet with all three notes scheduled");
+    }
+    #[test]
+    fn modern_gp_sound_presets_and_chains_are_extracted_and_map_samples() {
+        let path = Path::new(r"E:\re-guitarpro\out\export\MIDI\revalidate\dot_tuplet.gp");
+        let Ok(data) = std::fs::read(path) else {
+            eprintln!("跳过：缺少样本 {}", path.display());
+            return;
+        };
+        let rse = extract_rse_tracks(&data);
+        assert_eq!(rse.len(), 5, "five tracks in the fixture");
+        assert_eq!(rse[0].bank.as_deref(), Some("Classic-Lead"));
+        assert_eq!(rse[0].sounds.len(), 1);
+        assert_eq!(rse[0].fx[0].display_name(), "M08_GraphicEQ10Band");
+        // Modern .gp stores multiple sound presets per track under <Sounds>.
+        let guitar = &rse[1];
+        assert_eq!(guitar.sounds.len(), 2, "Clean + Overdrive presets");
+        assert_eq!(guitar.sounds[0].name, "Clean");
+        assert_eq!(guitar.sounds[1].name, "Overdrive");
+        assert_eq!(guitar.sounds[0].bank.as_deref(), Some("Tele-Guitar"));
+        assert_eq!(guitar.sounds[0].pickup.as_deref(), Some("middle"));
+        assert_eq!(guitar.sounds[1].pickup.as_deref(), Some("bridge"));
+        let ids = |s: &RseSound| s.fx.iter().map(|f| f.display_name()).collect::<Vec<_>>();
+        assert_eq!(ids(&guitar.sounds[0]), ["A08_StackModern", "E30_EqGEq", "M03_StudioReverbRoomStudioA"]);
+        assert_eq!(guitar.active_sound, 0);
+        assert_eq!(guitar.fx.len(), 3, "active preset chain mirrored for playback");
+        // A4-ish OverloudPosition (4) has no direct neck/middle/bridge mapping;
+        // the sample chooser falls back to the first wave, but the bank still loads.
+        assert_eq!(rse[2].bank.as_deref(), Some("Strat-Guitar"));
+        assert_eq!(rse[2].sounds.len(), 1);
+        assert_eq!(rse[2].sounds[0].bank.as_deref(), Some("Strat-Guitar"));
+        assert_eq!(rse[3].fx.iter().map(|f| f.display_name()).collect::<Vec<_>>(), ["A10_StackClassic", "E31_EqBEq", "M06_DynamicAnalogDynamic", "M09_GraphicEQ15Band"]);
+        // End-to-end: the modern preset bank now maps real RSE samples (this was
+        // the path that previously stayed silent and made effects inaudible).
+        let sound = rse[2].sounds.get(rse[2].active_sound).expect("active sound");
+        let Some(bank) = sound.bank.clone() else { return; };
+        let dir = crate::rse_engine::default_soundbank_dir();
+        if !dir.join(format!("{bank}.gp7bank")).exists() {
+            eprintln!("跳过：缺少真实音色库 {bank}");
+            return;
+        }
+        let req = crate::rse_engine::RseTrackRequest {
+            channel: 0,
+            bank,
+            pickup: sound.pickup.clone(),
+            pitches: vec![52, 55, 59, 64],
+        };
+        let engine = crate::rse_engine::RseEngine::load(&[req], 48_000, &dir);
+        assert!(engine.mapped_channels >= 1, "modern .gp RSE bank should map: {:?}", engine.notes);
+        assert!(engine.decoded_samples > 0);
+        assert!(!sound.fx.is_empty(), "preset chain available for playback");
+    }
+
+    /// The real fixture has thousands of back-to-back same-pitch cells (the
+    /// sequence that used to lose notes): the release of each cell lands on the
+    /// exact frame where the next identical pitch starts. Documenting this in a
+    /// test makes sure the scheduling regressions stay rooted in real data.
+    #[test]
+    fn real_score_repeated_pitches_touch_exactly_at_note_boundaries() {
+        let path = Path::new(r"E:\re-guitarpro\samples\言って.gpx");
+        if !path.exists() { return; }
+        let ctx = egui::Context::default();
+        let doc = load_document(&ctx, path, 1, 0, StaffView::Auto).expect("load");
+        let mut touching_per_track = Vec::new();
+        for t in &doc.tracks_audio {
+            // Flatten to per-pitch intervals.
+            let mut per: std::collections::HashMap<i32, Vec<(f64, f64)>> = std::collections::HashMap::new();
+            for n in &t.notes {
+                for p in &n.pitches {
+                    per.entry(p.midi).or_default().push((n.start, n.start + n.dur));
+                }
+            }
+            let mut touch = 0usize;
+            for v in per.values_mut() {
+                v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                for w in v.windows(2) {
+                    let gap = w[1].0 - w[0].1;
+                    assert!(gap >= -1e-6, "pitched cells should not overlap in this fixture, gap {gap}");
+                    if gap.abs() <= 1e-6 { touch += 1; }
+                }
+            }
+            touching_per_track.push(touch);
+        }
+        assert!(doc.tracks_audio.len() >= 4);
+        assert!(touching_per_track[1] >= 100, "clean guitar has many identical back-to-back cells: {touching_per_track:?}");
+        assert!(touching_per_track.iter().sum::<usize>() >= 1000, "repeated-pitch cells are pervasive: {touching_per_track:?}");
+        // The three consecutive E5 eighths of the clean guitar: 3.0, 3.1667, 3.3333 s.
+        let e5: Vec<f64> = doc.tracks_audio[1].notes.iter()
+            .filter(|n| n.pitches.iter().any(|p| p.midi == 74) && n.start >= 2.99 && n.start <= 3.34)
+            .map(|n| n.start).collect();
+        assert!(e5.len() >= 3, "expected three touching E5 cells, got {e5:?}");
+        assert!(e5.windows(2).all(|w| (w[1] - w[0] - 1.0 / 6.0).abs() < 0.01));
+    }
 }

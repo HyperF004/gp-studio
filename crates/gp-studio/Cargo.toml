@@ -16,6 +16,7 @@ gp-layout = { path = "../gp-layout" }
 gp-gpif = { path = "../gp-gpif" }
 gp-plugin-host = { path = "../gp-plugin-host" }
 gp-plugin-api = { path = "../gp-plugin-api" }
+gp-rse = { path = "../gp-rse" }
 anyhow.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true

@@ -6,7 +6,10 @@
 //!
 //! * `<AugmentationDot count="N"/>` — the dot count is an attribute, and
 //!   `Rhythm::fields` only keeps child *text*;
-//! * `<Tuplet><Num>/<Den>` — nested children, so again not in `Rhythm::fields`;
+//! * tuplets — GP8 writes `<PrimaryTuplet num="3" den="2"/>` on the first
+//!   beat's rhythm and `<SecondaryTuplet num="…" den="…"/>` on the rest;
+//!   the legacy spelling is `<Tuplet><Num>/<Den>` nested children. Neither is
+//!   in `Rhythm::fields`;
 //! * bare-element flags `<Anacrusis/>`, `<Section/>`, `<Fermata/>` and the
 //!   `<Repeat start="true">` attributes.
 //!
@@ -53,6 +56,37 @@ pub fn note_value_quarters(name: &str) -> Option<Rat> {
         .map(|(_, (n, d))| Rat::new(*n, *d))
 }
 
+/// Tuplet ratio `(num, den)` of a `<Rhythm>` element.
+///
+/// Real GP8 files (re-saved `.gp`, verified on `out/export/MIDI/revalidate/dot_tuplet.gp`)
+/// carry the ratio as attributes on `<PrimaryTuplet num="3" den="2"/>` (first
+/// beat of a group) or `<SecondaryTuplet num="…" den="…"/>` (following beats;
+/// the ratio is repeated, e.g. 5:4 or 6:4, not just a flag). Older / synthetic
+/// documents use `<Tuplet><Num>3</Num><Den>2</Den></Tuplet>`. Every form gives
+/// the same duration multiplier `den / num`. Returns `None` for non-positive
+/// or incomplete ratios.
+pub fn rhythm_tuplet(r: &gp_gpif::Element) -> Option<(i64, i64)> {
+    fn ratio(el: &gp_gpif::Element) -> Option<(i64, i64)> {
+        let read = |attr: &str, child: &str| -> Option<i64> {
+            el.attr(attr)
+                .map(str::to_string)
+                .or_else(|| el.child_text_ref(child).map(str::to_string))
+                .and_then(|s| s.trim().parse::<i64>().ok())
+        };
+        let num = read("num", "Num")?;
+        let den = read("den", "Den")?;
+        if num > 0 && den > 0 {
+            Some((num, den))
+        } else {
+            None
+        }
+    }
+    r.child("PrimaryTuplet")
+        .and_then(ratio)
+        .or_else(|| r.child("SecondaryTuplet").and_then(ratio))
+        .or_else(|| r.child("Tuplet").and_then(ratio))
+}
+
 /// A `<Rhythm>`: duration plus the raw inputs that produced it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RhythmMeta {
@@ -63,7 +97,9 @@ pub struct RhythmMeta {
 
 impl RhythmMeta {
     /// Duration in quarter notes:
-    /// `NOTE_VALUE * (2^(dots+1)-1)/2^dots * (tuplet.den / tuplet.num)` [观测].
+    /// `NOTE_VALUE * (2^(dots+1)-1)/2^dots * (tuplet.den / tuplet.num)` [观测],
+    /// where the ratio comes from `PrimaryTuplet` / `SecondaryTuplet` (GP8)
+    /// or the legacy `Tuplet` element.
     pub fn duration(&self) -> Rat {
         let mut val = self
             .note_value
@@ -220,21 +256,7 @@ impl Score {
                         .unwrap_or(1),
                     None => 0,
                 };
-                let tuplet = r.child("Tuplet").and_then(|tp| {
-                    let num = tp
-                        .child_text_ref("Num")
-                        .and_then(|s| s.trim().parse::<i64>().ok())
-                        .unwrap_or(0);
-                    let den = tp
-                        .child_text_ref("Den")
-                        .and_then(|s| s.trim().parse::<i64>().ok())
-                        .unwrap_or(0);
-                    if num != 0 && den != 0 {
-                        Some((num, den))
-                    } else {
-                        None
-                    }
-                });
+                let tuplet = rhythm_tuplet(r);
                 if let Some(nv) = note_value.as_deref() {
                     if note_value_quarters(nv).is_none() {
                         unknown_note_values.insert(nv.to_string());

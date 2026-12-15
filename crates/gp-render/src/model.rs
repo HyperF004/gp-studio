@@ -98,6 +98,22 @@ pub struct BeatModel {
     pub palm_mute_end: bool,
 }
 
+impl BeatModel {
+    /// Written note value before the tuplet scaling, in quarter notes.
+    ///
+    /// `duration` is the performed length (`nominal * den / num`). Glyph
+    /// choice and stem/flag counts must use the written value instead: a
+    /// triplet eighth lasts 1/3 of a quarter but is still drawn with an eighth
+    /// rest / one beam, and a half-note triplet is still a hollow half note.
+    pub fn nominal_quarters(&self) -> f64 {
+        let d = self.duration.to_f64();
+        match self.tuplet {
+            Some((num, den)) if num > 0 && den > 0 => d * num as f64 / den as f64,
+            _ => d,
+        }
+    }
+}
+
 /// One bar of one track slot.
 #[derive(Clone, Debug, Default)]
 pub struct BarModel {
@@ -162,11 +178,9 @@ impl ScoreModel {
                     .and_then(|d| d.attr("count"))
                     .and_then(|c| c.trim().parse::<i64>().ok())
                     .unwrap_or(0);
-                let tuplet = r.child("Tuplet").and_then(|t| {
-                    let num = t.child_text_ref("Num")?.trim().parse::<i64>().ok()?;
-                    let den = t.child_text_ref("Den")?.trim().parse::<i64>().ok()?;
-                    if num != 0 && den != 0 { Some((num, den)) } else { None }
-                });
+                // GP8: <PrimaryTuplet num="3" den="2"/> / <SecondaryTuplet .../>;
+                // legacy: <Tuplet><Num>3</Num><Den>2</Den></Tuplet>.
+                let tuplet = gp_layout::score::rhythm_tuplet(r);
                 let meta = gp_layout::score::RhythmMeta {
                     note_value: nv,
                     dots,
@@ -744,5 +758,113 @@ mod tests {
         assert_eq!(beats[1].notes[0].hopo_mark, Some("P"), "lower next fret is a pull-off");
         assert!(beats[2].notes[0].tapped, "Tapped property becomes a T label");
         assert!(beats[2].notes[0].hopo_destination);
+    }
+
+    #[test]
+    fn parses_gp8_tuplets_primary_secondary_legacy_and_nominal_values() {
+        let xml = r#"<GPIF>
+            <Rhythms>
+                <Rhythm id="1"><NoteValue>Eighth</NoteValue><PrimaryTuplet num="3" den="2" /></Rhythm>
+                <Rhythm id="2"><NoteValue>Quarter</NoteValue><SecondaryTuplet num="5" den="4" /></Rhythm>
+                <Rhythm id="3"><NoteValue>16th</NoteValue><AugmentationDot count="1" /><PrimaryTuplet num="3" den="2" /></Rhythm>
+                <Rhythm id="4"><NoteValue>Eighth</NoteValue><Tuplet><Num>3</Num><Den>2</Den></Tuplet></Rhythm>
+                <Rhythm id="5"><NoteValue>Eighth</NoteValue></Rhythm>
+                <Rhythm id="6"><NoteValue>Quarter</NoteValue><SecondaryTuplet num="3" den="2" /></Rhythm>
+            </Rhythms>
+            <Beats>
+                <Beat id="1"><Rhythm ref="1" /><Notes></Notes></Beat>
+                <Beat id="2"><Rhythm ref="2" /><Notes></Notes></Beat>
+                <Beat id="3"><Rhythm ref="3" /><Notes></Notes></Beat>
+                <Beat id="4"><Rhythm ref="4" /><Notes></Notes></Beat>
+                <Beat id="5"><Rhythm ref="5" /><Notes></Notes></Beat>
+                <Beat id="6"><Rhythm ref="6" /><Notes></Notes></Beat>
+            </Beats>
+            <Voices><Voice id="1"><Beats>1 2 3 4 5 6</Beats></Voice></Voices>
+            <Bars><Bar id="10"><Voices>1</Voices></Bar></Bars>
+        </GPIF>"#;
+        let root = gp_gpif::xml::parse(xml.as_bytes()).expect("test GPIF parses");
+        let model = ScoreModel::from_dom(&root).expect("model parses");
+        let beats = &model.bars.get(&10).expect("bar").voices[0];
+        let approx = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // GP8 PrimaryTuplet (attributes) on an eighth: 0.5 * 2/3 = 1/3 quarter.
+        assert!(approx(beats[0].duration.to_f64(), 1.0 / 3.0), "triplet eighth duration {}", beats[0].duration.to_f64());
+        assert_eq!(beats[0].tuplet, Some((3, 2)));
+        assert!(approx(beats[0].nominal_quarters(), 0.5), "still drawn as an eighth");
+        // SecondaryTuplet carries its own ratio: a quarter in the time of 5:4.
+        assert!(approx(beats[1].duration.to_f64(), 0.8));
+        assert_eq!(beats[1].tuplet, Some((5, 4)));
+        assert!(approx(beats[1].nominal_quarters(), 1.0));
+        // Dotted 16th inside a triplet: 0.25 * 1.5 * 2/3 = 0.25 quarter.
+        assert!(approx(beats[2].duration.to_f64(), 0.25));
+        assert!(approx(beats[2].nominal_quarters(), 0.375));
+        // Legacy <Tuplet><Num>/<Den> still works.
+        assert!(approx(beats[3].duration.to_f64(), 1.0 / 3.0));
+        assert_eq!(beats[3].tuplet, Some((3, 2)));
+        // Plain rhythms are untouched.
+        assert!(approx(beats[4].duration.to_f64(), 0.5));
+        assert_eq!(beats[4].tuplet, None);
+        assert!(approx(beats[4].nominal_quarters(), 0.5));
+        // Secondary alone (continuation beat) is still scaled.
+        assert!(approx(beats[5].duration.to_f64(), 2.0 / 3.0));
+        assert_eq!(beats[5].tuplet, Some((3, 2)));
+    }
+
+    #[test]
+    fn real_gp8_triplet_with_hopo_gets_tuplet_durations_and_marks_chain() {
+        // GP8 re-save fixture from the local evidence corpus; other checkouts skip.
+        let path = std::path::Path::new(r"E:\re-guitarpro\out\export\MIDI\revalidate\dot_tuplet.gp");
+        if !path.exists() {
+            eprintln!("跳过：缺少 {}", path.display());
+            return;
+        }
+        let (_layout, model) = crate::model::load(path).expect("GP8 fixture loads");
+        let approx = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(approx(model.rhythm_values[&5].to_f64(), 2.0 / 3.0), "quarter triplets");
+        assert!(approx(model.rhythm_values[&10].to_f64(), 1.0 / 6.0), "16th triplets");
+        // The 16th-note triplet with hammer-on then pull-off in the guitar
+        // voice: midi 66 (fret 2) -> 68 (fret 4) -> 66 (fret 2), string 5.
+        let mut found = None;
+        for bar in model.bars.values() {
+            for voice in &bar.voices {
+                for w in voice.windows(3) {
+                    let p: Vec<Option<i32>> = w.iter().map(|b| b.notes.first().and_then(|n| n.midi)).collect();
+                    if p == [Some(66), Some(68), Some(66)]
+                        && w[0].rhythm == Some(10)
+                        && w.iter().all(|b| b.rhythm == Some(10))
+                        && w[0].tuplet == Some((3, 2))
+                        && w[0].notes[0].string == 5
+                        && w[0].notes[0].fret == Some(2)
+                        && w[2].notes[0].fret == Some(2)
+                    {
+                        found = Some(w.to_vec());
+                    }
+                }
+            }
+        }
+        let w = found.expect("16th triplet with 66-68-66 hammer-on/pull-off");
+        for b in &w {
+            assert!(approx(b.duration.to_f64(), 1.0 / 6.0), "triplet 16th lasts 1/6 quarter");
+            assert!(approx(b.nominal_quarters(), 0.25), "nominal value is a 16th");
+            assert_eq!(b.tuplet, Some((3, 2)));
+        }
+        assert!(w[0].notes[0].hopo_origin);
+        assert_eq!(w[0].notes[0].hopo_mark, Some("H"), "66 -> 68 is a hammer-on");
+        assert!(w[1].notes[0].hopo_destination, "68 is reached by the hammer-on");
+        assert!(w[1].notes[0].hopo_origin);
+        assert_eq!(w[1].notes[0].hopo_mark, Some("P"), "68 -> 66 is a pull-off");
+        assert!(w[2].notes[0].hopo_destination, "66 is reached by the pull-off");
+        assert!(!w[2].notes[0].hopo_origin);
+        // Six quarter-triplets fill a 4/4 bar exactly: 6 * 2/3 = 4 quarters.
+        let mut bar_found = false;
+        for bar in model.bars.values() {
+            for voice in &bar.voices {
+                if voice.first().map(|b| b.rhythm == Some(5)).unwrap_or(false) && voice.len() == 6 {
+                    let total: f64 = voice.iter().map(|b| b.duration.to_f64()).sum();
+                    assert!(approx(total, 4.0), "six quarter-triplets = 4 quarters, got {total}");
+                    bar_found = true;
+                }
+            }
+        }
+        assert!(bar_found, "fixture has full bars of quarter triplets");
     }
 }

@@ -7,37 +7,34 @@
 //! multi-timbral SoundFont mix. There is no HTTP server and no browser shell.
 
 mod audio;
+mod linein;
 mod plugins;
+mod rse_catalog;
+mod rse_engine;
+mod rse_fx;
 mod score;
+mod ui_theme;
+mod ui_widgets;
+mod ui_shell;
+mod ui_panels;
+mod ui_fx;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Stroke, TextureId, Vec2};
+use eframe::egui::{self, Color32};
 use score::{DocInfo, LoadedDoc, StaffView, TrackAudio, TrackNote};
 
-const BG: Color32 = Color32::from_rgb(12, 14, 18);
-const PANEL: Color32 = Color32::from_rgb(20, 24, 31);
-const PANEL_2: Color32 = Color32::from_rgb(27, 32, 41);
-const LINE: Color32 = Color32::from_rgb(43, 50, 63);
-const TEXT: Color32 = Color32::from_rgb(233, 231, 226);
-const MUTED: Color32 = Color32::from_rgb(146, 153, 166);
-const MUTED_2: Color32 = Color32::from_rgb(104, 113, 129);
-const ACCENT: Color32 = Color32::from_rgb(242, 178, 75);
-const ACCENT_DARK: Color32 = Color32::from_rgb(38, 28, 11);
-const RED: Color32 = Color32::from_rgb(255, 82, 82);
-const GREEN: Color32 = Color32::from_rgb(107, 214, 160);
 const PX_PER_MM: f32 = 96.0 / 25.4;
 const TRACK_COLORS: [Color32; 8] = [
-    Color32::from_rgb(242, 178, 75),
-    Color32::from_rgb(104, 173, 255),
-    Color32::from_rgb(124, 214, 160),
-    Color32::from_rgb(240, 122, 148),
-    Color32::from_rgb(193, 143, 255),
-    Color32::from_rgb(255, 143, 92),
-    Color32::from_rgb(92, 208, 224),
-    Color32::from_rgb(202, 218, 111),
+    Color32::from_rgb(228, 162, 98),
+    Color32::from_rgb(127, 167, 217),
+    Color32::from_rgb(127, 200, 169),
+    Color32::from_rgb(219, 143, 166),
+    Color32::from_rgb(180, 155, 222),
+    Color32::from_rgb(219, 136, 112),
+    Color32::from_rgb(121, 190, 205),
+    Color32::from_rgb(196, 186, 130),
 ];
 
 fn main() -> eframe::Result {
@@ -56,42 +53,6 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("GP Studio", options, Box::new(move |cc| Ok(Box::new(GpStudio::new(cc, start)))))
-}
-
-fn setup_look(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\msyh.ttc") {
-        fonts.font_data.insert("yahei".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        for fam in [FontFamily::Proportional, FontFamily::Monospace] {
-            fonts.families.entry(fam).or_default().insert(0, "yahei".to_owned());
-        }
-    }
-    ctx.set_fonts(fonts);
-
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = BG;
-    v.window_fill = PANEL;
-    v.faint_bg_color = PANEL_2;
-    v.extreme_bg_color = Color32::from_rgb(14, 17, 23);
-    v.override_text_color = Some(TEXT);
-    v.selection.bg_fill = Color32::from_rgb(71, 55, 27);
-    v.selection.stroke = Stroke::new(1.0, ACCENT);
-    v.hyperlink_color = ACCENT;
-    v.widgets.noninteractive.bg_fill = PANEL;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
-    v.widgets.inactive.bg_fill = Color32::from_rgb(33, 40, 51);
-    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(29, 35, 45);
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(52, 61, 76));
-    v.widgets.hovered.bg_fill = Color32::from_rgb(47, 57, 72);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(43, 52, 66);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(91, 104, 126));
-    v.widgets.active.bg_fill = Color32::from_rgb(64, 75, 94);
-    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
-    ctx.set_visuals(v);
-    ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = Vec2::new(8.0, 7.0);
-        style.spacing.button_padding = Vec2::new(10.0, 6.0);
-    });
 }
 
 fn fmt_time(secs: f64) -> String {
@@ -158,16 +119,17 @@ fn channel_for(index: usize, drum: bool) -> i32 {
 /// 50% = +1 st, 100% = +2 st (full), 150% = +3 st. Using a wide range keeps
 /// three-semitone bends reachable while the 14-bit wheel stays sub-cent accurate.
 pub(crate) const BEND_RANGE_SEMITONES: f32 = 12.0;
-fn push_pitch_bend(batch: &mut Vec<audio::MidiBatchEvent>, ch: i32, percent: f32, delay: f32) {
+fn push_pitch_bend(batch: &mut Vec<audio::MidiBatchEvent>, ch: i32, percent: f32, at_secs: f64) {
     let semitones = percent * 0.02;
     let norm = (semitones / BEND_RANGE_SEMITONES).clamp(-1.0, 1.0);
     let raw = (8192.0 + norm * 8191.0).round().clamp(0.0, 16383.0) as i32;
-    batch.push(audio::MidiBatchEvent { channel: ch, command: 0xE0, data1: raw & 0x7F, data2: raw >> 7, delay_secs: delay.max(0.0) });
+    batch.push(audio::MidiBatchEvent { channel: ch, command: 0xE0, data1: raw & 0x7F, data2: raw >> 7, at_secs: at_secs.max(0.0), note_id: 0 });
 }
 
 /// Convert a GPIF bend shape (origin -> middle plateau -> destination, with
 /// offsets in percent of the beat) into a smooth stream of pitch-bend messages.
-fn schedule_bend_curve(batch: &mut Vec<audio::MidiBatchEvent>, ch: i32, bend: &gp_render::model::BendData, start_delay: f32, beat_sec: f32) {
+/// `start_at` is absolute transport-epoch time in output-timeline seconds.
+fn schedule_bend_curve(batch: &mut Vec<audio::MidiBatchEvent>, ch: i32, bend: &gp_render::model::BendData, start_at: f64, beat_sec: f64) {
     let mut points = [
         (bend.origin_offset, bend.origin),
         (bend.middle_offset1, bend.middle),
@@ -176,7 +138,7 @@ fn schedule_bend_curve(batch: &mut Vec<audio::MidiBatchEvent>, ch: i32, bend: &g
     ];
     points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     // Starting pitch (handles pre-bends and bends that begin after the attack).
-    push_pitch_bend(batch, ch, bend.origin, start_delay);
+    push_pitch_bend(batch, ch, bend.origin, start_at);
     let mut prev_t = 0.0f32;
     let mut prev_v = bend.origin;
     for (t_raw, v) in points {
@@ -184,13 +146,13 @@ fn schedule_bend_curve(batch: &mut Vec<audio::MidiBatchEvent>, ch: i32, bend: &g
         if (v - prev_v).abs() < 0.01 && t <= prev_t {
             continue;
         }
-        let span = ((t - prev_t) / 100.0 * beat_sec).max(0.0);
+        let span = ((t - prev_t) as f64 / 100.0 * beat_sec).max(0.0);
         let steps = if (v - prev_v).abs() < 0.01 { 1 } else { (span / 0.025).ceil().max(2.0) as usize };
         let steps = steps.min(40);
         for i in 1..=steps {
             let f = i as f32 / steps as f32;
             let value = prev_v + (v - prev_v) * f;
-            let when = start_delay + (prev_t + (t - prev_t) * f) / 100.0 * beat_sec;
+            let when = start_at + (prev_t + (t - prev_t) * f) as f64 / 100.0 * beat_sec;
             push_pitch_bend(batch, ch, value, when);
         }
         prev_t = t;
@@ -276,6 +238,13 @@ struct GpStudio {
     playing: bool,
     pos: f64,
     speed: f32,
+    /// Song position and playback rate at the start of the current audio
+    /// transport epoch. While playing, `pos = epoch_pos + audio_clock * epoch_speed`.
+    epoch_pos: f64,
+    epoch_speed: f64,
+    /// Monotonic identity for scheduled note attacks; each note-on and its
+    /// matching note-off carry the same id so repeated pitches never cross-kill.
+    next_note_seq: u64,
     loop_on: bool,
     follow: bool,
     metro: bool,
@@ -295,51 +264,34 @@ struct GpStudio {
     notice: Option<(String, Instant)>,
     /// Plugin discovery, commands and the report window state.
     plugins: plugins::PluginPanel,
-    /// Sidebar section fold state (true = expanded).
-    lib_open: bool,
-    plugins_open: bool,
-    tracks_open: bool,
-}
-
-/// Draw a clickable sidebar section title with a fold arrow. Clicking either
-/// the arrow or the title toggles `open`; the caller hides the section body
-/// while it is false. The arrow is painted rather than a font glyph so it
-/// renders on every bundled font.
-fn section_toggle(ui: &mut egui::Ui, title: &str, open: &mut bool) {
-    let mut clicked = false;
-    let (arrow_rect, arrow_resp) = ui.allocate_exact_size(Vec2::new(9.0, 12.0), egui::Sense::click());
-    let c = arrow_rect.center();
-    let pts = if *open {
-        vec![c + Vec2::new(-4.0, -2.0), c + Vec2::new(4.0, -2.0), c + Vec2::new(0.0, 3.0)]
-    } else {
-        vec![c + Vec2::new(-2.0, -4.0), c + Vec2::new(3.0, 0.0), c + Vec2::new(-2.0, 4.0)]
-    };
-    let arrow_color = if arrow_resp.hovered() { TEXT } else { MUTED_2 };
-    ui.painter().add(egui::Shape::convex_polygon(pts, arrow_color, Stroke::NONE));
-    if arrow_resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if arrow_resp.on_hover_text(if *open { "点击折叠" } else { "点击展开" }).clicked() {
-        clicked = true;
-    }
-    // Clicking the title text toggles too; the text is a clickable Label.
-    let label = egui::Label::new(RichText::new(title).size(10.0).strong().color(ACCENT))
-        .sense(egui::Sense::click());
-    let resp = ui.add(label);
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if resp.on_hover_text(if *open { "点击折叠" } else { "点击展开" }).clicked() {
-        clicked = true;
-    }
-    if clicked {
-        *open = !*open;
-    }
+    /// Selected LINE-IN device.
+    linein_device: usize,
+    /// Pure-UI shell state: rail / focused workspace drawer / pending actions.
+    shell: ui_shell::ShellState,
+    /// Pure-UI state for the tone workbench (search, category filter, accordion).
+    fx_ui: ui_fx::FxUiState,
+    /// RSE sample engine: active engine choice and status.
+    rse_enabled: bool,
+    rse_status: String,
+    /// Editable RSE effect chains per track (aligned with `mix`); initialised
+    /// from the active GP8 sound preset.
+    rse_fx: Vec<Vec<rse_fx::FxSpec>>,
+    /// All GP8 RSE sound presets per track (`<Sounds><Sound>`), shown in the FX
+    /// editor; old `.gpx` files expose one synthetic preset.
+    rse_sounds: Vec<Vec<score::RseSound>>,
+    rse_sound_sel: Vec<usize>,
+    rse_fx_open: bool,
+    rse_fx_track: usize,
 }
 
 impl GpStudio {
     fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> Self {
-        setup_look(&cc.egui_ctx);
+        ui_theme::setup_look(&cc.egui_ctx);
+        let audio = audio::AudioEngine::new();
+        // Populate the cached input-device list once at startup and preselect
+        // the host default input.
+        let _ = audio.linein_devices();
+        let linein_device = audio.linein_default_device().unwrap_or(0);
         let mut app = Self {
             library: load_library(),
             current: None,
@@ -350,6 +302,9 @@ impl GpStudio {
             playing: false,
             pos: 0.0,
             speed: 1.0,
+            epoch_pos: 0.0,
+            epoch_speed: 1.0,
+            next_note_seq: 0,
             loop_on: false,
             follow: true,
             metro: false,
@@ -362,15 +317,22 @@ impl GpStudio {
             clicks: Vec::new(),
             clicks_subdiv: 1,
             last_tick: Instant::now(),
-            audio: audio::AudioEngine::new(),
+            audio,
             error: None,
             about: false,
             follow_key: None,
             notice: None,
             plugins: plugins::PluginPanel::new(),
-            lib_open: true,
-            plugins_open: true,
-            tracks_open: true,
+            linein_device,
+            shell: ui_shell::ShellState::default(),
+            fx_ui: ui_fx::FxUiState::default(),
+            rse_enabled: false,
+            rse_status: String::new(),
+            rse_fx: Vec::new(),
+            rse_sounds: Vec::new(),
+            rse_sound_sel: Vec::new(),
+            rse_fx_open: false,
+            rse_fx_track: 0,
         };
         if let Some(path) = start {
             app.open_path(&cc.egui_ctx, &path);
@@ -396,6 +358,7 @@ impl GpStudio {
                 self.voice = 0;
                 self.staff = StaffView::Auto;
                 self.error = None;
+                self.shell.tab = None;
                 self.install_doc(ctx, doc);
             }
             Err(e) => {
@@ -414,6 +377,23 @@ impl GpStudio {
             m
         }).collect();
         assign_bend_channels(&mut self.mix);
+        self.rse_sounds = doc.rse_tracks.iter().map(|r| r.sounds.clone()).collect();
+        self.rse_sounds.resize(self.mix.len(), Vec::new());
+        self.rse_sound_sel = doc.rse_tracks.iter().map(|r| r.active_sound).collect();
+        self.rse_sound_sel.resize(self.mix.len(), 0);
+        for i in 0..self.rse_sound_sel.len() {
+            let len = self.rse_sounds[i].len();
+            self.rse_sound_sel[i] = self.rse_sound_sel[i].min(len.saturating_sub(1));
+        }
+        self.rse_fx = (0..self.mix.len())
+            .map(|i| {
+                self.rse_sounds[i]
+                    .get(self.rse_sound_sel[i])
+                    .map(|s| s.fx.clone())
+                    .unwrap_or_default()
+            })
+            .collect();
+        self.rse_fx_track = self.track.min(self.mix.len().saturating_sub(1));
         self.current = Some(doc);
         self.playing = false;
         self.pos = 0.0;
@@ -421,7 +401,9 @@ impl GpStudio {
         self.next_click = 0;
         self.last_tick = Instant::now();
         self.follow_key = None;
-        self.audio.clear();
+        self.sync_rse();
+        self.sync_rse_fx();
+        self.restart_audio_epoch();
         self.apply_mix();
         self.rebuild_clicks();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{title} - GP Studio")));
@@ -451,7 +433,7 @@ impl GpStudio {
         let old_mix = std::mem::take(&mut self.mix);
         // Keep the transport state. Rendering the newly selected track's pages
         // takes a moment, after which the same playhead continues with the mix.
-        self.audio.clear();
+        self.restart_audio_epoch();
         match score::load_document(ctx, &path, self.track, self.voice, self.staff) {
             Ok(doc) => {
                 let total = doc.timeline.total_sec;
@@ -464,13 +446,26 @@ impl GpStudio {
                     m
                 }).collect();
                 assign_bend_channels(&mut self.mix);
+                // Same score reloaded for a view/track change: keep the user's
+                // customised effect chains/selection, only align counts.
+                self.rse_sounds = doc.rse_tracks.iter().map(|r| r.sounds.clone()).collect();
+                self.rse_sounds.resize(self.mix.len(), Vec::new());
+                self.rse_sound_sel.resize(self.mix.len(), 0);
+                for i in 0..self.rse_sound_sel.len() {
+                    let len = self.rse_sounds[i].len();
+                    self.rse_sound_sel[i] = self.rse_sound_sel[i].min(len.saturating_sub(1));
+                }
+                self.rse_fx.resize(self.mix.len(), Vec::new());
+                self.rse_fx_track = self.rse_fx_track.min(self.mix.len().saturating_sub(1));
                 self.current = Some(doc);
                 self.pos = old_pos.min(total);
                 self.playing = was_playing;
                 self.next_note = self.mix.iter().map(|t| lower_note(&t.notes, self.pos)).collect();
                 self.last_tick = Instant::now();
                 self.follow_key = None;
-                self.audio.clear();
+                self.sync_rse();
+                self.sync_rse_fx();
+                self.restart_audio_epoch();
                 self.apply_mix();
                 self.rebuild_clicks();
                 self.next_click = self.lower_click(self.pos);
@@ -482,6 +477,7 @@ impl GpStudio {
                 self.error = Some(format!("{e:#}"));
                 self.playing = was_playing;
                 self.last_tick = Instant::now();
+                self.restart_audio_epoch();
                 self.apply_mix();
                 self.reset_note_cursors();
                 self.next_click = self.lower_click(self.pos);
@@ -500,6 +496,15 @@ impl GpStudio {
 
     fn reset_note_cursors(&mut self) {
         self.next_note = self.mix.iter().map(|t| lower_note(&t.notes, self.pos)).collect();
+    }
+
+    /// Flush queued/sounding audio and start a fresh transport epoch anchored at
+    /// the current song position and speed. Every `AudioEngine::clear` must be
+    /// paired with this so the playhead and the audio clock share one origin.
+    fn restart_audio_epoch(&mut self) {
+        self.epoch_pos = self.pos;
+        self.epoch_speed = self.speed.max(0.1) as f64;
+        self.audio.clear();
     }
 
     /// Push the current track programs, volumes and pans into the MIDI engine.
@@ -541,7 +546,7 @@ impl GpStudio {
     /// Stop all voices, re-apply mixer state and restart scheduling at the
     /// current transport position. Used for seek, speed changes and mute/solo.
     fn resync_mix(&mut self) {
-        self.audio.clear();
+        self.restart_audio_epoch();
         self.apply_mix();
         self.reset_note_cursors();
         self.next_click = self.lower_click(self.pos);
@@ -553,12 +558,18 @@ impl GpStudio {
         let total = self.total();
         if self.pos >= total - 1e-6 {
             self.pos = 0.0;
-            self.reset_note_cursors();
-            self.next_click = 0;
-            self.audio.clear();
-            self.apply_mix();
         }
         self.playing = true;
+        // Pausing clears everything that was queued inside the look-ahead
+        // horizon. Rebuild both cursors from the frozen song position so those
+        // notes (and any click) are scheduled again on resume instead of being
+        // silently skipped forever.
+        self.reset_note_cursors();
+        self.next_click = self.lower_click(self.pos);
+        // New epoch: the playhead resumes from exactly where it stopped and the
+        // synth gets its channel state back (clear() resets it).
+        self.restart_audio_epoch();
+        self.apply_mix();
         self.last_tick = Instant::now();
         self.follow_key = None;
     }
@@ -566,7 +577,7 @@ impl GpStudio {
     fn pause(&mut self) {
         if self.playing {
             self.playing = false;
-            self.audio.clear();
+            self.restart_audio_epoch();
             self.apply_mix();
         }
     }
@@ -577,7 +588,7 @@ impl GpStudio {
         self.next_click = self.lower_click(self.pos);
         self.follow_key = None;
         self.last_tick = Instant::now();
-        self.audio.clear();
+        self.restart_audio_epoch();
         self.apply_mix();
     }
 
@@ -585,7 +596,7 @@ impl GpStudio {
         self.reset_note_cursors();
         self.next_click = self.lower_click(self.pos);
         self.last_tick = Instant::now();
-        self.audio.clear();
+        self.restart_audio_epoch();
         self.apply_mix();
     }
 
@@ -626,21 +637,30 @@ impl GpStudio {
     fn advance_playback(&mut self, ctx: &egui::Context) {
         if !self.playing { return; }
         let now = Instant::now();
-        let dt = now.duration_since(self.last_tick).as_secs_f64();
-        self.last_tick = now;
-        self.pos += dt * self.speed as f64;
         let total = self.total();
+        if self.audio.running {
+            // The audio clock is the transport master clock: the playhead moves by
+            // exactly the frames the output callback has rendered. Scheduling from
+            // this position keeps every note on the engine's own timeline, so a
+            // note's release can never drift past the next attack of the same pitch.
+            self.pos = self.epoch_pos + self.audio.transport_secs() * self.epoch_speed;
+        } else {
+            // No output stream: keep a silent wall-clock transport for the UI.
+            let dt = now.duration_since(self.last_tick).as_secs_f64();
+            self.pos += dt * self.speed as f64;
+        }
+        self.last_tick = now;
         if self.pos >= total {
             if self.loop_on {
                 self.pos = 0.0;
                 for n in &mut self.next_note { *n = 0; }
                 self.next_click = 0;
-                self.audio.clear();
+                self.restart_audio_epoch();
                 self.apply_mix();
             } else {
                 self.pos = total;
                 self.playing = false;
-                self.audio.clear();
+                self.restart_audio_epoch();
                 self.apply_mix();
                 return;
             }
@@ -651,12 +671,15 @@ impl GpStudio {
 
     fn schedule_audio(&mut self) {
         if self.current.is_none() { return; }
-        let speed = self.speed.max(0.1) as f64;
-        let horizon = self.pos + 0.10 * speed;
+        let speed = self.epoch_speed.max(0.1);
+        let epoch_pos = self.epoch_pos;
+        // Song time horizon 200 ms ahead of the playhead (independent of repaint
+        // jitter: events carry absolute epoch timestamps, not "delay from now").
+        let horizon = self.pos + 0.20 * speed;
         let any_solo = self.mix.iter().any(|t| t.solo);
         let mut batch: Vec<audio::MidiBatchEvent> = Vec::new();
-        let push = |batch: &mut Vec<audio::MidiBatchEvent>, ch: i32, command: i32, data1: i32, data2: i32, delay: f32| {
-            batch.push(audio::MidiBatchEvent { channel: ch, command, data1, data2, delay_secs: delay });
+        let push = |batch: &mut Vec<audio::MidiBatchEvent>, note_id: u64, ch: i32, command: i32, data1: i32, data2: i32, at_secs: f64| {
+            batch.push(audio::MidiBatchEvent { channel: ch, command, data1, data2, at_secs, note_id });
         };
         for (ti, track) in self.mix.iter().enumerate() {
             if self.next_note.len() <= ti { continue; }
@@ -669,8 +692,10 @@ impl GpStudio {
             while *next < track.notes.len() && track.notes[*next].start <= horizon {
                 let note = &track.notes[*next];
                 *next += 1;
-                let delay = ((note.start - self.pos) / speed).max(0.0) as f32;
-                let dur = (note.dur / speed).max(0.05) as f32;
+                // Absolute epoch-timeline seconds; the engine anchors all events
+                // of this epoch to the same rendered-frame origin.
+                let at = ((note.start - epoch_pos) / speed).max(0.0);
+                let dur = (note.dur / speed).max(0.05);
                 let velocity = if track.drum {
                     (104.0 * track.volume).round().clamp(1.0, 127.0) as i32
                 } else {
@@ -685,17 +710,22 @@ impl GpStudio {
                     } else {
                         (velocity as f32 * pitch.velocity).round().clamp(1.0, 127.0) as i32
                     };
+                    // A fresh identity per attack, shared only with its own
+                    // release. Consecutive notes of one pitch therefore own
+                    // separate voices: the old release can never end the new note.
+                    self.next_note_seq = self.next_note_seq.wrapping_add(1).max(1);
+                    let note_id = self.next_note_seq;
                     if let Some(bend) = &pitch.bend {
-                        schedule_bend_curve(&mut batch, note_ch, bend, delay, (pitch.beat_sec / speed) as f32);
+                        schedule_bend_curve(&mut batch, note_ch, bend, at, pitch.beat_sec / speed);
                     }
-                    push(&mut batch, note_ch, 0x90, pitch.midi, velocity, delay);
-                    push(&mut batch, note_ch, 0x80, pitch.midi, 0, delay + dur);
+                    push(&mut batch, note_id, note_ch, 0x90, pitch.midi, velocity, at);
+                    push(&mut batch, note_id, note_ch, 0x80, pitch.midi, 0, at + dur);
                     if pitch.bend.is_some() {
                         // Release the wheel back to centre at note-off. For two
                         // consecutive bent notes the reset is queued first and
                         // the next note's bend curve is queued after it on the
                         // same frame, so the new bend starts from its own value.
-                        push(&mut batch, note_ch, 0xE0, 0, 64, delay + dur);
+                        push(&mut batch, 0, note_ch, 0xE0, 0, 64, at + dur);
                     }
                 }
             }
@@ -704,13 +734,15 @@ impl GpStudio {
             while self.next_click < self.clicks.len() && self.clicks[self.next_click].0 <= horizon {
                 let (t, kind) = self.clicks[self.next_click];
                 self.next_click += 1;
-                let delay = ((t - self.pos) / speed).max(0.0) as f32;
+                let at = ((t - epoch_pos) / speed).max(0.0);
                 // GM percussion: hi wood block for accents, low wood block for
                 // beats and a side stick for subdivisions.
                 let note = match kind { 0 => 76, 1 => 77, _ => 37 };
                 let velocity = match kind { 0 => 118, 1 => 94, _ => 58 };
-                push(&mut batch, 9, 0x90, note, velocity, delay);
-                push(&mut batch, 9, 0x80, note, 0, delay + 0.06);
+                self.next_note_seq = self.next_note_seq.wrapping_add(1).max(1);
+                let click_id = self.next_note_seq;
+                push(&mut batch, click_id, 9, 0x90, note, velocity, at);
+                push(&mut batch, click_id, 9, 0x80, note, 0, at + 0.06);
             }
         } else {
             while self.next_click < self.clicks.len() && self.clicks[self.next_click].0 <= horizon { self.next_click += 1; }
@@ -727,307 +759,157 @@ impl GpStudio {
 
     // ------------------------------------------------------------------ UI
 
-    /// Returns (live mixer change, reset needed, track to display).
-    fn sidebar(&mut self, ui: &mut egui::Ui) -> (bool, bool, Option<usize>) {
-        let mut live = false;
-        let mut reset_mix = false;
-        let mut select_track: Option<usize> = None;
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("GP").size(19.0).strong().color(ACCENT));
-            ui.vertical(|ui| {
-                ui.label(RichText::new("GP Studio").size(15.5).strong().color(TEXT));
-                ui.label(RichText::new("READER  ·  MULTITRACK  ·  PRACTICE").size(8.0).color(MUTED_2));
-            });
-        });
-        ui.add_space(7.0);
-        let open = egui::Button::new(RichText::new("+  打开 GP 文件").size(12.5).strong().color(ACCENT))
-            .fill(Color32::from_rgb(38, 31, 20))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(81, 64, 36)))
-            .corner_radius(9.0)
-            .min_size(Vec2::new(ui.available_width(), 34.0));
-        if ui.add(open).clicked() {
-            self.open_dialog(ui.ctx());
-        }
-        ui.add_space(7.0);
-        ui.horizontal(|ui| {
-            section_toggle(ui, "文件库", &mut self.lib_open);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(format!("{}", self.library.len())).size(9.0).color(MUTED_2));
-            });
-        });
-
-        let mut pick: Option<PathBuf> = None;
-        let mut remove: Option<PathBuf> = None;
-        let current_path = self.current.as_ref().map(|d| d.info.path.clone());
-        if self.lib_open {
-        egui::ScrollArea::vertical().id_salt("library-scroll").max_height(128.0).auto_shrink([false, true]).show(ui, |ui| {
-            if self.library.is_empty() {
-                ui.add_space(10.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("还没有打开乐谱").color(MUTED).size(11.5));
-                    ui.label(RichText::new("拖入文件，或点击上方按钮").color(MUTED_2).size(10.0));
-                });
+    /// MIDI channels that should be rendered from RSE banks, derived from the
+    /// score's `<RSE><Bank>` references and each track's sounding pitches.
+    fn rse_requests(&self) -> Vec<rse_engine::RseTrackRequest> {
+        let Some(doc) = &self.current else { return Vec::new(); };
+        let mut out = Vec::new();
+        for (i, t) in self.mix.iter().enumerate() {
+            if t.drum {
+                continue;
             }
-            for item in &self.library {
-                let active = current_path.as_deref() == Some(item.path.as_path());
-                let fill = if active { Color32::from_rgb(29, 36, 48) } else { Color32::TRANSPARENT };
-                let stroke = if active { Stroke::new(1.0, Color32::from_rgb(55, 67, 86)) } else { Stroke::NONE };
-                let frame = Frame::NONE.fill(fill).stroke(stroke).corner_radius(7.0).inner_margin(Margin::symmetric(8, 5));
-                let resp = frame.show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        if active { ui.label(RichText::new("|").size(14.0).strong().color(ACCENT)); }
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(&item.title).size(12.0).strong().color(if active { TEXT } else { Color32::from_rgb(211, 214, 220) }));
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&item.format).size(8.5).color(ACCENT).background_color(Color32::from_rgb(43, 34, 20)));
-                                ui.label(RichText::new(format!("{} 小节", item.bars)).size(9.0).color(MUTED_2));
-                            });
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add(egui::Button::new(RichText::new("×").color(MUTED_2)).frame(false)).on_hover_text("从文件库移除").clicked() {
-                                remove = Some(item.path.clone());
-                            }
-                        });
-                    });
-                }).response.interact(egui::Sense::click());
-                if resp.clicked() { pick = Some(item.path.clone()); }
-            }
-        });
-        }
-
-        if let Some(path) = remove {
-            self.library.retain(|d| d.path != path);
-            save_library(&self.library);
-            if self.current.as_ref().map(|d| &d.info.path) == Some(&path) {
-                self.pause();
-                self.current = None;
-                self.mix.clear();
-            }
-        }
-        if let Some(path) = pick { self.open_dialog_path(ui.ctx(), path); }
-
-        ui.add_space(5.0);
-        ui.separator();
-        ui.add_space(3.0);
-        self.plugin_section(ui);
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(2.0);
-        let any_solo = self.mix.iter().any(|t| t.solo);
-        let track_count = self.mix.len();
-        ui.horizontal(|ui| {
-            section_toggle(ui, "音轨 / MIXER", &mut self.tracks_open);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(format!("{track_count} 轨")).size(9.0).color(MUTED_2));
-            });
-        });
-        if self.tracks_open {
-        if !self.mix.is_empty() {
-            ui.label(RichText::new("点击轨道名切换谱面 · M 静音 · S 独奏").size(8.5).color(MUTED_2));
-        }
-        ui.add_space(2.0);
-
-        let mut track_scroll = egui::ScrollArea::vertical().id_salt("tracks-panel").auto_shrink([false, false]);
-        track_scroll = track_scroll.max_height((ui.available_height() - 36.0).max(140.0));
-        track_scroll.show(ui, |ui| {
-            if self.mix.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(18.0);
-                    ui.label(RichText::new("打开乐谱后显示全部音轨").size(10.5).color(MUTED_2));
-                });
-            }
-            for i in 0..self.mix.len() {
-                let active = i == self.track;
-                let audible = self.mix[i].audible(any_solo);
-                let color = TRACK_COLORS[i % TRACK_COLORS.len()];
-                let fill = if active { Color32::from_rgb(28, 35, 47) } else { Color32::from_rgb(22, 26, 34) };
-                let stroke = if active { Stroke::new(1.0, Color32::from_rgb(62, 76, 98)) } else { Stroke::new(1.0, Color32::from_rgb(34, 40, 52)) };
-                Frame::NONE.fill(fill).stroke(stroke).corner_radius(8.0).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let track = &mut self.mix[i];
-                    ui.horizontal(|ui| {
-                        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(3.0, 15.0), egui::Sense::hover());
-                        ui.painter().rect_filled(bar_rect, 1.0, if audible { color } else { Color32::from_rgb(62, 68, 78) });
-                        let name_w = (ui.available_width() - 54.0).max(90.0);
-                        let name_resp = ui.add_sized(
-                            Vec2::new(name_w, 22.0),
-                            egui::Button::new(RichText::new(format!("{}. {}", i + 1, track.name)).size(11.5).strong().color(if active { TEXT } else if audible { Color32::from_rgb(203, 207, 214) } else { MUTED_2 })).frame(false),
-                        ).on_hover_text("点击整行切换显示这条音轨的谱面");
-                        if name_resp.clicked() { select_track = Some(i); }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let solo_color = if track.solo { ACCENT_DARK } else { TEXT };
-                            let solo = egui::Button::new(RichText::new("S").size(10.0).strong().color(solo_color))
-                                .fill(if track.solo { ACCENT } else { Color32::from_rgb(34, 41, 53) })
-                                .stroke(Stroke::NONE).corner_radius(4.0).min_size(Vec2::new(22.0, 20.0));
-                            if ui.add(solo).on_hover_text("独奏：只听带 S 的音轨").clicked() { track.solo = !track.solo; reset_mix = true; }
-                            let mute_color = if track.mute { Color32::from_rgb(20, 14, 14) } else { TEXT };
-                            let mute = egui::Button::new(RichText::new("M").size(10.0).strong().color(mute_color))
-                                .fill(if track.mute { RED } else { Color32::from_rgb(34, 41, 53) })
-                                .stroke(Stroke::NONE).corner_radius(4.0).min_size(Vec2::new(22.0, 20.0));
-                            if ui.add(mute).on_hover_text("静音这条音轨").clicked() { track.mute = !track.mute; reset_mix = true; }
-                        });
-                    });
-                    if track.drum {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Drum Kit").size(10.0).color(MUTED));
-                            ui.label(RichText::new("· GM 打击乐").size(9.0).color(MUTED_2));
-                            if track.solo { ui.label(RichText::new("SOLO").size(8.5).color(ACCENT)); }
-                            if track.mute { ui.label(RichText::new("MUTED").size(8.5).color(RED)); }
-                        });
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("音色").size(9.0).color(MUTED_2));
-                            egui::ComboBox::from_id_salt(("track-inst", i)).width(158.0).selected_text(track.instrument.as_str()).show_ui(ui, |ui| {
-                                for (group, items) in score::INSTRUMENT_GROUPS {
-                                    ui.label(RichText::new(*group).size(8.5).strong().color(ACCENT));
-                                    for (program, label) in *items {
-                                        if ui.selectable_value(&mut track.program, *program, *label).changed() {
-                                            track.instrument = (*label).to_string();
-                                            reset_mix = true;
-                                        }
-                                    }
-                                    ui.separator();
-                                }
-                            });
-                        });
+            let Some(rse) = doc.rse_tracks.get(i) else { continue; };
+            let sel = self.rse_sound_sel.get(i).copied().unwrap_or(rse.active_sound);
+            let preset = rse.sounds.get(sel);
+            let Some(bank) = preset.and_then(|s| s.bank.as_ref()).or(rse.bank.as_ref()) else { continue; };
+            let pickup = preset.and_then(|s| s.pickup.clone()).or_else(|| rse.pickup.clone());
+            let mut pitches: Vec<i32> = Vec::new();
+            for note in &t.notes {
+                for p in &note.pitches {
+                    if !pitches.contains(&p.midi) {
+                        pitches.push(p.midi);
                     }
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        ui.label(RichText::new("音量").size(9.0).color(MUTED_2));
-                        ui.spacing_mut().slider_width = 58.0;
-                        let vr = ui.add(egui::Slider::new(&mut track.volume, 0.0..=1.0).show_value(false)).on_hover_text(format!("音量 {:.0}%", track.volume * 100.0));
-                        if vr.changed() { live = true; }
-                        ui.label(RichText::new("声像").size(9.0).color(MUTED_2));
-                        ui.spacing_mut().slider_width = 48.0;
-                        let pr = ui.add(egui::Slider::new(&mut track.pan, 0.0..=1.0).show_value(false)).on_hover_text(if track.pan < 0.49 { "偏左" } else if track.pan > 0.51 { "偏右" } else { "居中" });
-                        if pr.changed() { live = true; }
-                    });
-                });
-                ui.add_space(4.0);
+                }
             }
-        });
-        }
-
-        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("● 本地处理 · 无网络请求").size(9.0).color(MUTED_2));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("关于").size(9.5).color(MUTED_2)).frame(false)).clicked() {
-                        self.about = true;
-                    }
-                });
+            pitches.sort_unstable();
+            if pitches.is_empty() {
+                continue;
+            }
+            let primary = channel_for(i, false);
+            out.push(rse_engine::RseTrackRequest {
+                channel: primary,
+                bank: bank.clone(),
+                pickup: pickup.clone(),
+                pitches: pitches.clone(),
             });
-            ui.separator();
-        });
-        (live, reset_mix, select_track)
+            if let Some(aux) = t.bend_channel {
+                if aux != primary {
+                    out.push(rse_engine::RseTrackRequest {
+                        channel: aux,
+                        bank: bank.clone(),
+                        pickup: pickup.clone(),
+                        pitches,
+                    });
+                }
+            }
+        }
+        out
     }
 
-    /// 插件：就绪状态、每个命令一个按钮，以及调用失败时的红色错误行。
-    fn plugin_section(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            section_toggle(ui, "插件", &mut self.plugins_open);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let rescan = egui::Button::new(RichText::new("重新扫描").size(8.5).color(MUTED_2)).frame(false);
-                if ui.add(rescan).on_hover_text("重新扫描 plugins/ 目录").clicked() {
-                    self.plugins.reload();
-                }
-                ui.label(RichText::new(format!("{} 个", self.plugins.entries.len())).size(8.5).color(MUTED_2));
-            });
-        });
-        if !self.plugins_open {
+    /// Rebuild the pre-decoded RSE sample mapping for the current mix. The
+    /// audio engine skips the work when the requests are unchanged.
+    fn sync_rse(&mut self) {
+        let requests = self.rse_requests();
+        self.rse_status = self.audio.configure_rse(&requests);
+    }
+
+    /// Switch playback between GeneralUser GS SoundFont and RSE samples,
+    /// resynchronising the transport just like a mixer change.
+    fn set_rse_mode(&mut self, enabled: bool) {
+        if self.rse_enabled == enabled {
             return;
         }
-        let has_doc = self.current.is_some();
-        let mut pending: Option<(usize, String)> = None;
-        if self.plugins.entries.is_empty() {
-            Frame::NONE
-                .fill(Color32::from_rgb(22, 26, 34))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(34, 40, 52)))
-                .corner_radius(8.0)
-                .inner_margin(Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new("未找到插件").size(10.5).color(MUTED));
-                    ui.label(RichText::new("把插件放进 plugins/ 目录后点「重新扫描」").size(8.5).color(MUTED_2));
-                });
-        } else {
-            egui::ScrollArea::vertical().id_salt("plugins-panel").max_height(188.0).auto_shrink([false, true]).show(ui, |ui| {
-                for index in 0..self.plugins.entries.len() {
-                    let entry = &self.plugins.entries[index];
-                    let stroke = if entry.ready { Stroke::new(1.0, Color32::from_rgb(41, 49, 63)) } else { Stroke::new(1.0, Color32::from_rgb(34, 40, 52)) };
-                    Frame::NONE
-                        .fill(Color32::from_rgb(22, 26, 34))
-                        .stroke(stroke)
-                        .corner_radius(8.0)
-                        .inner_margin(Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&entry.name).size(11.5).strong().color(TEXT));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(RichText::new(format!("v{}", entry.version)).size(8.5).color(MUTED_2));
-                                });
-                            });
-                            let state_color = if entry.ready { GREEN } else { MUTED_2 };
-                            let state = ui
-                                .horizontal(|ui| {
-                                    ui.label(RichText::new("●").size(7.0).color(state_color));
-                                    ui.label(RichText::new(&entry.state).size(9.0).color(state_color));
-                                })
-                                .response;
-                            if !entry.detail.is_empty() {
-                                state.on_hover_text(&entry.detail);
-                            }
-                            if entry.ready && !entry.commands.is_empty() {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    for command in &entry.commands {
-                                        let label = plugins::command_label(command);
-                                        let button = egui::Button::new(RichText::new(label).size(10.5).color(if has_doc { TEXT } else { MUTED_2 }))
-                                            .fill(Color32::from_rgb(33, 40, 51))
-                                            .stroke(Stroke::new(1.0, LINE))
-                                            .corner_radius(6.0)
-                                            .min_size(Vec2::new(52.0, 22.0));
-                                        let resp = if has_doc {
-                                            ui.add(button).on_hover_text(format!("运行 {}", entry.name))
-                                        } else {
-                                            ui.add_enabled(false, button).on_hover_text("先打开一个乐谱文件")
-                                        };
-                                        if resp.clicked() {
-                                            pending = Some((index, command.clone()));
-                                        }
-                                    }
-                                });
-                            }
-                            if entry.ready && !has_doc {
-                                ui.label(RichText::new("先打开乐谱，插件命令才可用").size(8.5).color(MUTED_2));
-                            }
-                        });
-                    ui.add_space(4.0);
-                }
-            });
+        if enabled {
+            self.sync_rse();
         }
+        self.rse_enabled = enabled;
+        self.audio.set_rse_enabled(enabled);
+        self.restart_audio_epoch();
+        self.apply_mix();
+        self.reset_note_cursors();
+        self.next_click = self.lower_click(self.pos);
+        self.last_tick = Instant::now();
+        let text = if enabled {
+            if self.rse_status.contains("未加载") {
+                format!("RSE 采样不可用：{}", self.rse_status)
+            } else {
+                format!("已切换到 RSE 采样 · {}", self.rse_status)
+            }
+        } else {
+            "已切换到 GeneralUser GS SoundFont".to_string()
+        };
+        self.notice = Some((text, Instant::now()));
+    }
 
-        if let Some((index, command)) = pending {
-            let plugin_name = self.plugins.entries.get(index).map(|e| e.name.clone()).unwrap_or_default();
-            let names: Vec<String> = self.mix.iter().map(|m| m.name.clone()).collect();
-            let document = self.current.as_ref().map(|doc| plugins::document_info(doc, &names));
-            match self.plugins.invoke(index, &command, document) {
-                Ok(report) => {
-                    self.plugins.report = Some(plugins::PluginReport::new(&plugin_name, &command, report));
-                    self.plugins.report_open = true;
-                    self.plugins.error = None;
-                }
-                Err(message) => {
-                    self.plugins.error = Some(format!("{} 失败：{message}", plugins::command_label(&command)));
-                }
+    /// MIDI channels of one track that share its RSE effect chain.
+    fn rse_fx_channels(&self, ti: usize) -> Vec<i32> {
+        let Some(t) = self.mix.get(ti) else { return Vec::new(); };
+        if t.drum {
+            return Vec::new();
+        }
+        let primary = channel_for(ti, false);
+        let mut channels = vec![primary];
+        if let Some(aux) = t.bend_channel {
+            if aux != primary {
+                channels.push(aux);
             }
         }
-        if let Some(error) = self.plugins.error.clone() {
-            ui.label(RichText::new(error).size(9.0).color(RED));
+        channels
+    }
+
+    /// Push every track's current effect chain into the RSE engine. Channels
+    /// without an RSE mapping simply ignore the call.
+    fn sync_rse_fx(&self) {
+        for (ti, specs) in self.rse_fx.iter().enumerate() {
+            let channels = self.rse_fx_channels(ti);
+            if channels.is_empty() {
+                continue;
+            }
+            self.audio.rse_set_fx(&channels, specs);
+        }
+    }
+
+    /// Switch one track to another GP8 sound preset: replace its effect chain,
+    /// re-map RSE samples if the bank/pickup changed, and resynchronise the
+    /// transport. Presets were previously invisible because only Track/RSE was
+    /// parsed; modern .gp files keep them under <Sounds><Sound>.
+    fn select_rse_sound(&mut self, ti: usize, idx: usize) {
+        let Some(sound) = self.rse_sounds.get(ti).and_then(|v| v.get(idx)) else { return; };
+        if self.rse_sound_sel.get(ti).copied() == Some(idx) {
+            return;
+        }
+        self.rse_sound_sel[ti] = idx;
+        self.rse_fx[ti] = sound.fx.clone();
+        self.sync_rse();
+        self.sync_rse_fx();
+        if self.rse_enabled {
+            self.restart_audio_epoch();
+            self.apply_mix();
+            self.reset_note_cursors();
+            self.next_click = self.lower_click(self.pos);
+            self.last_tick = Instant::now();
+        } else {
+            self.ensure_rse_audible();
+        }
+    }
+
+    fn apply_track_fx(&mut self, ti: usize) {
+        if let Some(specs) = self.rse_fx.get(ti) {
+            let channels = self.rse_fx_channels(ti);
+            if !channels.is_empty() {
+                self.audio.rse_set_fx(&channels, specs);
+            }
+        }
+        self.ensure_rse_audible();
+    }
+
+    /// Effects only process the RSE sample channels. If the user edits a chain
+    /// while the app is still on the SoundFont path, switch to RSE so the tweak
+    /// is actually audible (when a bank was mapped).
+    fn ensure_rse_audible(&mut self) {
+        if !self.rse_enabled && self.rse_status.contains("通道") {
+            self.set_rse_mode(true);
+            self.notice = Some(("已切换到 RSE 采样音源以试听效果链".into(), Instant::now()));
         }
     }
 
@@ -1037,120 +919,6 @@ impl GpStudio {
             return;
         }
         self.open_path(ctx, &path);
-    }
-
-    fn topbar(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut reload = false;
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("当前乐谱").size(9.0).color(MUTED_2));
-                if let Some(doc) = &self.current {
-                    ui.label(RichText::new(&doc.info.title).size(15.0).strong().color(TEXT));
-                    let mut parts: Vec<String> = Vec::new();
-                    if let Some(name) = doc.info.tracks.get(self.track) {
-                        parts.push(format!("查看 {}. {}", self.track + 1, name));
-                    }
-                    if !doc.info.artist.trim().is_empty() {
-                        parts.push(doc.info.artist.trim().to_string());
-                    }
-                    let prefix = if parts.is_empty() { String::new() } else { format!("{} · ", parts.join(" · ")) };
-                    ui.label(RichText::new(format!("{prefix}{} · {} 轨 · {} 小节 · {} 页", doc.info.format, doc.info.tracks.len(), doc.info.bars, doc.pages.len())).size(10.0).color(MUTED_2));
-                } else {
-                    ui.label(RichText::new("未打开文件").size(15.0).strong().color(MUTED));
-                    ui.label(RichText::new("选择一个 Guitar Pro 文件开始").size(10.0).color(MUTED_2));
-                }
-            });
-            if self.current.is_some() {
-                // Track selection lives exclusively in the mixer on the left;
-                // the top bar only changes notation view settings.
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    egui::ComboBox::from_id_salt("top-staff").width(84.0).selected_text(self.staff.label()).show_ui(ui, |ui| {
-                        for i in 0..3 {
-                            let v = StaffView::from_index(i);
-                            if ui.selectable_value(&mut self.staff, v, v.label()).changed() { reload = true; }
-                        }
-                    });
-                    egui::ComboBox::from_id_salt("top-voice").width(78.0).selected_text(format!("声部 {}", self.voice + 1)).show_ui(ui, |ui| {
-                        for v in 0..2usize {
-                            if ui.selectable_value(&mut self.voice, v, format!("声部 {}", v + 1)).changed() { reload = true; }
-                        }
-                    });
-                });
-            }
-        });
-        reload
-    }
-
-    fn transport(&mut self, ui: &mut egui::Ui) {
-        let total = self.total();
-        let has_doc = self.current.is_some();
-        ui.horizontal(|ui| {
-            let label = if self.playing { "暂停" } else { "播放" };
-            let play = egui::Button::new(RichText::new(label).size(13.0).strong().color(ACCENT_DARK))
-                .fill(ACCENT)
-                .stroke(Stroke::NONE)
-                .corner_radius(8.0)
-                .min_size(Vec2::new(84.0, 32.0));
-            if ui.add_enabled(has_doc, play).clicked() {
-                if self.playing { self.pause(); } else { self.play(); }
-            }
-            let back = egui::Button::new(RichText::new("开头").size(11.5).color(TEXT))
-                .fill(Color32::from_rgb(33, 40, 51))
-                .stroke(Stroke::new(1.0, LINE))
-                .corner_radius(8.0)
-                .min_size(Vec2::new(64.0, 32.0));
-            if ui.add_enabled(has_doc, back).clicked() {
-                self.pause();
-                self.seek_to(0.0);
-            }
-            ui.label(RichText::new(format!("{} / {}", fmt_time(self.pos), fmt_time(total))).size(11.0).color(MUTED).monospace());
-            let mut p = self.pos;
-            let w = (ui.available_width() - 10.0).max(120.0);
-            ui.spacing_mut().slider_width = w;
-            let resp = ui.add_enabled(has_doc, egui::Slider::new(&mut p, 0.0..=total.max(0.01)).show_value(false));
-            if resp.changed() { self.seek_to(p); }
-        });
-        ui.add_space(1.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("速度").size(10.0).color(MUTED_2));
-            let mut changed_speed = false;
-            egui::ComboBox::from_id_salt("speed").width(68.0).selected_text(format!("{}×", self.speed)).show_ui(ui, |ui| {
-                for v in [0.5f32, 0.75, 1.0, 1.25, 1.5, 2.0] {
-                    if ui.selectable_value(&mut self.speed, v, format!("{v}×")).changed() { changed_speed = true; }
-                }
-            });
-            if changed_speed { self.reset_scheduling(); }
-            ui.separator();
-            ui.checkbox(&mut self.loop_on, RichText::new("循环").size(11.0).color(TEXT));
-            ui.checkbox(&mut self.follow, RichText::new("跟随").size(11.0).color(TEXT));
-            let old_metro = self.metro;
-            let old_sound = self.sound;
-            ui.checkbox(&mut self.metro, RichText::new("节拍器").size(11.0).color(TEXT));
-            ui.checkbox(&mut self.sound, RichText::new("音轨声音").size(11.0).color(TEXT));
-            if old_metro != self.metro || old_sound != self.sound { self.resync_mix(); }
-            ui.label(RichText::new("总音量").size(10.0).color(MUTED_2));
-            let vr = ui.add(egui::Slider::new(&mut self.volume, 0.0..=1.0).show_value(false));
-            if vr.changed() { self.apply_mix(); }
-            ui.separator();
-            ui.label(RichText::new("节拍细分").size(10.0).color(MUTED_2));
-            let old_subdiv = self.subdiv;
-            egui::ComboBox::from_id_salt("subdiv").width(68.0).selected_text(match self.subdiv { 1 => "每拍", 2 => "八分", 3 => "三连", _ => "十六分" }).show_ui(ui, |ui| {
-                for (v, label) in [(1u32, "每拍"), (2, "八分"), (3, "三连"), (4, "十六分")] {
-                    ui.selectable_value(&mut self.subdiv, v, label);
-                }
-            });
-            if old_subdiv != self.subdiv { self.rebuild_clicks(); self.reset_scheduling(); }
-            ui.separator();
-            ui.label(RichText::new("缩放").size(10.0).color(MUTED_2));
-            let labels = ["适应宽度", "50%", "75%", "100%", "125%", "150%", "200%"];
-            let vals = [0.0f32, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
-            let text = self.zoom_label();
-            egui::ComboBox::from_id_salt("zoom").width(82.0).selected_text(text).show_ui(ui, |ui| {
-                for (label, v) in labels.iter().zip(vals.iter()) {
-                    ui.selectable_value(&mut self.zoom, *v, *label);
-                }
-            });
-        });
     }
 
     fn zoom_label(&self) -> &'static str {
@@ -1166,192 +934,6 @@ impl GpStudio {
         }
     }
 
-    fn welcome(&mut self, ui: &mut egui::Ui) {
-        ui.with_layout(Layout::top_down(Align::Center), |ui| {
-            ui.add_space((ui.available_height() * 0.14).max(20.0));
-            Frame::NONE
-                .fill(Color32::from_rgb(23, 28, 36))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(45, 54, 68)))
-                .corner_radius(16.0)
-                .inner_margin(Margin::symmetric(32, 28))
-                .show(ui, |ui| {
-                    ui.set_width(560.0);
-                    ui.label(RichText::new("LOCAL FIRST  ·  MULTITRACK").size(9.5).strong().color(ACCENT));
-                    ui.add_space(5.0);
-                    ui.label(RichText::new("把乐队放进同一个播放器。").size(23.0).strong().color(TEXT));
-                    ui.add_space(7.0);
-                    ui.label(RichText::new("GP Studio 读取每条音轨并同时演奏：主音、节奏、贝斯和鼓各用独立音色、音量与声像。内置 RustySynth 与 GeneralUser GS 采样库，全部在本机处理。").size(12.0).color(MUTED));
-                    ui.add_space(18.0);
-                    let drop = egui::Button::new(RichText::new("+  拖入或打开 .gp / .gpx / .gpif").size(14.0).strong().color(ACCENT))
-                        .fill(Color32::from_rgb(20, 25, 34))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(67, 76, 92)))
-                        .corner_radius(12.0)
-                        .min_size(Vec2::new(560.0, 88.0));
-                    if ui.add(drop).clicked() { self.open_dialog(ui.ctx()); }
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("GP8 .gp     ·     GPX     ·     裸 GPIF").size(10.5).color(MUTED_2));
-                });
-        });
-    }
-
-    fn stage(&mut self, ui: &mut egui::Ui) {
-        if self.current.is_none() {
-            self.welcome(ui);
-            return;
-        }
-        let Some(doc) = &self.current else { return; };
-        let pages: Vec<(TextureId, f32, f32)> = doc.pages.iter().map(|p| (p.texture.id(), p.width_mm, p.height_mm)).collect();
-        let timeline = doc.timeline.clone();
-        let total_pages = pages.len();
-        let avail_w = ui.available_width();
-        let fit = ((avail_w - 86.0) / (pages.first().map(|p| p.1).unwrap_or(210.0) * PX_PER_MM)).clamp(0.35, 1.9);
-        let zoom = if self.zoom <= 0.0 { fit } else { self.zoom };
-        let current_idx = timeline.index_at(self.pos);
-        let current_stop = timeline.stops.get(current_idx);
-        let follow_key = if self.follow && self.playing { current_stop.map(|s| (s.page, s.system)) } else { None };
-        let scroll_key = if follow_key.is_some() && follow_key != self.follow_key { self.follow_key = follow_key; follow_key } else { None };
-
-        let mut seek_request: Option<f64> = None;
-        egui::ScrollArea::both().id_salt(("score-stage", self.track, self.voice, self.staff.label())).auto_shrink([false, false]).show(ui, |ui| {
-            ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                ui.add_space(18.0);
-                for (idx, (tex, wmm, hmm)) in pages.iter().enumerate() {
-                    let w = *wmm * PX_PER_MM * zoom;
-                    let h = *hmm * PX_PER_MM * zoom;
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
-                    let painter = ui.painter();
-                    painter.rect_filled(rect.translate(Vec2::new(0.0, 5.0)).expand(4.0), 6.0, Color32::from_black_alpha(95));
-                    painter.rect_filled(rect.expand(1.0), 3.0, Color32::from_white_alpha(15));
-                    painter.image(*tex, rect, Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)), Color32::WHITE);
-                    painter.text(rect.left_top() + Vec2::new(10.0, 7.0), Align2::LEFT_TOP, format!("{} / {}", idx + 1, total_pages), FontId::proportional(10.0), Color32::from_gray(130));
-
-                    if let Some(stop) = current_stop {
-                        if stop.page == idx {
-                            let sx = if stop.center { (stop.x_mm + stop.x_end_mm) * 0.5 } else { stop.x_mm };
-                            let x = rect.left() + (sx as f32 / *wmm) * w;
-                            let x1 = rect.left() + (stop.x_mm as f32 / *wmm) * w;
-                            let x2 = rect.left() + (stop.x_end_mm as f32 / *wmm) * w;
-                            let y1 = rect.top() + (stop.y_top_mm as f32 / *hmm) * h;
-                            let y2 = rect.top() + (stop.y_bottom_mm as f32 / *hmm) * h;
-                            painter.rect_filled(Rect::from_min_max(Pos2::new(x1, y1), Pos2::new(x2, y2)), 0.0, Color32::from_rgba_unmultiplied(255, 196, 92, 34));
-                            painter.line_segment([Pos2::new(x, y1), Pos2::new(x, y2)], Stroke::new(1.8, RED));
-                            painter.circle_filled(Pos2::new(x, y1), 3.2, RED);
-                            if scroll_key == Some((stop.page, stop.system)) {
-                                ui.scroll_to_rect(Rect::from_min_max(Pos2::new(rect.left(), y1 - 12.0), Pos2::new(rect.right(), y2 + 12.0)), Some(Align::Center));
-                            }
-                        }
-                    }
-                    if resp.clicked() {
-                        if let Some(pointer) = resp.interact_pointer_pos() {
-                            let mm_x = ((pointer.x - rect.left()) / w) as f64 * *wmm as f64;
-                            let mm_y = ((pointer.y - rect.top()) / h) as f64 * *hmm as f64;
-                            let mut best: Option<(f64, f64)> = None;
-                            for s in &timeline.stops {
-                                if s.page != idx { continue; }
-                                let dx = s.x_mm - mm_x;
-                                let dy = (s.y_top_mm + s.y_bottom_mm) * 0.5 - mm_y;
-                                let d = dx * dx + dy * dy * 4.0;
-                                if best.map(|(bd, _)| d < bd).unwrap_or(true) { best = Some((d, s.t_sec)); }
-                            }
-                            if let Some((_, t)) = best { seek_request = Some(t); }
-                        }
-                    }
-                    ui.add_space(20.0);
-                }
-            });
-        });
-        if let Some(t) = seek_request { self.seek_to(t); }
-    }
-
-    fn statusbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            if let Some(doc) = &self.current {
-                let solo = self.mix.iter().filter(|t| t.solo).count();
-                let muted = self.mix.iter().filter(|t| t.mute).count();
-                let extra = if solo > 0 { format!(" · {solo} 独奏") } else if muted > 0 { format!(" · {muted} 静音") } else { String::new() };
-                ui.label(RichText::new(format!("{}  ·  {} 小节  ·  {} 轨  ·  {} 拍位{}", doc.info.format, doc.info.bars, doc.info.tracks.len(), doc.timeline.stops.len(), extra)).size(9.5).color(MUTED_2));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(&self.audio.status).size(9.5).color(if self.audio.running { GREEN } else { ACCENT }));
-                });
-            } else {
-                ui.label(RichText::new("GP Studio · native Rust · eframe / resvg / RustySynth / cpal").size(9.5).color(MUTED_2));
-            }
-        });
-    }
-
-    fn popup(&mut self, ctx: &egui::Context) {
-        if self.about {
-            let mut open = true;
-            egui::Window::new("关于 GP Studio").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.set_width(430.0);
-                ui.label(RichText::new("GP Studio").size(20.0).strong().color(ACCENT));
-                ui.add_space(4.0);
-                ui.label(RichText::new("本地优先的 Guitar Pro 多轨乐谱阅读与跟弹工具。").color(TEXT));
-                ui.add_space(8.0);
-                ui.label(RichText::new("界面：eframe / egui（原生 Rust 窗口）\n乐谱：第一方 Rust GPIF/布局/SVG 渲染器 + resvg\n音频：RustySynth（MIT）+ GeneralUser GS 2.0.3 SoundFont + cpal\n音轨：每条轨独立音色、静音、独奏、音量、声像；支持鼓与贝斯\n文件：.gp (ZIP+GPIF)、.gpx (BCFZ/BCFS+GPIF)、裸 .gpif").size(11.5).color(MUTED));
-                ui.add_space(8.0);
-                ui.label(RichText::new("GeneralUser GS 按作者许可可随软件分发；许可证见 assets/GeneralUser-GS-LICENSE.txt。").size(10.0).color(MUTED_2));
-                ui.add_space(6.0);
-                ui.label(RichText::new("旧版 .gp3/.gp4/.gp5 二进制尚未接入完整读取器。").size(10.5).color(MUTED_2));
-                ui.add_space(6.0);
-                ui.label(RichText::new("MIT License · 2026 HyperF004").size(10.0).color(MUTED_2));
-            });
-            if !open { self.about = false; }
-        }
-        if let Some(err) = self.error.clone() {
-            let mut open = true;
-            egui::Window::new("打不开这份乐谱").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.set_width(420.0);
-                ui.label(RichText::new(err).color(MUTED));
-                ui.add_space(10.0);
-                if ui.button("返回").clicked() { self.error = None; }
-            });
-            if !open { self.error = None; }
-        }
-        if self.plugins.report_open {
-            let mut open = true;
-            if let Some(report) = &self.plugins.report {
-                let frame = Frame::NONE
-                    .fill(PANEL_2)
-                    .stroke(Stroke::new(1.0, LINE))
-                    .corner_radius(10.0)
-                    .inner_margin(Margin::symmetric(14, 12));
-                egui::Window::new(report.title.as_str())
-                    .open(&mut open)
-                    .collapsible(false)
-                    .resizable(true)
-                    .frame(frame)
-                    .default_width(430.0)
-                    .show(ctx, |ui| {
-                        ui.label(RichText::new(&report.subtitle).size(9.5).color(MUTED_2));
-                        ui.add_space(5.0);
-                        egui::ScrollArea::vertical().id_salt("plugin-report").auto_shrink([false, true]).max_height(420.0).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            for (heading, lines) in &report.sections {
-                                ui.label(RichText::new(heading).size(11.5).strong().color(ACCENT));
-                                for line in lines {
-                                    ui.label(RichText::new(line).size(10.5).color(TEXT));
-                                }
-                                ui.add_space(7.0);
-                            }
-                        });
-                    });
-            }
-            if !open {
-                self.plugins.report_open = false;
-            }
-        }
-        if let Some((text, at)) = &self.notice {
-            if at.elapsed() < Duration::from_secs(3) {
-                egui::Area::new(egui::Id::unique("gpstudio-toast")).anchor(Align2::CENTER_BOTTOM, [0.0, -46.0]).show(ctx, |ui| {
-                    Frame::NONE.fill(Color32::from_rgb(38, 46, 59)).stroke(Stroke::new(1.0, Color32::from_rgb(64, 78, 99))).corner_radius(9.0).inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
-                        ui.label(RichText::new(text).size(11.5).color(TEXT));
-                    });
-                });
-                ctx.request_repaint_after(Duration::from_millis(100));
-            }
-        }
-    }
 }
 
 impl eframe::App for GpStudio {
@@ -1363,44 +945,7 @@ impl eframe::App for GpStudio {
             self.open_path(&ctx, path);
         }
         self.advance_playback(&ctx);
-
-        let mut panel_live = false;
-        let mut panel_reset = false;
-        let mut panel_select: Option<usize> = None;
-        egui::Panel::left("sidebar").exact_size(286.0).resizable(false).frame(Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(12, 10))).show(ui, |ui| {
-            let (live, reset, select) = self.sidebar(ui);
-            panel_live = live;
-            panel_reset = reset;
-            panel_select = select;
-        });
-
-        let mut reload = false;
-        egui::Panel::top("topbar").frame(Frame::NONE.fill(Color32::from_rgb(18, 21, 27)).inner_margin(Margin::symmetric(18, 9))).show(ui, |ui| {
-            reload = self.topbar(ui);
-        });
-        egui::Panel::top("transport").frame(Frame::NONE.fill(Color32::from_rgb(22, 26, 33)).inner_margin(Margin::symmetric(18, 8))).show(ui, |ui| {
-            self.transport(ui);
-        });
-        egui::Panel::bottom("status").frame(Frame::NONE.fill(Color32::from_rgb(16, 19, 25)).inner_margin(Margin::symmetric(14, 5))).show(ui, |ui| {
-            self.statusbar(ui);
-        });
-        egui::CentralPanel::default().frame(Frame::NONE.fill(Color32::from_rgb(11, 13, 17)).inner_margin(Margin::same(0))).show(ui, |ui| {
-            self.stage(ui);
-        });
-        if let Some(index) = panel_select {
-            if index < self.mix.len() && index != self.track {
-                self.track = index;
-                reload = true;
-            }
-        }
-        if reload {
-            self.reload_current(&ctx);
-        } else if panel_reset {
-            self.resync_mix();
-        } else if panel_live {
-            self.apply_mix();
-        }
-        self.popup(&ctx);
+        self.shell_ui(ui);
     }
 }
 
@@ -1428,11 +973,11 @@ mod bend_tests {
         assert!(batch.len() >= 5, "curve should be streamed smoothly, got {}", batch.len());
         assert!(batch.iter().all(|e| e.channel == 5 && e.command == 0xE0));
         assert_eq!(raw(batch.first().unwrap()), 8192, "starts centred");
-        assert!(batch.windows(2).all(|w| w[0].delay_secs <= w[1].delay_secs), "events stay sorted");
+        assert!(batch.windows(2).all(|w| w[0].at_secs <= w[1].at_secs), "events stay sorted");
         let peak = batch.iter().map(raw).max().unwrap();
         let expected_full = (8192.0 + (2.0 / BEND_RANGE_SEMITONES) * 8191.0).round() as i32;
         assert!((peak - expected_full).abs() <= 1, "GPIF 100% full bend maps to +2 semitones, raw={peak}");
-        assert!((batch.last().unwrap().delay_secs - 0.5).abs() < 0.03, "curve reaches destination by beat end");
+        assert!((batch.last().unwrap().at_secs - 0.5).abs() < 0.03, "curve reaches destination by beat end");
 
         let release = gp_render::model::BendData {
             origin: 0.0,

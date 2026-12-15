@@ -8,6 +8,7 @@ members = [
     "crates/gp-plugin-host",
     "crates/gp-plugin-sdk",
     "crates/gp-render",
+    "crates/gp-rse",
     "crates/gp-studio",
     "examples/plugins/note-counter",
     "examples/plugins/practice-plan",

@@ -605,6 +605,17 @@ pub fn render_page(
                             .and_then(|m| m.time.as_deref()),
                     );
                     draw_beams(&mut items, &spans, group, space, mb, opts, staff.tab);
+                    draw_tuplet_marks(
+                        &mut items,
+                        voice,
+                        &spans,
+                        &marks,
+                        mb,
+                        s,
+                        space,
+                        &line_ys,
+                        staff.tab,
+                    );
                 }
             }
 
@@ -932,7 +943,9 @@ fn draw_beat(
     hopo_starts: &mut Vec<HopoPos>,
     hopo_ends: &mut Vec<HopoPos>,
 ) -> Option<StemSpan> {
-    let dur = beat.duration.to_f64();
+    // Written value (tuplet scaling removed): glyph, stem and flag choices
+    // follow what the composer wrote, not the shortened performed length.
+    let nominal = beat.nominal_quarters();
     let slot_end = x_end;
     let baseline_shift = if staff.tab { opts.tab_baseline_mm } else { 0.0 };
 
@@ -940,7 +953,7 @@ fn draw_beat(
     // file omits <Rest> — otherwise the bar shows nothing at all and the
     // duration of the surrounding music is unreadable.
     if beat.rest || beat.notes.is_empty() {
-        let code = glyphs::rest_for_quarters(dur, beat.dots);
+        let code = glyphs::rest_for_quarters(nominal, beat.dots);
         // Whole rest hangs from the line above the middle, half rest sits on it.
         let (y, shift) = match code {
             GlyphCode::RestWhole => (line_ys[1], 0.0),
@@ -1055,7 +1068,7 @@ fn draw_beat(
             // the note value**. GP8 draws it from the note's own string line down
             // to one common rhythm baseline below the staff, so every stem in a
             // bar ends on the same y and stays attached to its number.
-            if !stem_drawn && dur < 4.0 - 1e-9 {
+            if !stem_drawn && nominal < 4.0 - 1e-9 {
                 let bottom = line_ys.last().copied().unwrap_or(y);
                 // Common baseline: measured on GP8's own export at 2.5 staff
                 // spaces below the lowest string line.
@@ -1084,7 +1097,7 @@ fn draw_beat(
                     stem_x,
                     start_y,
                     stems::StemDirection::Down,
-                    dur,
+                    nominal,
                     space,
                     &tab_style,
                 );
@@ -1139,7 +1152,7 @@ fn draw_beat(
             let head = if n.ghost {
                 GlyphCode::NoteX
             } else {
-                glyphs::notehead_for_quarters(dur, beat.dots)
+                glyphs::notehead_for_quarters(nominal, beat.dots)
             };
             // Ledger lines belong to the note, not to the staff: notes above
             // and below the five lines must remain readable instead of floating
@@ -1233,7 +1246,7 @@ fn draw_beat(
             }
             // A semibreve (and anything longer) has no stem at all — drawing one
             // turns a whole note into something that reads as a filled half note.
-            if !stem_drawn && dur < 4.0 - 1e-9 {
+            if !stem_drawn && nominal < 4.0 - 1e-9 {
                 let direction = if opts.stems.trust_file_orientation {
                     beat.stem_orientation
                         .as_deref()
@@ -1242,7 +1255,7 @@ fn draw_beat(
                 } else {
                     stems::direction_for_index(index, &opts.stems)
                 };
-                let stem = stems::stem_for(x, y, direction, dur, space, &opts.stems);
+                let stem = stems::stem_for(x, y, direction, nominal, space, &opts.stems);
                 items.push(Item::Line {
                     x1: stem.x,
                     y1: stem.y_notehead,
@@ -1442,6 +1455,116 @@ fn draw_ties(items: &mut Vec<Item>, ties: &[TieEnd], space: f64) {
 ///
 /// Beams and flags are the only cue for the note value once the stems are in
 /// place, so a score without them cannot be read for rhythm at all.
+/// Draw the tuplet digits (3 for a triplet, also 5/6/… tuplets) of one bar's
+/// voice.
+///
+/// Real GP8 files give every beat of a tuplet group the same ratio — either a
+/// shared `PrimaryTuplet` rhythm or `PrimaryTuplet` on the first beat followed
+/// by `SecondaryTuplet` on the rest. Consecutive beats with the same ratio are
+/// therefore one run; it is split into groups of `num` beats and the digit is
+/// placed once at the start of each group, outside the stems/beams on the side
+/// away from the staff. (Irregular groups whose beat count differs from the
+/// tuplet number are drawn at each `num`-beat boundary; nested tuplets inherit
+/// the outer grouping.)
+#[allow(clippy::too_many_arguments)]
+fn draw_tuplet_marks(
+    items: &mut Vec<Item>,
+    voice: &[BeatModel],
+    spans: &[StemSpan],
+    marks: &[BeatMark],
+    mb: usize,
+    system: usize,
+    space: f64,
+    line_ys: &[f64],
+    tab: bool,
+) {
+    let Some(first_line) = line_ys.first().copied() else { return; };
+    let Some(last_line) = line_ys.last().copied() else { return; };
+    let mut i = 0usize;
+    while i < voice.len() {
+        let Some((num, den)) = voice[i].tuplet else {
+            i += 1;
+            continue;
+        };
+        if num <= 0 {
+            i += 1;
+            continue;
+        }
+        let mut run_end = i + 1;
+        while run_end < voice.len() && voice[run_end].tuplet == Some((num, den)) {
+            run_end += 1;
+        }
+        let group_len = num as usize;
+        let mut start = i;
+        while start < run_end {
+            let end = (start + group_len).min(run_end);
+            // Collect the stems belonging to this group (rests have none).
+            let group_spans: Vec<&StemSpan> = spans
+                .iter()
+                .filter(|s| s.beat >= start && s.beat < end)
+                .collect();
+            let x = if let (Some(a), Some(b)) = (group_spans.first(), group_spans.last()) {
+                if group_spans.len() >= 2 {
+                    (a.x + b.x) * 0.5
+                } else {
+                    a.x + space * 0.9
+                }
+            } else if let (Some(a), Some(b)) = (marks.get(start), marks.get(end - 1)) {
+                (a.x_mm + b.x_end_mm) * 0.5 + if tab { 0.0 } else { -space * 0.4 }
+            } else {
+                start = end;
+                continue;
+            };
+            let y = if tab {
+                // TAB stems hang below the strings; the number goes underneath
+                // the lowest stem tip / beam stack so it never touches digits.
+                let bottom = group_spans
+                    .iter()
+                    .map(|s| s.y_end + (s.beams.saturating_sub(1) as f64) * 0.75 * space)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                if bottom.is_finite() {
+                    bottom + space * 1.25
+                } else {
+                    last_line + 3.75 * space
+                }
+            } else {
+                match group_spans.first().map(|s| s.direction) {
+                    Some(stems::StemDirection::Down) => {
+                        let bottom = group_spans
+                            .iter()
+                            .map(|s| s.y_end + (s.beams.saturating_sub(1) as f64) * 0.75 * space)
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        bottom + space * 1.15
+                    }
+                    Some(stems::StemDirection::Up) => {
+                        let top = group_spans.iter().map(|s| s.y_end).fold(f64::INFINITY, f64::min);
+                        top - space * 0.65
+                    }
+                    // Rests only: above the staff.
+                    None => first_line - space * 1.4,
+                }
+            };
+            items.push(Item::Text {
+                x,
+                y,
+                size_mm: (space * 1.05).max(1.2),
+                text: num.to_string(),
+                anchor: "middle",
+                class: "tuplet",
+                data: vec![
+                    ("system", system.to_string()),
+                    ("mb", mb.to_string()),
+                    ("beat", start.to_string()),
+                    ("num", num.to_string()),
+                    ("den", den.to_string()),
+                ],
+            });
+            start = end;
+        }
+        i = run_end;
+    }
+}
+
 fn draw_beams(
     items: &mut Vec<Item>,
     spans: &[StemSpan],

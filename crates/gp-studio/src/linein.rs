@@ -1,0 +1,1007 @@
+//! LINE-IN capture, DSP and monitor path for GP Studio.
+//!
+//! The module is split in two layers:
+//! * pure DSP (EnvelopeFollower, noise gate, limiter, ring buffer, resampler,
+//!   LineInShared) which is deterministic and unit tested without any audio
+//!   hardware;
+//! * cpal capture-stream ownership (LineInInput, generic input callback) which
+//!   only feeds mono frames into the shared DSP state.
+//!
+//! This is a Rust/cpal reconstruction of the AMAudio LINE-IN building blocks
+//! documented in analysis/notes/linein-audio.md. Known approximations:
+//! * cpal opens an input-only stream; the existing RustySynth output stream is
+//!   kept and the monitored signal is summed into its output callback (AMAudio
+//!   uses one full-duplex PortAudio stream).
+//! * multi-channel input is averaged to mono (rectified channel average for the
+//!   input meter).
+//! * the limiter peaks over the current output callback block instead of
+//!   AMAudio's historical max window; it only runs while monitoring is enabled
+//!   so that turning monitoring off leaves the RustySynth output untouched.
+//! * sample-rate conversion uses a streaming linear interpolator in the input
+//!   callback when device and output rates differ.
+//! * the noise gate is the memoryless per-sample dB threshold from the
+//!   reverse-engineered NoiseGate::process (no attack/hold smoothing).
+
+use std::sync::{Arc, Mutex};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
+
+/// Nominal envelope follower attack time (milliseconds), as in AMAudio.
+pub const ENVELOPE_ATTACK_MS: f32 = 10.0;
+/// Nominal envelope follower release time (milliseconds), as in AMAudio.
+pub const ENVELOPE_RELEASE_MS: f32 = 500.0;
+/// Default noise-gate threshold in dBFS.
+pub const DEFAULT_GATE_THRESHOLD_DB: f32 = -60.0;
+/// Default limiter ceiling in linear full-scale units.
+pub const DEFAULT_LIMITER_THRESHOLD: f32 = 0.95;
+/// Lowest gain shown by the LINE-IN UI sliders (dB).
+pub const GAIN_MIN_DB: f32 = -40.0;
+/// Highest gain shown by the LINE-IN UI sliders (dB).
+pub const GAIN_MAX_DB: f32 = 24.0;
+/// Upper bound for programmatic linear gain values (about +36 dB).
+const MAX_LINEAR_GAIN: f32 = 64.0;
+/// Fraction of the output sample rate stored in the input ring buffer.
+const RING_SECONDS: f64 = 0.75;
+
+/// Convert a decibel gain value to a linear multiplier: 10^(dB/20).
+pub fn db_to_linear(db: f32) -> f32 {
+    10.0f32.powf(db / 20.0)
+}
+
+/// Convert a linear multiplier to dB. Zero (and negative/non-finite input)
+/// maps to negative infinity.
+pub fn linear_to_db(linear: f32) -> f32 {
+    if linear > 0.0 && linear.is_finite() {
+        20.0 * linear.log10()
+    } else if linear == f32::INFINITY {
+        f32::INFINITY
+    } else {
+        f32::NEG_INFINITY
+    }
+}
+
+/// Scalar parameters of the LINE-IN path. Gains are linear multipliers; the UI
+/// converts its dB sliders with db_to_linear.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineInParams {
+    /// Monitor input through the output stream. Defaults to false (Larsen
+    /// feedback prevention).
+    pub monitor_enabled: bool,
+    /// Linear input gain applied before metering and gating. Default 1.0.
+    pub input_gain: f32,
+    /// Linear monitor gain applied to the captured signal before summing it
+    /// into the output. Default 1.0.
+    pub output_gain: f32,
+    /// Enable the per-sample noise gate. Default false.
+    pub gate_enabled: bool,
+    /// Noise-gate threshold in dBFS. Default -60 dB.
+    pub gate_threshold_db: f32,
+    /// Enable the output block limiter (only active while monitoring).
+    /// Default true.
+    pub limiter_enabled: bool,
+    /// Linear limiter ceiling. Default 0.95.
+    pub limiter_threshold: f32,
+}
+
+impl Default for LineInParams {
+    fn default() -> Self {
+        Self {
+            monitor_enabled: false,
+            input_gain: 1.0,
+            output_gain: 1.0,
+            gate_enabled: false,
+            gate_threshold_db: DEFAULT_GATE_THRESHOLD_DB,
+            limiter_enabled: true,
+            limiter_threshold: DEFAULT_LIMITER_THRESHOLD,
+        }
+    }
+}
+
+impl LineInParams {
+    /// Keep every value in a safe, finite range. Called before parameters are
+    /// stored so a bad programmatic write cannot poison the audio callback.
+    pub fn sanitized(self) -> Self {
+        fn finite_or(value: f32, fallback: f32) -> f32 {
+            if value.is_finite() { value } else { fallback }
+        }
+        Self {
+            monitor_enabled: self.monitor_enabled,
+            input_gain: finite_or(self.input_gain, 1.0).clamp(0.0, MAX_LINEAR_GAIN),
+            output_gain: finite_or(self.output_gain, 1.0).clamp(0.0, MAX_LINEAR_GAIN),
+            gate_enabled: self.gate_enabled,
+            gate_threshold_db: finite_or(self.gate_threshold_db, DEFAULT_GATE_THRESHOLD_DB)
+                .clamp(-120.0, 0.0),
+            limiter_enabled: self.limiter_enabled,
+            limiter_threshold: finite_or(self.limiter_threshold, DEFAULT_LIMITER_THRESHOLD)
+                .clamp(0.01, 1.0),
+        }
+    }
+}
+
+fn envelope_coefficient(sample_rate: f32, milliseconds: f32) -> f32 {
+    // AMAudio: powf(0.01, 1 / (rate * ms * 0.001)). Guard non-positive times
+    // so the coefficient stays in (0, 1).
+    let rate = sample_rate.max(1.0);
+    let ms = milliseconds.max(0.001);
+    0.01f32.powf(1.0 / (rate * ms * 0.001))
+}
+
+/// Rectifying first-order envelope follower with a fast attack coefficient
+/// and a slow release coefficient (10 ms / 500 ms by default).
+#[derive(Clone, Copy, Debug)]
+pub struct EnvelopeFollower {
+    attack_coef: f32,
+    release_coef: f32,
+    env: f32,
+}
+
+impl EnvelopeFollower {
+    /// attack_ms and release_ms are time constants in milliseconds.
+    pub fn new(sample_rate: u32, attack_ms: f32, release_ms: f32) -> Self {
+        let rate = sample_rate.max(1) as f32;
+        Self {
+            attack_coef: envelope_coefficient(rate, attack_ms),
+            release_coef: envelope_coefficient(rate, release_ms),
+            env: 0.0,
+        }
+    }
+
+    /// Feed one sample (the follower rectifies it with abs) and return the new
+    /// envelope. Uses the attack coefficient while the rectified value is above
+    /// the current envelope, otherwise the release coefficient.
+    pub fn update(&mut self, value: f32) -> f32 {
+        let mean = if value.is_finite() { value.abs() } else { 0.0 };
+        let coef = if mean > self.env { self.attack_coef } else { self.release_coef };
+        self.env = (self.env - mean) * coef + mean;
+        if self.env < 0.0 { 0.0 } else { self.env }
+    }
+
+    /// Clear the stored level to zero.
+    pub fn reset(&mut self) {
+        self.env = 0.0;
+    }
+}
+
+/// Memoryless noise gate: convert the sample magnitude to dBFS and output the
+/// original sample only when it is at or above the threshold; otherwise 0.
+pub fn noise_gate_sample(sample: f32, threshold_db: f32) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
+    let magnitude = sample.abs();
+    if magnitude <= 0.0 {
+        return 0.0;
+    }
+    let level_db = 20.0 * magnitude.log10();
+    if level_db < threshold_db {
+        0.0
+    } else {
+        sample
+    }
+}
+
+/// Gain factor for a block with the given absolute peak: threshold / peak
+/// when the peak exceeds the ceiling, otherwise unity.
+pub fn limiter_gain_for_peak(peak: f32, threshold: f32) -> f32 {
+    if peak.is_finite() && threshold > 0.0 && peak > threshold {
+        threshold / peak
+    } else {
+        1.0
+    }
+}
+
+/// Scale a whole block by one gain so its absolute peak does not exceed
+/// threshold. Low-level blocks are left bit-identical.
+#[allow(dead_code)] // pure mono helper covered by tests; the stereo callback shares one gain via limiter_gain_for_peak
+pub fn limit_block(samples: &mut [f32], threshold: f32) {
+    let peak = samples.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
+    let gain = limiter_gain_for_peak(peak, threshold);
+    if gain < 1.0 {
+        for sample in samples.iter_mut() {
+            *sample *= gain;
+        }
+    }
+}
+
+/// Fixed-capacity FIFO of mono samples. Writing into a full ring drops the
+/// oldest sample and keeps the newest capacity samples.
+struct RingBuffer {
+    buf: Vec<f32>,
+    head: usize,
+    len: usize,
+    cap: usize,
+}
+
+impl RingBuffer {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self { buf: vec![0.0; cap], head: 0, len: 0, cap }
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    fn push(&mut self, sample: f32) {
+        if self.len == self.cap {
+            // Overwrite the oldest sample and advance the read cursor.
+            self.buf[self.head] = sample;
+            self.head = (self.head + 1) % self.cap;
+        } else {
+            let index = (self.head + self.len) % self.cap;
+            self.buf[index] = sample;
+            self.len += 1;
+        }
+    }
+
+    fn pop(&mut self) -> Option<f32> {
+        if self.len == 0 {
+            return None;
+        }
+        let sample = self.buf[self.head];
+        self.head = (self.head + 1) % self.cap;
+        self.len -= 1;
+        Some(sample)
+    }
+}
+
+/// Streaming linear-interpolation resampler. step is input-rate /
+/// output-rate: one output sample advances the input timeline by step
+/// samples. Used only when the capture and output rates differ.
+struct LinearResampler {
+    step: f32,
+    prev: f32,
+    frac: f32,
+    initialized: bool,
+}
+
+impl LinearResampler {
+    fn new(step: f32) -> Self {
+        Self {
+            step: if step.is_finite() && step > 0.0 { step } else { 1.0 },
+            prev: 0.0,
+            frac: 0.0,
+            initialized: false,
+        }
+    }
+
+    fn reset(&mut self, step: f32) {
+        *self = Self::new(step);
+    }
+
+    fn process(&mut self, sample: f32, emit: &mut impl FnMut(f32)) {
+        if !self.initialized {
+            self.prev = sample;
+            self.initialized = true;
+            self.frac = self.step;
+            emit(sample);
+            return;
+        }
+        // frac is the position of the next output sample in the interval
+        // [prev, sample], measured in input samples. When it is below 1 the
+        // output lies between the two most recent input samples.
+        while self.frac < 1.0 {
+            let interpolated = self.prev + (sample - self.prev) * self.frac;
+            emit(interpolated);
+            self.frac += self.step;
+        }
+        self.frac -= 1.0;
+        self.prev = sample;
+    }
+}
+
+/// State shared between the cpal capture callback, the cpal output callback
+/// and UI-facing AudioEngine methods.
+///
+/// Lock order: the output callback holds the AudioState lock and then locks
+/// this state once for the whole output block; the input callback locks only
+/// this state, never AudioState, so the two orders cannot deadlock.
+pub struct LineInShared {
+    params: LineInParams,
+    input_level: f32,
+    output_level: f32,
+    ring: RingBuffer,
+    input_env: EnvelopeFollower,
+    output_env: EnvelopeFollower,
+    resampler: LinearResampler,
+    input_rate: u32,
+    output_rate: u32,
+    stream_error: Option<String>,
+}
+
+impl LineInShared {
+    /// Create the shared state for an output stream running at output_rate.
+    /// The ring holds about 0.75 seconds of output-rate mono samples.
+    pub fn new(output_rate: u32) -> Self {
+        let rate = output_rate.max(1);
+        let capacity = ((rate as f64 * RING_SECONDS) as usize).max(1);
+        Self {
+            params: LineInParams::default(),
+            input_level: 0.0,
+            output_level: 0.0,
+            ring: RingBuffer::new(capacity),
+            input_env: EnvelopeFollower::new(rate, ENVELOPE_ATTACK_MS, ENVELOPE_RELEASE_MS),
+            output_env: EnvelopeFollower::new(rate, ENVELOPE_ATTACK_MS, ENVELOPE_RELEASE_MS),
+            resampler: LinearResampler::new(1.0),
+            input_rate: rate,
+            output_rate: rate,
+            stream_error: None,
+        }
+    }
+
+    pub fn params(&self) -> LineInParams {
+        self.params
+    }
+
+    /// Install a full parameter set. Switching monitoring on or off clears the
+    /// ring so stale captured audio is not replayed.
+    pub fn set_params(&mut self, params: LineInParams) {
+        let sanitized = params.sanitized();
+        if sanitized.monitor_enabled != self.params.monitor_enabled {
+            self.ring.clear();
+        }
+        self.params = sanitized;
+    }
+
+    pub fn set_monitor(&mut self, enabled: bool) {
+        let mut params = self.params;
+        params.monitor_enabled = enabled;
+        self.set_params(params);
+    }
+
+    pub fn set_input_gain(&mut self, gain: f32) {
+        let mut params = self.params;
+        params.input_gain = gain;
+        self.set_params(params);
+    }
+
+    pub fn set_output_gain(&mut self, gain: f32) {
+        let mut params = self.params;
+        params.output_gain = gain;
+        self.set_params(params);
+    }
+
+    pub fn set_gate(&mut self, enabled: bool, threshold_db: f32) {
+        let mut params = self.params;
+        params.gate_enabled = enabled;
+        params.gate_threshold_db = threshold_db;
+        self.set_params(params);
+    }
+
+    pub fn set_limiter(&mut self, enabled: bool, threshold: f32) {
+        let mut params = self.params;
+        params.limiter_enabled = enabled;
+        params.limiter_threshold = threshold;
+        self.set_params(params);
+    }
+
+    pub fn input_level(&self) -> f32 {
+        self.input_level
+    }
+
+    pub fn output_level(&self) -> f32 {
+        self.output_level
+    }
+
+    pub fn stream_error(&self) -> Option<&str> {
+        self.stream_error.as_deref()
+    }
+
+    /// Prepare for a capture stream running at input_rate: reset the input
+    /// envelope and resampler, clear the ring and any stale stream error.
+    pub(crate) fn prepare_input(&mut self, input_rate: u32) {
+        let input_rate = input_rate.max(1);
+        let output_rate = self.output_rate.max(1);
+        self.input_rate = input_rate;
+        self.input_env = EnvelopeFollower::new(input_rate, ENVELOPE_ATTACK_MS, ENVELOPE_RELEASE_MS);
+        self.input_level = 0.0;
+        self.resampler.reset(input_rate as f32 / output_rate as f32);
+        self.ring.clear();
+        self.stream_error = None;
+    }
+
+    /// Reset capture-side state when the input stream stops or fails to start.
+    fn reset_input(&mut self) {
+        let output_rate = self.output_rate.max(1);
+        self.input_rate = output_rate;
+        self.input_env.reset();
+        self.input_level = 0.0;
+        self.resampler.reset(1.0);
+        self.ring.clear();
+        self.stream_error = None;
+    }
+
+    /// One mono input frame: input gain -> input envelope meter -> optional
+    /// noise gate -> resample if needed -> ring buffer.
+    pub(crate) fn process_input_mono(&mut self, mono: f32) {
+        let mono = if mono.is_finite() { mono } else { 0.0 };
+        let params = self.params;
+        let gained = mono * params.input_gain;
+        self.input_level = self.input_env.update(gained);
+        let gated = if params.gate_enabled {
+            noise_gate_sample(gained, params.gate_threshold_db)
+        } else {
+            gained
+        };
+        if self.input_rate == self.output_rate {
+            self.ring.push(gated);
+        } else {
+            // Split field borrows: the resampler emits zero or more linearly
+            // interpolated output-rate samples into the ring.
+            let resampler = &mut self.resampler;
+            let ring = &mut self.ring;
+            resampler.process(gated, &mut |sample| ring.push(sample));
+        }
+    }
+
+    /// Finalize one output callback block (stereo scratch buffers, one value
+    /// per frame). With monitoring disabled the audio buffers are left exactly
+    /// as the synthesizer produced them; only the output meter is refreshed.
+    /// With monitoring enabled the ring is drained at the output rate, scaled
+    /// by output_gain and added equally to left/right, the optional limiter
+    /// scales the whole mixed block by threshold / peak, and the block is
+    /// clamped to [-1, 1] before the output envelope is updated.
+    pub fn finalize_output(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let frames = left.len().min(right.len());
+        let params = self.params;
+        if !params.monitor_enabled {
+            // Read-only pass: the legacy RustySynth signal is untouched.
+            for i in 0..frames {
+                let l = left[i].clamp(-1.0, 1.0);
+                let r = right[i].clamp(-1.0, 1.0);
+                self.output_level = self.output_env.update(0.5 * (l.abs() + r.abs()));
+            }
+            return;
+        }
+        let monitor_gain = params.output_gain;
+        for i in 0..frames {
+            let monitored = self.ring.pop().unwrap_or(0.0) * monitor_gain;
+            left[i] += monitored;
+            right[i] += monitored;
+        }
+        if params.limiter_enabled {
+            let mut peak = 0.0f32;
+            for i in 0..frames {
+                let l = left[i].abs();
+                let r = right[i].abs();
+                if l.is_finite() && l > peak {
+                    peak = l;
+                }
+                if r.is_finite() && r > peak {
+                    peak = r;
+                }
+            }
+            let gain = limiter_gain_for_peak(peak, params.limiter_threshold);
+            if gain < 1.0 {
+                for i in 0..frames {
+                    left[i] *= gain;
+                    right[i] *= gain;
+                }
+            }
+        }
+        for i in 0..frames {
+            left[i] = left[i].clamp(-1.0, 1.0);
+            right[i] = right[i].clamp(-1.0, 1.0);
+            self.output_level = self.output_env.update(0.5 * (left[i].abs() + right[i].abs()));
+        }
+    }
+}
+
+/// How AudioEngine::linein_start selects a capture device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LineInDevice {
+    /// Host's default input device.
+    Default,
+    /// Index into the default host's current input_devices() enumeration.
+    Index(usize),
+    /// Exact device display name as returned by cpal.
+    Name(String),
+}
+
+impl From<usize> for LineInDevice {
+    fn from(index: usize) -> Self {
+        Self::Index(index)
+    }
+}
+
+impl From<&str> for LineInDevice {
+    fn from(name: &str) -> Self {
+        Self::Name(name.to_string())
+    }
+}
+
+impl From<String> for LineInDevice {
+    fn from(name: String) -> Self {
+        Self::Name(name)
+    }
+}
+
+struct DeviceList {
+    names: Vec<String>,
+    default_index: Option<usize>,
+}
+
+/// Human-readable device name (cpal 0.18 exposes names via description()).
+fn device_name(device: &cpal::Device) -> Result<String, cpal::Error> {
+    device.description().map(|description| description.name().to_string())
+}
+
+/// Enumerate the default host's input devices and locate the default one by
+/// name. Devices whose name cannot be read are skipped.
+fn enumerate_input_devices() -> DeviceList {
+    let host = cpal::default_host();
+    let default_name = host.default_input_device().and_then(|device| device_name(&device).ok());
+    let mut names = Vec::new();
+    let mut default_index = None;
+    if let Ok(devices) = host.input_devices() {
+        for device in devices {
+            let Ok(name) = device_name(&device) else { continue };
+            if default_index.is_none() && default_name.as_deref() == Some(name.as_str()) {
+                default_index = Some(names.len());
+            }
+            names.push(name);
+        }
+    }
+    DeviceList { names, default_index }
+}
+
+/// Owns the optional cpal input stream (dropping or pausing the stream stops
+/// capture) and the cached device list. Kept outside AudioState so the audio
+/// callback never needs to lock this manager.
+pub struct LineInInput {
+    stream: Option<Stream>,
+    devices: Vec<String>,
+    default_device: Option<usize>,
+    loaded: bool,
+    error: Option<String>,
+}
+
+impl LineInInput {
+    pub fn new() -> Self {
+        Self { stream: None, devices: Vec::new(), default_device: None, loaded: false, error: None }
+    }
+
+    /// Cached input device names; enumerates on first use.
+    pub fn devices(&mut self) -> Vec<String> {
+        if !self.loaded {
+            return self.refresh_devices();
+        }
+        self.devices.clone()
+    }
+
+    pub fn default_device(&self) -> Option<usize> {
+        self.default_device
+    }
+
+    /// Re-enumerate the default host's input devices.
+    pub fn refresh_devices(&mut self) -> Vec<String> {
+        let list = enumerate_input_devices();
+        self.devices = list.names;
+        self.default_device = list.default_index;
+        self.loaded = true;
+        self.devices.clone()
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    /// Stop and drop the capture stream, then clear capture-side DSP state.
+    pub fn stop(&mut self, shared: &Arc<Mutex<LineInShared>>) {
+        if let Some(stream) = self.stream.take() {
+            let _ = stream.pause();
+            drop(stream);
+        }
+        if let Ok(mut guard) = shared.lock() {
+            guard.reset_input();
+        }
+        self.error = None;
+    }
+
+    /// Open and start an input stream. Any previous stream is stopped first.
+    /// Every failure is returned as a readable message and stored for the UI.
+    pub fn start(&mut self, shared: &Arc<Mutex<LineInShared>>, selector: LineInDevice) -> Result<(), String> {
+        self.stop(shared);
+        match self.open_and_play(shared, selector) {
+            Ok(stream) => {
+                self.stream = Some(stream);
+                self.error = None;
+                Ok(())
+            }
+            Err(message) => {
+                if let Ok(mut guard) = shared.lock() {
+                    guard.reset_input();
+                }
+                self.error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    fn open_and_play(&self, shared: &Arc<Mutex<LineInShared>>, selector: LineInDevice) -> Result<Stream, String> {
+        let host = cpal::default_host();
+        let (device, name) = match selector {
+            LineInDevice::Default => {
+                let device = host.default_input_device().ok_or_else(|| "没有可用的默认输入设备".to_string())?;
+                let name = device_name(&device).map_err(|e| format!("读取默认输入设备名称失败：{e}"))?;
+                (device, name)
+            }
+            LineInDevice::Index(index) => {
+                let devices = host.input_devices().map_err(|e| format!("枚举输入设备失败：{e}"))?;
+                let mut picked = None;
+                for (i, device) in devices.enumerate() {
+                    if i == index {
+                        let name = device_name(&device).map_err(|e| format!("读取输入设备名称失败：{e}"))?;
+                        picked = Some((device, name));
+                        break;
+                    }
+                }
+                picked.ok_or_else(|| format!("输入设备索引 {index} 不存在，请刷新设备列表"))?
+            }
+            LineInDevice::Name(wanted) => {
+                let devices = host.input_devices().map_err(|e| format!("枚举输入设备失败：{e}"))?;
+                let mut picked = None;
+                for device in devices {
+                    if let Ok(name) = device_name(&device) {
+                        if name == wanted {
+                            picked = Some((device, name));
+                            break;
+                        }
+                    }
+                }
+                picked.ok_or_else(|| format!("找不到输入设备「{wanted}」"))?
+            }
+        };
+        let supported = device
+            .default_input_config()
+            .map_err(|e| format!("输入设备「{name}」没有可用的默认输入配置：{e}"))?;
+        let format = supported.sample_format();
+        let config: StreamConfig = supported.into();
+        let input_rate = config.sample_rate;
+        let channels = config.channels;
+        if input_rate == 0 || channels == 0 {
+            return Err(format!("输入设备「{name}」返回了无效的默认配置"));
+        }
+        {
+            let mut guard = shared.lock().map_err(|_| "LINE-IN 共享状态锁不可用".to_string())?;
+            guard.prepare_input(input_rate);
+        }
+        let built = match format {
+            SampleFormat::F32 => build_input::<f32>(&device, &config, Arc::clone(shared)),
+            SampleFormat::I16 => build_input::<i16>(&device, &config, Arc::clone(shared)),
+            SampleFormat::U16 => build_input::<u16>(&device, &config, Arc::clone(shared)),
+            SampleFormat::I32 => build_input::<i32>(&device, &config, Arc::clone(shared)),
+            other => Err(format!("不支持的输入样本格式 {other:?}（支持 F32 / I16 / U16 / I32）")),
+        };
+        let stream = built?;
+        stream.play().map_err(|e| format!("启动输入流失败：{e}"))?;
+        Ok(stream)
+    }
+}
+
+/// Build a typed cpal input stream. Interleaved multi-channel samples are
+/// converted to mono f32 by averaging all channels of each frame, then handed
+/// to LineInShared::process_input_mono.
+fn build_input<T>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    shared: Arc<Mutex<LineInShared>>,
+) -> Result<Stream, String>
+where
+    T: SizedSample + 'static,
+    f32: FromSample<T>,
+{
+    let channels = config.channels.max(1) as usize;
+    let error_shared = Arc::clone(&shared);
+    let stream = device
+        .build_input_stream(
+            config.clone(),
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                let frames = data.len() / channels;
+                if frames == 0 {
+                    return;
+                }
+                let Ok(mut guard) = shared.lock() else { return };
+                for frame in 0..frames {
+                    let base = frame * channels;
+                    let mut sum = 0.0f32;
+                    for c in 0..channels {
+                        let value: f32 = <f32 as FromSample<T>>::from_sample_(data[base + c]);
+                        sum += value;
+                    }
+                    guard.process_input_mono(sum / channels as f32);
+                }
+            },
+            move |err| {
+                let message = format!("输入流错误：{err}");
+                eprintln!("line-in {message}");
+                if let Ok(mut guard) = error_shared.lock() {
+                    guard.stream_error = Some(message);
+                }
+            },
+            None,
+        )
+        .map_err(|e| format!("打开输入流失败：{e}"))?;
+    Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gain_db_conversion_matches_reference_values() {
+        assert!((db_to_linear(0.0) - 1.0).abs() < 1e-6);
+        assert!((db_to_linear(6.0) - 1.995262).abs() < 1e-4);
+        assert!((db_to_linear(-6.0) - 0.5011872).abs() < 1e-5);
+        assert!((db_to_linear(GAIN_MAX_DB) - 15.848932).abs() < 1e-3);
+        assert!((db_to_linear(GAIN_MIN_DB) - 0.01).abs() < 1e-6);
+        assert!((linear_to_db(1.0)).abs() < 1e-6);
+        assert!((linear_to_db(2.0) - 6.0206).abs() < 1e-3);
+        let round_trip = linear_to_db(db_to_linear(12.5));
+        assert!((round_trip - 12.5).abs() < 1e-4, "round trip {round_trip}");
+        assert!(linear_to_db(0.0).is_infinite() && linear_to_db(0.0) < 0.0);
+    }
+
+    #[test]
+    fn envelope_attacks_and_releases_monotonically_toward_target() {
+        let mut env = EnvelopeFollower::new(48_000, ENVELOPE_ATTACK_MS, ENVELOPE_RELEASE_MS);
+        let expected_attack = 0.01f32.powf(1.0 / (48_000.0 * 10.0 * 0.001));
+        let expected_release = 0.01f32.powf(1.0 / (48_000.0 * 500.0 * 0.001));
+        assert!((env.attack_coef - expected_attack).abs() < 1e-6, "attack coefficient follows powf formula");
+        assert!((env.release_coef - expected_release).abs() < 1e-6, "release coefficient follows powf formula");
+        assert!(env.release_coef > env.attack_coef, "release must be slower than attack");
+
+        // 10 ms = one nominal attack constant: env should be ~0.99 and rise
+        // strictly at every step on the way there. Negative input checks abs().
+        let mut previous = 0.0f32;
+        for _ in 0..480 {
+            let current = env.update(-1.0);
+            assert!(current > previous, "attack must rise: previous={previous} current={current}");
+            assert!(current <= 1.0 + 1e-6);
+            previous = current;
+        }
+        assert!((previous - 0.99).abs() < 0.005, "after 10 ms attack env≈0.99, got {previous}");
+
+        // Continue far beyond one time constant; the envelope approaches 1 and
+        // never overshoots it.
+        for _ in 0..4_800 {
+            let current = env.update(1.0);
+            assert!(current >= previous, "attack must not fall while driven");
+            assert!(current <= 1.0 + 1e-6, "attack must not overshoot");
+            previous = current;
+        }
+        assert!(previous > 0.999, "attack converges to the target, got {previous}");
+        let peak = previous;
+
+        // Release toward zero: one 500 ms constant leaves 1% of the start.
+        let mut previous = peak;
+        for _ in 0..24_000 {
+            let current = env.update(0.0);
+            assert!(current < previous, "release must fall: previous={previous} current={current}");
+            assert!(current >= 0.0);
+            previous = current;
+        }
+        let ratio = previous / peak;
+        assert!((ratio - 0.01).abs() < 0.001, "after 10 ms attack / 500 ms release, residual ratio={ratio}");
+
+        // A long silence decays to (almost) zero.
+        for _ in 0..240_000 {
+            previous = env.update(0.0);
+        }
+        assert!(previous < 1e-5, "release approaches zero, got {previous}");
+    }
+
+    #[test]
+    fn envelope_reset_clears_the_level() {
+        let mut env = EnvelopeFollower::new(44_100, ENVELOPE_ATTACK_MS, ENVELOPE_RELEASE_MS);
+        for _ in 0..500 {
+            env.update(0.5);
+        }
+        assert!(env.env > 0.0);
+        env.reset();
+        assert_eq!(env.env, 0.0);
+    }
+
+    #[test]
+    fn noise_gate_silences_below_threshold_and_preserves_above() {
+        let threshold = -60.0;
+        assert_eq!(noise_gate_sample(0.0005, threshold), 0.0, "-66 dB is gated out");
+        assert_eq!(noise_gate_sample(-0.0005, threshold), 0.0, "negative low-level sample is gated");
+        assert_eq!(noise_gate_sample(0.0, threshold), 0.0, "digital silence is gated");
+        let above = 0.0015; // about -56.5 dB
+        assert_eq!(noise_gate_sample(above, threshold), above, "sample above threshold is kept unchanged");
+        let negative = -0.25;
+        assert_eq!(noise_gate_sample(negative, threshold), negative, "negative sample above threshold keeps sign");
+        assert_eq!(noise_gate_sample(f32::NAN, threshold), 0.0, "non-finite input is gated");
+    }
+
+    #[test]
+    fn limiter_scales_peak_to_threshold_and_leaves_low_levels_unchanged() {
+        let mut block = [0.5f32, -1.5, 0.75];
+        let expected_gain = 0.95 / 1.5;
+        limit_block(&mut block, 0.95);
+        assert!((block[1] - (-0.95)).abs() < 1e-6, "peak 1.5 becomes 0.95, got {}", block[1]);
+        assert!((block[0] - 0.5 * expected_gain).abs() < 1e-6, "whole block is scaled uniformly");
+        assert!((block[2] - 0.75 * expected_gain).abs() < 1e-6);
+        let peak = block.iter().fold(0.0f32, |a, s| a.max(s.abs()));
+        assert!((peak - 0.95).abs() < 1e-6);
+
+        let low = [0.1f32, -0.2, 0.3];
+        let mut untouched = low;
+        limit_block(&mut untouched, 0.95);
+        assert_eq!(untouched, low, "low-level block stays bit-identical");
+        assert_eq!(limiter_gain_for_peak(0.5, 0.95), 1.0);
+    }
+
+    #[test]
+    fn ring_buffer_reads_in_order_and_overwrites_oldest_when_full() {
+        let mut ring = RingBuffer::new(4);
+        assert_eq!(ring.pop(), None, "empty ring yields no sample");
+        for value in [1.0f32, 2.0, 3.0] {
+            ring.push(value);
+        }
+        assert_eq!(ring.len, 3);
+        assert_eq!(ring.pop(), Some(1.0));
+        ring.push(4.0);
+        ring.push(5.0);
+        assert_eq!(ring.len, 4, "ring is full");
+        // Newest four samples are 2,3,4,5; pushing 6 overwrites 2.
+        ring.push(6.0);
+        assert_eq!(ring.len, 4, "capacity never grows");
+        let drained: Vec<f32> = (0..4).filter_map(|_| ring.pop()).collect();
+        assert_eq!(drained, vec![3.0, 4.0, 5.0, 6.0], "oldest samples are dropped first");
+        assert_eq!(ring.pop(), None);
+        ring.push(7.0);
+        assert_eq!(ring.pop(), Some(7.0), "ring stays usable after draining");
+        ring.clear();
+        assert_eq!(ring.pop(), None);
+    }
+
+    #[test]
+    fn linear_resampler_interpolates_up_and_down() {
+        let mut up = LinearResampler::new(0.5); // 24 kHz -> 48 kHz
+        let mut upsampled = Vec::new();
+        for i in 0..5 {
+            up.process(i as f32, &mut |sample| upsampled.push(sample));
+        }
+        assert_eq!(upsampled.len(), 8);
+        let expected_up = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5];
+        for (got, want) in upsampled.iter().zip(expected_up) {
+            assert!((got - want).abs() < 1e-5, "upsampled {got} vs {want}");
+        }
+
+        let mut down = LinearResampler::new(2.0); // 96 kHz -> 48 kHz
+        let mut downsampled = Vec::new();
+        for i in 0..8 {
+            down.process(i as f32, &mut |sample| downsampled.push(sample));
+        }
+        assert_eq!(downsampled.len(), 4);
+        let expected_down = [0.0, 2.0, 4.0, 6.0];
+        for (got, want) in downsampled.iter().zip(expected_down) {
+            assert!((got - want).abs() < 1e-5, "downsampled {got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn input_gain_meter_gate_and_ring_chain() {
+        let mut shared = LineInShared::new(48_000);
+        shared.prepare_input(48_000);
+        assert_eq!(shared.input_rate, 48_000);
+        assert_eq!(shared.ring.cap, 36_000, "ring holds 0.75 s at 48 kHz");
+        shared.set_params(LineInParams {
+            input_gain: 2.0,
+            gate_enabled: true,
+            gate_threshold_db: -20.0,
+            ..Default::default()
+        });
+        shared.process_input_mono(0.002); // gained 0.004 (-48 dB): below gate
+        let low_meter = shared.input_level();
+        shared.process_input_mono(0.25); // gained 0.5 (-6 dB): passes gate
+        let high_meter = shared.input_level();
+        assert!(low_meter > 0.0 && low_meter < 0.01, "input meter sees post-gain signal before gate: {low_meter}");
+        assert!(high_meter > low_meter, "meter rises with the louder sample");
+        assert_eq!(shared.ring.pop(), Some(0.0), "gated sample becomes zero in the ring");
+        assert_eq!(shared.ring.pop(), Some(0.5), "passing sample keeps input gain");
+        assert_eq!(shared.ring.pop(), None);
+    }
+
+    #[test]
+    fn monitor_off_leaves_audio_buffers_bit_identical() {
+        let mut shared = LineInShared::new(48_000);
+        shared.prepare_input(48_000);
+        // Defaults: monitor off, limiter on, gate off, gains 1.0.
+        assert!(!shared.params().monitor_enabled);
+        assert!(shared.params().limiter_enabled);
+        for value in [0.25f32, -0.75, 1.0] {
+            shared.process_input_mono(value);
+        }
+        let mut left = vec![0.5f32, -0.99, 1.2];
+        let mut right = vec![0.1f32, 0.0, -0.3];
+        let left_before = left.clone();
+        let right_before = right.clone();
+        shared.finalize_output(&mut left, &mut right);
+        assert_eq!(left, left_before, "left buffer must be untouched when monitor is off");
+        assert_eq!(right, right_before, "right buffer must be untouched when monitor is off");
+        assert!(shared.output_level() > 0.0, "output meter still follows the final output");
+        assert_eq!(shared.ring.len, 3, "captured samples stay queued while monitor is off");
+    }
+
+    #[test]
+    fn monitor_mix_applies_output_gain_to_both_channels() {
+        let mut shared = LineInShared::new(48_000);
+        shared.prepare_input(48_000);
+        shared.set_params(LineInParams {
+            monitor_enabled: true,
+            output_gain: 2.0,
+            limiter_enabled: false,
+            ..Default::default()
+        });
+        assert_eq!(shared.ring.len, 0, "enabling monitor clears stale audio");
+        shared.process_input_mono(0.25);
+        shared.process_input_mono(-0.5);
+        let mut left = vec![0.1f32, 0.0];
+        let mut right = vec![-0.1f32, 0.2];
+        shared.finalize_output(&mut left, &mut right);
+        assert!((left[0] - 0.6).abs() < 1e-6, "left0 {}", left[0]);
+        assert!((right[0] - 0.4).abs() < 1e-6, "right0 {}", right[0]);
+        assert!((left[1] + 1.0).abs() < 1e-6, "left1 {}", left[1]);
+        assert!((right[1] + 0.8).abs() < 1e-6, "right1 {}", right[1]);
+        assert!(shared.output_level() > 0.0);
+        // Ring is now empty: further frames receive silence from line-in.
+        let mut l = vec![0.0f32];
+        let mut r = vec![0.0f32];
+        shared.finalize_output(&mut l, &mut r);
+        assert_eq!(l[0], 0.0);
+        assert_eq!(r[0], 0.0);
+    }
+
+    #[test]
+    fn monitor_limiter_scales_the_whole_output_block() {
+        let mut shared = LineInShared::new(48_000);
+        // Enabling monitor clears the ring; empty pops contribute zero here.
+        shared.set_params(LineInParams { monitor_enabled: true, ..Default::default() });
+        let mut left = [1.5f32, 0.0];
+        let mut right = [0.0f32, 0.1];
+        shared.finalize_output(&mut left, &mut right);
+        assert!((left[0] - 0.95).abs() < 1e-6, "peak 1.5 is limited to 0.95, got {}", left[0]);
+        assert!(right[0].abs() < 1e-9, "zero stays zero");
+        assert!(left[1].abs() < 1e-9);
+        let expected = 0.1 * 0.95 / 1.5;
+        assert!((right[1] - expected).abs() < 1e-6, "non-peak sample is scaled by the same block gain: {}", right[1]);
+
+        let mut quiet = LineInShared::new(48_000);
+        quiet.set_params(LineInParams { monitor_enabled: true, ..Default::default() });
+        let mut ql = [0.4f32, -0.2];
+        let mut qr = [0.0f32, 0.3];
+        let ql_before = ql;
+        let qr_before = qr;
+        quiet.finalize_output(&mut ql, &mut qr);
+        assert_eq!(ql, ql_before, "low-level block passes unchanged");
+        assert_eq!(qr, qr_before, "low-level block passes unchanged");
+    }
+
+    #[test]
+    fn disabling_monitor_releases_queued_audio_and_restores_output() {
+        let mut shared = LineInShared::new(48_000);
+        shared.prepare_input(48_000);
+        shared.set_params(LineInParams { monitor_enabled: true, limiter_enabled: false, ..Default::default() });
+        shared.process_input_mono(0.5);
+        shared.set_monitor(false);
+        assert!(!shared.params().monitor_enabled);
+        assert_eq!(shared.ring.len, 0, "turning monitor off clears queued input");
+        let mut left = [0.25f32, 0.1];
+        let mut right = [0.25f32, -0.1];
+        let before_l = left;
+        let before_r = right;
+        shared.finalize_output(&mut left, &mut right);
+        assert_eq!(left, before_l);
+        assert_eq!(right, before_r);
+    }
+}
