@@ -6,21 +6,17 @@
 //! old single-voice additive synth and gives every GP track its own program,
 //! volume and pan.
 
-use std::io::Cursor;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
-use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
+use gp_sound::{
+    AudioBuffer, MidiEvent, MidiMessage, PrepareConfig, ProcessContext, SoundSource,
+};
 
 use crate::linein::{LineInDevice, LineInInput, LineInParams, LineInShared};
-use crate::rse_engine::{RseEngine, RseTrackRequest};
-use crate::rse_fx::FxSpec;
-
-/// GeneralUser GS 2.0.3 by S. Christian Collins. See
-/// assets/GeneralUser-GS-LICENSE.txt for its free software redistribution terms.
-const SOUNDFONT_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/GeneralUser-GS.sf2"));
+use crate::soundfont::SoundFontSource;
 
 /// One MIDI message placed on the audio engine's transport timeline. Batches let
 /// the transport hand a whole frame's worth of notes to the audio thread under a
@@ -109,10 +105,6 @@ impl AudioEngine {
         self.with_state(|s| {
             let volume = volume.clamp(0.0, 1.0);
             s.master_volume = volume;
-            if let Some(synth) = &mut s.synth {
-                synth.set_master_volume(volume);
-            }
-            s.rse.set_master_gain(volume);
         });
     }
 
@@ -130,54 +122,6 @@ impl AudioEngine {
             Ok(s) => s.transport_secs(),
             Err(_) => 0.0,
         }
-    }
-
-    // ------------------------------------------------------------------ RSE
-
-    /// Map MIDI channels to RSE soundbank samples. Bank files are opened and
-    /// every needed Ogg sample is decoded on the calling thread; the finished
-    /// engine is then swapped into the audio state. Repeated calls with the
-    /// same requests are a no-op. Returns a short status line for the UI.
-    pub fn configure_rse(&self, requests: &[RseTrackRequest]) -> String {
-        {
-            let Ok(s) = self.state.lock() else { return "RSE：音频状态不可用".into(); };
-            if s.rse_sig == requests {
-                return s.rse_status.clone();
-            }
-        }
-        let (rate, master) = match self.state.lock() {
-            Ok(s) => (s.sample_rate, s.master_volume),
-            Err(_) => return "RSE：音频状态不可用".into(),
-        };
-        let mut engine = RseEngine::load(requests, rate, &crate::rse_engine::default_soundbank_dir());
-        engine.set_master_gain(master);
-        let status = if engine.mapped_channels == 0 {
-            let reason = engine.notes.first().cloned().unwrap_or_else(|| "乐谱没有 RSE 音色库引用或本机未安装对应音色库".into());
-            format!("RSE：未加载（{reason}）")
-        } else {
-            format!("RSE：{} 个通道 · {} 个采样已加载", engine.mapped_channels, engine.decoded_samples)
-        };
-        if let Ok(mut s) = self.state.lock() {
-            s.rse = engine;
-            s.rse_sig = requests.to_vec();
-            s.rse_status = status.clone();
-        }
-        status
-    }
-
-    /// Switch between the SoundFont path (false) and RSE samples (true).
-    /// Stopping either path releases its sounding voices.
-    pub fn set_rse_enabled(&self, enabled: bool) {
-        self.with_state(|s| {
-            s.rse_enabled = enabled;
-            s.rse.clear();
-        });
-    }
-
-    /// Replace the effect chain applied to the RSE channel bus of one track
-    /// (all its MIDI channels share the chain; each gets its own DSP state).
-    pub fn rse_set_fx(&self, channels: &[i32], specs: &[FxSpec]) {
-        self.with_state(|s| s.rse.set_fx_for_channels(channels, specs));
     }
 
     // ------------------------------------------------------------- LINE-IN
@@ -339,8 +283,14 @@ struct TimedMidi {
 }
 
 struct AudioState {
-    synth: Option<Synthesizer>,
+    /// Pluggable instrument. GP Studio ships the open SoundFont source; a
+    /// developer can provide any other implementation of `gp_sound::SoundSource`.
+    source: Option<Box<dyn SoundSource>>,
+    /// First processing error reported by a source, for diagnostics.
+    source_error: Option<String>,
     queue: Vec<TimedMidi>,
+    /// Reused block-event buffer for the source interface (no per-block alloc).
+    event_scratch: Vec<MidiEvent>,
     sample_rate: u32,
     scratch_left: Vec<f32>,
     scratch_right: Vec<f32>,
@@ -350,20 +300,11 @@ struct AudioState {
     out_right: Vec<f32>,
     /// LINE-IN DSP state. Lock order: AudioState (caller) then linein.
     linein: Arc<Mutex<LineInShared>>,
-    /// RSE sample voices (AMAudio semantics) for mapped channels.
-    rse: RseEngine,
-    rse_enabled: bool,
-    /// Requests the current `rse` engine was built from.
-    rse_sig: Vec<RseTrackRequest>,
-    rse_status: String,
     master_volume: f32,
     /// Total frames rendered by the output callback since the engine started.
     rendered_frames: u64,
     /// `rendered_frames` at the last transport reset: timeline t = 0.
     epoch_frame: u64,
-    /// SoundFont note currently owning each (channel, key). RustySynth's
-    /// note-off ends every voice of that key, so older releases must be masked.
-    sf_notes: HashMap<(i32, i32), u64>,
     /// Note-id pairing for the legacy `.midi()` entry point (no explicit id).
     anon_notes: HashMap<(i32, i32), VecDeque<u64>>,
     next_anon_id: u64,
@@ -372,48 +313,38 @@ struct AudioState {
 impl AudioState {
     fn empty() -> Self {
         Self {
-            synth: None,
+            source: None,
+            source_error: None,
             queue: Vec::new(),
+            event_scratch: Vec::new(),
             sample_rate: 48_000,
             scratch_left: Vec::new(),
             scratch_right: Vec::new(),
             out_left: Vec::new(),
             out_right: Vec::new(),
             linein: Arc::new(Mutex::new(LineInShared::new(48_000))),
-            rse: RseEngine::empty(48_000),
-            rse_enabled: false,
-            rse_sig: Vec::new(),
-            rse_status: String::new(),
             master_volume: 1.0,
             rendered_frames: 0,
             epoch_frame: 0,
-            sf_notes: HashMap::new(),
             anon_notes: HashMap::new(),
             next_anon_id: ANON_ID_BASE,
         }
     }
 
     fn new(sample_rate: u32) -> Result<Self, String> {
-        let mut cursor = Cursor::new(SOUNDFONT_BYTES);
-        let sound_font = SoundFont::new(&mut cursor).map_err(|e| format!("加载 GeneralUser GS 失败：{e}"))?;
-        let mut settings = SynthesizerSettings::new(sample_rate as i32);
-        // Dense strummed chords, long tied notes and a five-piece drum kit can
-        // easily hold more than the default 64 voices per note (layered presets
-        // use several voices each). Raising the cap stops RustySynth stealing
-        // still-sounding notes in the middle of a strum.
-        settings.maximum_polyphony = 256;
-        let synth = Synthesizer::new(&Arc::new(sound_font), &settings)
-            .map_err(|e| format!("初始化 MIDI 合成器失败：{e}"))?;
+        let mut source = SoundFontSource::new(sample_rate).map_err(|e| format!("初始化 MIDI 音源失败：{e}"))?;
+        source
+            .prepare(PrepareConfig { sample_rate, max_block_frames: 16_384 })
+            .map_err(|e| format!("准备 MIDI 音源失败：{e}"))?;
         let mut state = Self::empty();
-        state.synth = Some(synth);
+        state.source = Some(Box::new(source));
         state.sample_rate = sample_rate;
         state.linein = Arc::new(Mutex::new(LineInShared::new(sample_rate)));
-        state.rse = RseEngine::empty(sample_rate);
         Ok(state)
     }
 
     fn schedule_midi(&mut self, delay_secs: f32, channel: i32, command: i32, data1: i32, data2: i32) {
-        if self.synth.is_none() && !(self.rse_enabled && self.rse.mapped_channels > 0) {
+        if self.source.is_none() {
             return;
         }
         let frames = (delay_secs.max(0.0) as f64 * self.sample_rate as f64).round() as u64;
@@ -433,15 +364,44 @@ impl AudioState {
     /// wall-clock position, so an off and the next on of the same pitch keep
     /// their exact sample ordering no matter which UI frame queued them.
     fn schedule_batch(&mut self, events: &[MidiBatchEvent]) {
-        if self.synth.is_none() && !(self.rse_enabled && self.rse.mapped_channels > 0) { return; }
+        if self.source.is_none() { return; }
         let sr = self.sample_rate as f64;
-        self.queue.reserve(events.len());
+        let now = self.rendered_frames;
+        let raw_deadline = |e: &MidiBatchEvent| {
+            self.epoch_frame.saturating_add((e.at_secs.max(0.0) * sr).round() as u64)
+        };
+        // A note whose attack and release are both already in the past must not
+        // be flattened into two events at "now": that produced a zero-length
+        // voice and sounded as a dropped note (especially short Voice notes
+        // after a UI stall). Drop the whole pair; partially elapsed notes keep
+        // their future release and play their remaining tail.
+        let mut missed: HashSet<u64> = HashSet::new();
         for e in events {
+            let kind = e.command & 0xF0;
+            if e.note_id != 0 && kind == 0x90 && e.data2 > 0 && raw_deadline(e) <= now {
+                let expired = events.iter().any(|off| {
+                    let off_kind = off.command & 0xF0;
+                    off.note_id == e.note_id
+                        && off.channel == e.channel
+                        && off.data1 == e.data1
+                        && (off_kind == 0x80 || (off_kind == 0x90 && off.data2 == 0))
+                        && raw_deadline(off) <= now
+                });
+                if expired {
+                    missed.insert(e.note_id);
+                }
+            }
+        }
+        self.queue.reserve(events.len().saturating_sub(missed.len() * 2));
+        for e in events {
+            if e.note_id != 0 && missed.contains(&e.note_id) {
+                continue;
+            }
             let frames = (e.at_secs.max(0.0) * sr).round() as u64;
             // A late-queued event (or one due at the epoch origin while a
             // callback already ran) plays as soon as possible, never before
             // control messages that were queued ahead of it at "now".
-            let deadline = self.epoch_frame.saturating_add(frames).max(self.rendered_frames);
+            let deadline = self.epoch_frame.saturating_add(frames).max(now);
             self.push_timed(TimedMidi {
                 at_frame: deadline,
                 channel: e.channel,
@@ -480,11 +440,10 @@ impl AudioState {
 
     fn clear(&mut self) {
         self.queue.clear();
-        if let Some(synth) = &mut self.synth {
-            synth.reset();
+        if let Some(source) = &mut self.source {
+            source.reset();
         }
-        self.rse.clear();
-        self.sf_notes.clear();
+        self.source_error = None;
         self.anon_notes.clear();
         // A new transport epoch starts at the current audio clock. The counter
         // itself is monotonic; only the anchor moves.
@@ -495,39 +454,29 @@ impl AudioState {
         self.rendered_frames.saturating_sub(self.epoch_frame) as f64 / self.sample_rate.max(1) as f64
     }
 
-    /// Apply one timestamped event on the audio thread.
-    ///
-    /// Note identity is honoured on both engines:
-    /// * RSE releases exactly the voice carrying `note_id`; a new attack on the
-    ///   same pitch first releases the older voice (a re-pluck replaces the
-    ///   previous vibration instead of doubling it or being stolen by its off).
-    /// * For the SoundFont, RustySynth cannot address voices by id, so only the
-    ///   newest attack per (channel, key) owns the key. Releasing an older id is
-    ///   ignored and a newer attack first releases the previous owner.
-    fn apply_event(&mut self, e: TimedMidi) {
-        if self.rse_enabled && self.rse.midi_with_id(e.channel, e.command, e.data1, e.data2, e.note_id) {
-            return;
+    /// Convert one raw scheduled MIDI message into the public, channel-explicit
+    /// source interface. Note attacks keep their unique id so overlapping
+    /// repeated pitches can be released safely by every SoundSource.
+    fn source_message(e: TimedMidi) -> Option<MidiMessage> {
+        if !(0..=15).contains(&e.channel) {
+            return None;
         }
-        let Some(synth) = &mut self.synth else { return; };
-        let kind = e.command & 0xF0;
-        if kind == 0x90 && e.data2 > 0 {
-            let key = (e.channel, e.data1);
-            if self.sf_notes.contains_key(&key) {
-                synth.process_midi_message(e.channel, 0x80, e.data1, 0);
-            }
-            synth.process_midi_message(e.channel, 0x90, e.data1, e.data2);
-            self.sf_notes.insert(key, e.note_id);
-        } else if kind == 0x80 || kind == 0x90 {
-            let key = (e.channel, e.data1);
-            if e.note_id != 0 && self.sf_notes.get(&key).copied() == Some(e.note_id) {
-                synth.process_midi_message(e.channel, 0x80, e.data1, 0);
-                self.sf_notes.remove(&key);
-            }
-        } else {
-            if kind == 0xB0 && (e.data1 == 120 || e.data1 == 123) {
-                self.sf_notes.retain(|(ch, _), _| *ch != e.channel);
-            }
-            synth.process_midi_message(e.channel, e.command, e.data1, e.data2);
+        let channel = e.channel as u8;
+        let key = e.data1.clamp(0, 127) as u8;
+        let velocity = e.data2.clamp(0, 127) as u8;
+        let note_id = (e.note_id != 0).then_some(e.note_id);
+        match e.command & 0xF0 {
+            0x90 if e.data2 > 0 => Some(MidiMessage::NoteOn { channel, key, velocity, note_id }),
+            0x80 | 0x90 => Some(MidiMessage::NoteOff { channel, key, velocity, note_id }),
+            0xA0 => Some(MidiMessage::KeyPressure { channel, key, pressure: velocity }),
+            0xB0 => Some(MidiMessage::ControlChange { channel, controller: key, value: velocity }),
+            0xC0 => Some(MidiMessage::ProgramChange { channel, program: key }),
+            0xD0 => Some(MidiMessage::ChannelPressure { channel, pressure: key }),
+            0xE0 => Some(MidiMessage::PitchBend {
+                channel,
+                value: ((e.data2.clamp(0, 127) as u16) << 7) | (e.data1.clamp(0, 127) as u16),
+            }),
+            _ => None,
         }
     }
 
@@ -540,25 +489,22 @@ impl AudioState {
         if total_frames == 0 {
             return;
         }
-        // Render the synthesizer (when present) into a full stereo f32 block.
-        // With synth == None the block stays silent, but LINE-IN monitoring is
-        // still allowed to fill the output below.
         self.out_left.clear();
         self.out_left.resize(total_frames, 0.0);
         self.out_right.clear();
         self.out_right.resize(total_frames, 0.0);
-        let rse_active = self.rse_enabled && self.rse.mapped_channels > 0;
         let block_start = self.rendered_frames;
-        if self.synth.is_some() || rse_active {
+        if self.source.is_some() {
             let mut pos = 0usize;
             while pos < total_frames {
                 let now_abs = block_start + pos as u64;
+                let mut events = std::mem::take(&mut self.event_scratch);
+                events.clear();
                 while self.queue.first().map(|e| e.at_frame <= now_abs).unwrap_or(false) {
                     let e = self.queue.remove(0);
-                    // Mapped RSE channels consume their own MIDI stream; every
-                    // other channel (drums, unmapped tracks, metronome) keeps
-                    // using the SoundFont synthesizer.
-                    self.apply_event(e);
+                    if let Some(message) = Self::source_message(e) {
+                        events.push(MidiEvent::new(0, message));
+                    }
                 }
                 let available = total_frames - pos;
                 let chunk = self
@@ -567,20 +513,38 @@ impl AudioState {
                     .map(|e| (e.at_frame.saturating_sub(now_abs) as usize).min(available))
                     .unwrap_or(available);
                 if chunk == 0 {
+                    self.event_scratch = events;
                     continue;
                 }
                 self.scratch_left.resize(chunk, 0.0);
                 self.scratch_right.resize(chunk, 0.0);
                 self.scratch_left[..chunk].fill(0.0);
                 self.scratch_right[..chunk].fill(0.0);
-                if let Some(synth) = &mut self.synth {
-                    synth.render(&mut self.scratch_left[..chunk], &mut self.scratch_right[..chunk]);
+                let context = ProcessContext {
+                    sample_rate: self.sample_rate,
+                    transport_secs: now_abs.saturating_sub(self.epoch_frame) as f64 / self.sample_rate.max(1) as f64,
+                    playing: true,
+                };
+                if let Some(source) = &mut self.source {
+                    let mut output = AudioBuffer {
+                        left: &mut self.scratch_left[..chunk],
+                        right: &mut self.scratch_right[..chunk],
+                    };
+                    if let Err(err) = source.process(&events, &mut output, &context) {
+                        if self.source_error.is_none() {
+                            eprintln!("sound source error: {err}");
+                        }
+                        self.source_error = Some(err.to_string());
+                        self.scratch_left[..chunk].fill(0.0);
+                        self.scratch_right[..chunk].fill(0.0);
+                    }
                 }
-                if rse_active {
-                    self.rse.render(&mut self.scratch_left[..chunk], &mut self.scratch_right[..chunk]);
+                self.event_scratch = events;
+                let gain = self.master_volume;
+                for i in 0..chunk {
+                    self.out_left[pos + i] = self.scratch_left[i] * gain;
+                    self.out_right[pos + i] = self.scratch_right[i] * gain;
                 }
-                self.out_left[pos..pos + chunk].copy_from_slice(&self.scratch_left[..chunk]);
-                self.out_right[pos..pos + chunk].copy_from_slice(&self.scratch_right[..chunk]);
                 pos += chunk;
             }
         }
@@ -603,20 +567,39 @@ impl AudioState {
                     r
                 };
                 // Never hard-clip a dense multi-track transient at the converter.
-                data[base + c] = T::from_sample(crate::rse_fx::output_guard(v));
+                data[base + c] = T::from_sample(output_guard(v));
             }
         }
         self.rendered_frames = block_start + total_frames as u64;
     }
 }
 
+/// Last-resort converter guard: transparent below -0.18 dBFS and smoothly
+/// bounded below full scale for dense multi-track transients.
+#[inline]
+pub fn output_guard(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    const KNEE: f32 = 0.98;
+    const CEILING: f32 = 0.999;
+    let a = x.abs();
+    if a <= KNEE {
+        return x;
+    }
+    let y = KNEE + (CEILING - KNEE) * ((a - KNEE) / (CEILING - KNEE)).tanh();
+    if x.is_sign_negative() { -y } else { y }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+    use rustysynth::SoundFont;
 
     #[test]
     fn embedded_soundfont_loads_and_has_guitar_presets() {
-        let mut cursor = Cursor::new(SOUNDFONT_BYTES);
+        let mut cursor = Cursor::new(crate::soundfont::SOUNDFONT_BYTES);
         let sf = SoundFont::new(&mut cursor).expect("GeneralUser GS must parse");
         let names: Vec<&str> = sf.get_presets().iter().map(|p| p.get_name()).collect();
         assert!(names.iter().any(|n| n.to_ascii_lowercase().contains("guitar")), "guitar presets present: {:?}", names.iter().filter(|n| n.to_ascii_lowercase().contains("guitar")).collect::<Vec<_>>());
@@ -639,35 +622,9 @@ mod tests {
     }
 
     #[test]
-    fn rse_mode_renders_and_releases_voices_through_fill() {
-        let mut state = AudioState::new(48_000).expect("synth with embedded bank");
-        let requests = vec![RseTrackRequest {
-            channel: 0,
-            bank: "Strat-Guitar".into(),
-            pickup: Some("bridge".into()),
-            pitches: vec![64],
-        }];
-        state.rse = RseEngine::load(&requests, 48_000, &crate::rse_engine::default_soundbank_dir());
-        if state.rse.mapped_channels == 0 {
-            eprintln!("跳过：缺少 Strat-Guitar RSE 音色库（{}）", state.rse.notes.join("; "));
-            return;
-        }
-        state.rse_enabled = true;
-        state.rse.set_master_gain(0.8);
-        // The same MIDI messages apply_mix/schedule_audio send: note on, then off.
-        state.schedule_midi(0.0, 0, 0x90, 64, 100);
-        state.schedule_midi(0.05, 0, 0x80, 64, 0);
-        let mut pcm = vec![0.0f32; 2 * 4800];
-        state.fill(&mut pcm, 2);
-        let peak = pcm.iter().fold(0.0f32, |a, s| a.max(s.abs()));
-        assert!(peak > 0.005, "pre-decoded RSE sample should produce audible PCM, peak={peak}");
-        assert_eq!(state.rse.active_voices(), 0, "note-off plus 8 ms release should finish the voice");
-    }
-
-    #[test]
     fn linein_monitor_mixes_into_silence_without_synth_and_monitor_off_keeps_legacy_silence() {
         let mut state = AudioState::empty();
-        assert!(state.synth.is_none());
+        assert!(state.source.is_none());
         // Monitor off (default): the no-synth path still yields pure silence.
         let mut silent = vec![0.75f32; 8];
         state.fill(&mut silent, 2);
@@ -761,7 +718,6 @@ mod tests {
         state.fill(&mut pcm, 2);
         let rms_b = rms_between(&pcm, sr, 0.32, 0.39);
         assert!(rms_b > 0.003, "latest attack must outlive the stale release of the first, rms={rms_b:.5}");
-        assert!(state.sf_notes.is_empty(), "matching release clears key ownership");
     }
 
     /// Exact-boundary back-to-back notes (off A then on B on one frame, the
@@ -826,31 +782,19 @@ mod tests {
     }
 
     /// End-to-end with the real fixture: the three consecutive E5 (MIDI 74)
-    /// eighth notes of the clean guitar in 《言って》 must each sound. The dry RSE
+    /// eighth notes of the clean guitar in 《言って》 must each sound through the
+    /// standard MIDI / SoundFont path.
     /// engine renders the exact note-on/off timeline of the score section.
     #[test]
     fn real_score_consecutive_identical_e5_notes_each_have_audible_energy() {
         let path = std::path::Path::new(r"E:\re-guitarpro\samples\言って.gpx");
         if !path.exists() { eprintln!("跳过：缺少真实样本 {}", path.display()); return; }
-        let dir = crate::rse_engine::default_soundbank_dir();
         let ctx = egui::Context::default();
         let doc = match crate::score::load_document(&ctx, path, 1, 0, crate::score::StaffView::Auto) { Ok(d) => d, Err(e) => { eprintln!("跳过：{e}"); return; } };
         let track = &doc.tracks_audio[1];
-        let rse = &doc.rse_tracks[1];
-        let sound = rse.sounds.get(rse.active_sound);
-        let bank = sound.and_then(|s| s.bank.clone()).or_else(|| rse.bank.clone()).unwrap_or_else(|| "Strat-Guitar".into());
-        let pickup = sound.and_then(|s| s.pickup.clone()).or_else(|| rse.pickup.clone());
-        if !dir.join(format!("{bank}.gp7bank")).exists() { eprintln!("跳过：缺少真实音色库 {bank}"); return; }
-        let mut pitches: Vec<i32> = track.notes.iter().flat_map(|n| n.pitches.iter().map(|p| p.midi)).collect();
-        pitches.sort_unstable(); pitches.dedup();
-        let request = RseTrackRequest { channel: 1, bank, pickup, pitches };
-        let engine = RseEngine::load(&[request], 48_000, &dir);
-        if engine.mapped_channels == 0 { eprintln!("跳过：RSE 未映射 {:?}", engine.notes); return; }
-        let mut state = AudioState::new(48_000).expect("synth");
-        state.rse = engine;
-        state.rse_enabled = true;
-        state.rse.set_master_gain(0.8);
-        // Timeline window 2.8 .. 3.8 s of the score; E5 cells at 3.0, 3.1667, 3.3333.
+        let mut state = AudioState::new(48_000).expect("SoundFont source");
+        state.schedule_batch(&[evt(1, 0xC0, track.program as i32, 0, 0.0, 0)]);
+        // Timeline window 2.8 .. 3.8 s of the score, rendered by the built-in SoundFont source.
         let base = 2.8;
         let sr = 48_000u32;
         let mut events = Vec::new();
@@ -861,7 +805,7 @@ mod tests {
             let at = n.start - base;
             for p in &n.pitches {
                 if p.midi == 74 { e5_cells.push(at); }
-                events.push(MidiBatchEvent { channel: 1, command: 0x90, data1: p.midi, data2: 100, at_secs: at, note_id: id });
+                events.push(MidiBatchEvent { channel: 1, command: 0x90, data1: p.midi, data2: (100.0 * p.velocity).clamp(1.0, 127.0) as i32, at_secs: at, note_id: id });
                 events.push(MidiBatchEvent { channel: 1, command: 0x80, data1: p.midi, data2: 0, at_secs: at + n.dur, note_id: id });
                 id += 1;
             }
@@ -885,37 +829,98 @@ mod tests {
         eprintln!("real 《言って》 E5 cells RMS: {levels:?}");
     }
 
-    /// Same stale-release ordering through the full audio path (AudioState ->
-    /// RSE engine): the new attack must still own an audible voice after the
-    /// old attack's late release is processed.
     #[test]
-    fn rse_audio_path_masks_stale_release_of_repeated_pitch() {
-        let requests = vec![RseTrackRequest {
-            channel: 0,
-            bank: "Strat-Guitar".into(),
-            pickup: Some("bridge".into()),
-            pitches: vec![64],
-        }];
-        let engine = RseEngine::load(&requests, 48_000, &crate::rse_engine::default_soundbank_dir());
-        if engine.mapped_channels == 0 { eprintln!("跳过：缺少 Strat-Guitar RSE 音色库"); return; }
-        let mut state = AudioState::new(48_000).expect("synth");
-        state.rse = engine;
-        state.rse_enabled = true;
-        state.rse.set_master_gain(0.8);
-        // on(B) at 0.200 comes before off(A) at 0.2005, the jitter case.
+    fn late_short_notes_never_collapse_into_zero_length_voices() {
+        let mut state = AudioState::new(48_000).expect("SoundFont source");
+        // Advance the audio clock to 200 ms before a delayed UI frame queues
+        // events for an earlier 167 ms Voice note.
+        let mut warm = vec![0.0f32; 2 * 9_600];
+        state.fill(&mut warm, 2);
         state.schedule_batch(&[
-            evt(0, 0x90, 64, 100, 0.0, 31),
-            evt(0, 0x80, 64, 0, 0.2005, 31),
-            evt(0, 0x90, 64, 100, 0.200, 32),
-            evt(0, 0x80, 64, 0, 0.50, 32),
+            evt(0, 0x90, 72, 100, 0.05, 77),
+            evt(0, 0x80, 72, 0, 0.10, 77),
         ]);
-        let mut pcm = vec![0.0f32; 2 * 48_000];
-        state.fill(&mut pcm, 2);
-        let body = rms_between(&pcm, 48_000, 0.25, 0.45);
-        assert!(body > 0.002, "new RSE attack must survive the stale release, rms={body:.5}");
-        let mut tail = vec![0.0f32; 2 * 12_000];
+        assert!(state.queue.is_empty(), "an entirely elapsed note must not become on/off at the same frame");
+        // The next note already started at 150 ms but still has 200 ms left.
+        state.schedule_batch(&[
+            evt(0, 0x90, 72, 100, 0.15, 78),
+            evt(0, 0x80, 72, 0, 0.35, 78),
+        ]);
+        assert_eq!(state.queue.len(), 2);
+        assert_eq!(state.queue[0].at_frame, 9_600, "attack starts at now, not in the past");
+        assert!(state.queue[1].at_frame > 9_600, "its future release must stay in the future");
+        let mut tail = vec![0.0f32; 2 * 4_800];
         state.fill(&mut tail, 2);
-        let late = rms_between(&tail, 48_000, 0.12, 0.24);
-        assert!(late < body * 0.4, "its own release still ends the voice: body {body:.5}, tail {late:.5}");
+        let peak = tail.iter().fold(0.0f32, |a, s| a.max(s.abs()));
+        assert!(peak > 0.005, "the elapsed prefix is shortened, not the whole note: peak={peak}");
+    }
+
+    #[test]
+    fn gm_muted_guitar_channel_makes_a_short_dead_note_audible() {
+        let mut state = AudioState::new(48_000).expect("SoundFont source");
+        state.master_volume = 1.0;
+        state.schedule_batch(&[
+            evt(15, 0xC0, 28, 0, 0.0, 0), // GM Muted Guitar
+            evt(15, 0xB0, 7, 127, 0.0, 0),
+            evt(15, 0xB0, 10, 64, 0.0, 0),
+            evt(15, 0x90, 45, 78, 0.02, 91),
+            evt(15, 0x80, 45, 0, 0.16, 91),
+        ]);
+        let sr = 48_000u32;
+        let mut pcm = vec![0.0f32; 2 * 24_000];
+        state.fill(&mut pcm, 2);
+        let attack = rms_between(&pcm, sr, 0.025, 0.15);
+        let silence_before = rms_between(&pcm, sr, 0.0, 0.015);
+        let tail = rms_between(&pcm, sr, 0.32, 0.48);
+        assert!(attack > 0.01, "damped hit must be clearly audible, rms={attack:.5}");
+        assert!(silence_before < 0.0001, "hit starts on its scheduled frame");
+        assert!(tail < attack * 0.25, "dead note is a short damped attack, not a ringing note: {tail:.5} vs {attack:.5}");
+    }
+
+    #[test]
+    fn real_guitar_dead_notes_are_kept_as_playable_events() {
+        let path = std::path::Path::new(r"E:/re-guitarpro/samples/言って.gpx");
+        if !path.exists() { return; }
+        let ctx = egui::Context::default();
+        let doc = crate::score::load_document(&ctx, path, 0, 0, crate::score::StaffView::Auto).unwrap();
+        let dead: Vec<&crate::score::TrackPitch> = doc.tracks_audio.iter()
+            .flat_map(|t| t.notes.iter())
+            .flat_map(|n| n.pitches.iter())
+            .filter(|p| p.dead)
+            .collect();
+        assert!(dead.len() >= 100, "real guitar score has dead/muted attacks, got {}", dead.len());
+        for p in &dead {
+            assert!(p.velocity > 0.5 && p.velocity < 0.9, "dead hit dynamic: {}", p.velocity);
+            assert!(p.bend.is_none(), "a dead note is unpitched and never bends");
+            assert!((0..=127).contains(&p.midi));
+        }
+        // The old pipeline discarded these events entirely; the lead guitar's
+        // first dead strokes are at 57.17, 57.67 and 58.17 seconds in the fixture.
+        let lead_dead = doc.tracks_audio[1].notes.iter().flat_map(|n| n.pitches.iter()).filter(|p| p.dead).count();
+        assert!(lead_dead >= 3);
+        assert!(doc.tracks_audio[0].notes.iter().flat_map(|n| n.pitches.iter()).all(|p| !p.dead));
+    }
+
+    #[test]
+    fn real_voice_track_resolves_notes_with_omitted_tone_property() {
+        let path = std::path::Path::new(r"E:/re-guitarpro/samples/言って.gpx");
+        if !path.exists() { return; }
+        let ctx = egui::Context::default();
+        let doc = crate::score::load_document(&ctx, path, 0, 0, crate::score::StaffView::Auto).unwrap();
+        let notes = &doc.tracks_audio[0].notes;
+        let at = |time: f64, midi: i32| notes.iter().any(|n| (n.start - time).abs() < 1e-3 && n.pitches.iter().any(|p| p.midi == midi));
+        // Bar 2 has B4 at 2.000 s followed by C5 at 2.333 s. GPX omits the Tone
+        // property for that C5; before normalization the second note vanished.
+        assert!(at(2.0, 71), "B4 in bar 2");
+        assert!(at(2.3333333333, 72), "omitted-Tone C5 in bar 2 must reach audio");
+        // Omitted Tone + Accidental Sharp is C#, not C natural.
+        assert!(notes.iter().any(|n| n.pitches.iter().any(|p| p.midi == 61 && !p.dead)), "missing-Tone C#4");
+        // C6 from the same encoding must be present too.
+        assert!(notes.iter().any(|n| n.pitches.iter().any(|p| p.midi == 84)), "missing-Tone C6");
+        // Five missing raw definitions (C5, C6, two tied C#5 notes, C#4)
+        // expand across the song's repeated sections: 290 -> 370 performed
+        // Voice events. The two tied C#5 halves become one sustained event.
+        assert_eq!(notes.len(), 370, "all Voice notes including omitted-Tone C pitches must be extracted");
+        assert!(notes.iter().all(|n| !n.pitches.is_empty()));
     }
 }

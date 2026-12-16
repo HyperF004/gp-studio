@@ -17,7 +17,6 @@ pub const DRAWER_W: f32 = 304.0;
 pub enum WorkspaceTab {
     Library,
     Mixer,
-    Tone,
     Input,
 }
 
@@ -29,7 +28,7 @@ pub enum InputView {
 
 /// Pure-UI state for the shell. Never touches audio state directly: panels set
 /// these flags and the frame-end reconciliation applies them through the
-/// existing mixer / reload / RSE methods.
+/// existing mixer / reload / transport methods.
 pub struct ShellState {
     pub tab: Option<WorkspaceTab>,
     pub input_view: InputView,
@@ -91,31 +90,6 @@ pub(crate) fn letter_toggle(ui: &mut egui::Ui, label: &str, on: bool, active_fil
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp.on_hover_text(tooltip)
-}
-
-fn fx_entry_button(ui: &mut egui::Ui, blocks: usize, enabled: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(92.0, 30.0), if enabled { Sense::click() } else { Sense::hover() });
-    let hovered = enabled && resp.hovered();
-    let pressed = enabled && resp.is_pointer_button_down_on();
-    let (fill, border, fg) = if !enabled {
-        (SURFACE_1, LINE, FAINT)
-    } else if pressed {
-        (ACCENT_SOFT_HOVER, ACCENT, ACCENT_HOVER)
-    } else if hovered {
-        (ACCENT_SOFT_HOVER, ACCENT_LINE, ACCENT_HOVER)
-    } else {
-        (ACCENT_SOFT, ACCENT_LINE, ACCENT)
-    };
-    ui.painter().rect_filled(rect, 8.0, fill);
-    ui.painter().rect_stroke(rect.shrink(0.5), 8.0, Stroke::new(1.0, border), StrokeKind::Inside);
-    paint_icon(ui.painter(), Pos2::new(rect.left() + 17.0, rect.center().y), 15.0, Icon::Sliders, fg, 1.7);
-    let text = if blocks > 0 { format!("效果器 · {blocks}") } else { "效果器".to_owned() };
-    let galley = ui.painter().layout_no_wrap(text, bold_font(11.5), fg);
-    ui.painter().galley(Pos2::new(rect.left() + 29.0, rect.center().y - galley.size().y * 0.5), galley, fg);
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.on_hover_text(if enabled { "打开当前音轨的音色工作台" } else { "打开乐谱后即可编辑效果链" })
 }
 
 fn play_button(ui: &mut egui::Ui, playing: bool, enabled: bool) -> Response {
@@ -216,7 +190,6 @@ impl GpStudio {
             self.apply_mix();
         }
         self.popup(&ctx);
-        self.rse_fx_window(&ctx);
     }
 
     // ------------------------------------------------------------- song header
@@ -240,19 +213,17 @@ impl GpStudio {
         let n_tracks = self.mix.len();
         let ti = self.track.min(n_tracks.saturating_sub(1));
         let mut track_sel = ti;
-        let mut open_fx = false;
         let mut mute_toggled = false;
         let mut solo_toggled = false;
         let mut vol_changed = false;
         let track_mute = self.mix.get(ti).map(|t| t.mute).unwrap_or(false);
         let track_solo = self.mix.get(ti).map(|t| t.solo).unwrap_or(false);
-        let blocks = self.rse_fx.get(ti).map(|v| v.len()).unwrap_or(0);
 
         egui::Panel::top("gp-header")
             .frame(Frame::NONE.fill(SURFACE_0).inner_margin(Margin::symmetric(20, 9)))
             .show(ui, |ui| {
                 let total_w = ui.available_width();
-                let right_w = if has_doc { 470.0 } else { 0.0 };
+                let right_w = if has_doc { 372.0 } else { 0.0 };
                 let left_w = (total_w - right_w - 12.0).max(220.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -317,11 +288,6 @@ impl GpStudio {
                                                 vol_changed = true;
                                             }
                                             ui.label(mono(format!("{:.0}%", self.volume * 100.0), 10.5, MUTED));
-                                            let (vdiv, _) = ui.allocate_exact_size(Vec2::new(1.0, 20.0), Sense::hover());
-                                            ui.painter().rect_filled(vdiv, 0.0, LINE_STRONG);
-                                            if fx_entry_button(ui, blocks, true).clicked() {
-                                                open_fx = true;
-                                            }
                                         });
                                     });
                             });
@@ -347,11 +313,6 @@ impl GpStudio {
         }
         if vol_changed {
             self.shell.live_mix = true;
-        }
-        if open_fx {
-            self.rse_fx_track = ti;
-            self.rse_fx_open = true;
-            self.shell.tab = Some(WorkspaceTab::Tone);
         }
     }
 
@@ -526,7 +487,6 @@ impl GpStudio {
                     let items = [
                         (WorkspaceTab::Library, Icon::Library, "乐谱", "乐谱库：打开与最近乐谱"),
                         (WorkspaceTab::Mixer, Icon::Mixer, "混音", "混音台：音轨、音色、音量与声像"),
-                        (WorkspaceTab::Tone, Icon::Tone, "音源", "音源与效果：RSE 采样和效果器链"),
                         (WorkspaceTab::Input, Icon::Input, "输入", "输入与插件：LINE-IN 与本地插件"),
                     ];
                     for (tab, icon, label, tip) in items {
@@ -706,7 +666,7 @@ impl GpStudio {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         welcome_feature(ui, cw, Icon::Mixer, "逐轨混音", "独立调节每条音轨的音色、音量与声像");
-                        welcome_feature(ui, cw, Icon::Sliders, "RSE 效果链", "按音轨编辑 GP8 预设，自由增删、重排与塑形");
+                        welcome_feature(ui, cw, Icon::Tone, "标准 MIDI 音源", "内置 SoundFont 与鼓组音色，接口可扩展");
                         welcome_feature(ui, cw, Icon::Input, "LINE-IN 输入", "接入麦克风或吉他，控制增益、噪声门与监听");
                     });
 

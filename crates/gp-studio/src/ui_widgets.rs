@@ -2,7 +2,7 @@
 //! All custom widgets paint themselves so the interface does not fall back to
 //! the default egui look, while still using egui's interaction/response system.
 
-use eframe::egui::{self, Align2, Color32, FontFamily, FontId, Pos2, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
+use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
 use std::f32::consts::PI;
 
 use crate::ui_theme::*;
@@ -19,14 +19,9 @@ pub enum Icon {
     SkipStart,
     ChevronLeft,
     ChevronRight,
-    ChevronUp,
-    ChevronDown,
     Close,
-    Plus,
-    Search,
     Trash,
     Reset,
-    Sliders,
 }
 
 fn bold_font(size: f32) -> FontId {
@@ -88,19 +83,9 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, 
         }
         Icon::ChevronLeft => line(painter, &[p(3.5, -6.5), p(-3.0, 0.0), p(3.5, 6.5)], stroke),
         Icon::ChevronRight => line(painter, &[p(-3.5, -6.5), p(3.0, 0.0), p(-3.5, 6.5)], stroke),
-        Icon::ChevronUp => line(painter, &[p(-5.0, 2.5), p(0.0, -2.5), p(5.0, 2.5)], stroke),
-        Icon::ChevronDown => line(painter, &[p(-5.0, -2.5), p(0.0, 2.5), p(5.0, -2.5)], stroke),
         Icon::Close => {
             painter.line_segment([p(-5.0, -5.0), p(5.0, 5.0)], stroke);
             painter.line_segment([p(5.0, -5.0), p(-5.0, 5.0)], stroke);
-        }
-        Icon::Plus => {
-            painter.line_segment([p(-6.0, 0.0), p(6.0, 0.0)], stroke);
-            painter.line_segment([p(0.0, -6.0), p(0.0, 6.0)], stroke);
-        }
-        Icon::Search => {
-            painter.circle_stroke(p(-1.5, -1.5), 6.0 * s, stroke);
-            painter.line_segment([p(3.2, 3.2), p(8.0, 8.0)], stroke);
         }
         Icon::Trash => {
             painter.line_segment([p(-8.0, -5.5), p(8.0, -5.5)], stroke);
@@ -127,12 +112,6 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, 
                 fill_poly(painter, &[tip + dir * 2.0 * s, base + normal * 3.3 * s, base - normal * 3.3 * s], color);
             }
             painter.add(egui::Shape::line(pts, stroke));
-        }
-        Icon::Sliders => {
-            for (y, knob_x) in [(-6.0f32, 3.0f32), (0.0, -4.0), (6.0, 5.0)] {
-                painter.line_segment([p(-9.0, y), p(9.0, y)], stroke);
-                painter.circle_filled(p(knob_x, y), 2.6 * s, color);
-            }
         }
     }
 }
@@ -308,92 +287,6 @@ pub fn flat_slider(ui: &mut Ui, value: &mut f32, width: f32, height: f32, enable
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
-}
-
-/// Rotary knob bound to a normalised 0..1 value. Vertical drag changes the
-/// value (drag up = higher), double click restores the default. The displayed
-/// text is derived from the live value after interaction, so there is no lag.
-pub fn knob(
-    ui: &mut Ui,
-    value: &mut f32,
-    label: &str,
-    default: f32,
-    dim: bool,
-    format: impl Fn(f32) -> String,
-) -> Response {
-    let cell = Vec2::new(76.0, 92.0);
-    let (rect, mut resp) = ui.allocate_exact_size(cell, Sense::click_and_drag());
-    let mut changed = false;
-    if resp.dragged() {
-        let dy = resp.drag_delta().y;
-        if dy != 0.0 {
-            *value = (*value - dy * 0.0055).clamp(0.0, 1.0);
-            changed = true;
-        }
-    }
-    if resp.double_clicked() {
-        *value = default.clamp(0.0, 1.0);
-        changed = true;
-    }
-    if resp.has_focus() {
-        let bump = if ui.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::ArrowRight)) {
-            0.01
-        } else if ui.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowLeft)) {
-            -0.01
-        } else {
-            0.0
-        };
-        if bump != 0.0 {
-            *value = (*value + bump).clamp(0.0, 1.0);
-            changed = true;
-        }
-    }
-    if changed {
-        resp.mark_changed();
-    }
-    let v = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.5 };
-    let hovered = resp.hovered();
-    let active = resp.dragged();
-    let center = Pos2::new(rect.center().x, rect.top() + 35.0);
-    let radius = 24.0;
-    let arc_r = radius - 2.0;
-    let start = 0.75 * PI;
-    let sweep = 1.5 * PI;
-    let pt = |a: f32, r: f32| Pos2::new(center.x + a.cos() * r, center.y + a.sin() * r);
-    // dial well
-    ui.painter().circle_filled(center + Vec2::new(0.0, 1.5), radius + 1.5, Color32::from_black_alpha(70));
-    ui.painter().circle_filled(center, radius, if dim { SURFACE_1 } else { SURFACE_2 });
-    ui.painter().circle_stroke(center, radius, Stroke::new(1.0, if hovered { LINE_STRONG } else { LINE }));
-    // track arc
-    let mut bg_pts = Vec::new();
-    let mut fg_pts = Vec::new();
-    let steps = 44usize;
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let a = start + sweep * t;
-        bg_pts.push(pt(a, arc_r));
-        if t <= v + 1e-4 {
-            fg_pts.push(pt(a, arc_r));
-        }
-    }
-    ui.painter().add(egui::Shape::line(bg_pts, Stroke::new(3.2, if dim { SURFACE_3 } else { SURFACE_4 })));
-    if fg_pts.len() >= 2 {
-        let c = if dim { ACCENT_PRESSED } else if hovered || active { ACCENT_HOVER } else { ACCENT };
-        ui.painter().add(egui::Shape::line(fg_pts, Stroke::new(3.4, c)));
-    }
-    // indicator line + centre cap
-    let angle = start + sweep * v;
-    ui.painter().line_segment([pt(angle, 8.0), pt(angle, radius - 6.0)], Stroke::new(2.2, if dim { TEXT_SOFT } else { TEXT }));
-    ui.painter().circle_filled(center, 4.2, if dim { MUTED_2 } else { ACCENT });
-    if hovered || active {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-    }
-    // live value + parameter label
-    let value_text = format(v);
-    let vcolor = if dim { MUTED } else { TEXT };
-    ui.painter().text(Pos2::new(center.x, rect.bottom() - 28.0), Align2::CENTER_CENTER, value_text, FontId::new(11.5, FontFamily::Monospace), vcolor);
-    ui.painter().text(Pos2::new(center.x, rect.bottom() - 10.0), Align2::CENTER_CENTER, label, FontId::new(10.5, FontFamily::Proportional), if dim { MUTED_2 } else { MUTED });
-    resp.on_hover_text(format!("{label} · 拖动调节，双击恢复默认\n归一化值 {v:.2}（0..1）"))
 }
 
 /// Lay out text on one line, trimming with an ellipsis when wider than max_w.

@@ -1,4 +1,4 @@
-param(
+﻿param(
   [switch]$NoZip,
   [string]$Configuration = "release"
 )
@@ -35,10 +35,8 @@ if (Test-Path $plugins) {
 }
 $pluginDocs = Join-Path $Root "docs\plugins.md"
 if (Test-Path $pluginDocs) { Copy-Item $pluginDocs (Join-Path $dist "plugins.md") -Force }
-$rseDocs = Join-Path $Root "docs\rse-linein.md"
-if (Test-Path $rseDocs) { Copy-Item $rseDocs (Join-Path $dist "rse-linein.md") -Force }
-$rseFxDocs = Join-Path $Root "docs\rse-effects.md"
-if (Test-Path $rseFxDocs) { Copy-Item $rseFxDocs (Join-Path $dist "rse-effects.md") -Force }
+$soundDocs = Join-Path $Root "docs\sound-source-interface.md"
+if (Test-Path $soundDocs) { Copy-Item $soundDocs (Join-Path $dist "sound-source-interface.md") -Force }
 
 if (-not $NoZip) {
   $zip = Join-Path $Root "dist\GPStudio-win64.zip"

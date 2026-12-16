@@ -35,7 +35,6 @@ pub const ACCENT_DARK: Color32 = Color32::from_rgb(31, 21, 12);
 pub const RED: Color32 = Color32::from_rgb(226, 112, 108);
 pub const RED_SOFT: Color32 = Color32::from_rgb(59, 32, 33);
 pub const GREEN: Color32 = Color32::from_rgb(121, 194, 157);
-pub const GREEN_SOFT: Color32 = Color32::from_rgb(27, 48, 40);
 pub const AMBER: Color32 = Color32::from_rgb(228, 174, 98);
 pub const AMBER_SOFT: Color32 = Color32::from_rgb(53, 41, 24);
 

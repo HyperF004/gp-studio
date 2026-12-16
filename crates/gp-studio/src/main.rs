@@ -9,15 +9,12 @@
 mod audio;
 mod linein;
 mod plugins;
-mod rse_catalog;
-mod rse_engine;
-mod rse_fx;
 mod score;
+mod soundfont;
 mod ui_theme;
 mod ui_widgets;
 mod ui_shell;
 mod ui_panels;
-mod ui_fx;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -98,16 +95,25 @@ fn lower_note(notes: &[TrackNote], t: f64) -> usize {
     lo
 }
 
-/// General MIDI channel for a track. Channel 9 is the percussion channel; the
-/// other 15 channels are used round-robin so ordinary tracks keep their own
-/// program and mixer settings.
+/// Dedicated GM channel for damped/dead guitar notes. Channel 15 is reserved
+/// from track allocation and carries program 28 (Muted Guitar), so an x-note
+/// stays audible without changing the track's own instrument or channel state.
+const DEAD_NOTE_CHANNEL: i32 = 15;
+
+/// General MIDI channel for a track. Channel 9 is percussion and channel 15 is
+/// reserved for dead-note attacks; the remaining channels are assigned
+/// round-robin so ordinary tracks keep their own program and mixer settings.
 fn channel_for(index: usize, drum: bool) -> i32 {
     if drum {
         9
     } else if index < 9 {
         index as i32
     } else {
-        ((index + 1) % 16) as i32
+        let mut ch = ((index + 1) % 16) as i32;
+        while ch == 9 || ch == DEAD_NOTE_CHANNEL {
+            ch = (ch + 1) % 16;
+        }
+        ch
     }
 }
 
@@ -172,7 +178,7 @@ fn assign_bend_channels(mix: &mut [MixTrack]) {
             continue;
         }
         let primary = channel_for(i, false);
-        let free = (0..16).find(|c| *c != 9 && !used.contains(c));
+        let free = (0..16).find(|c| *c != 9 && *c != DEAD_NOTE_CHANNEL && !used.contains(c));
         if let Some(ch) = free {
             used.push(ch);
             track.bend_channel = Some(ch);
@@ -268,20 +274,6 @@ struct GpStudio {
     linein_device: usize,
     /// Pure-UI shell state: rail / focused workspace drawer / pending actions.
     shell: ui_shell::ShellState,
-    /// Pure-UI state for the tone workbench (search, category filter, accordion).
-    fx_ui: ui_fx::FxUiState,
-    /// RSE sample engine: active engine choice and status.
-    rse_enabled: bool,
-    rse_status: String,
-    /// Editable RSE effect chains per track (aligned with `mix`); initialised
-    /// from the active GP8 sound preset.
-    rse_fx: Vec<Vec<rse_fx::FxSpec>>,
-    /// All GP8 RSE sound presets per track (`<Sounds><Sound>`), shown in the FX
-    /// editor; old `.gpx` files expose one synthetic preset.
-    rse_sounds: Vec<Vec<score::RseSound>>,
-    rse_sound_sel: Vec<usize>,
-    rse_fx_open: bool,
-    rse_fx_track: usize,
 }
 
 impl GpStudio {
@@ -325,14 +317,6 @@ impl GpStudio {
             plugins: plugins::PluginPanel::new(),
             linein_device,
             shell: ui_shell::ShellState::default(),
-            fx_ui: ui_fx::FxUiState::default(),
-            rse_enabled: false,
-            rse_status: String::new(),
-            rse_fx: Vec::new(),
-            rse_sounds: Vec::new(),
-            rse_sound_sel: Vec::new(),
-            rse_fx_open: false,
-            rse_fx_track: 0,
         };
         if let Some(path) = start {
             app.open_path(&cc.egui_ctx, &path);
@@ -377,23 +361,6 @@ impl GpStudio {
             m
         }).collect();
         assign_bend_channels(&mut self.mix);
-        self.rse_sounds = doc.rse_tracks.iter().map(|r| r.sounds.clone()).collect();
-        self.rse_sounds.resize(self.mix.len(), Vec::new());
-        self.rse_sound_sel = doc.rse_tracks.iter().map(|r| r.active_sound).collect();
-        self.rse_sound_sel.resize(self.mix.len(), 0);
-        for i in 0..self.rse_sound_sel.len() {
-            let len = self.rse_sounds[i].len();
-            self.rse_sound_sel[i] = self.rse_sound_sel[i].min(len.saturating_sub(1));
-        }
-        self.rse_fx = (0..self.mix.len())
-            .map(|i| {
-                self.rse_sounds[i]
-                    .get(self.rse_sound_sel[i])
-                    .map(|s| s.fx.clone())
-                    .unwrap_or_default()
-            })
-            .collect();
-        self.rse_fx_track = self.track.min(self.mix.len().saturating_sub(1));
         self.current = Some(doc);
         self.playing = false;
         self.pos = 0.0;
@@ -401,8 +368,6 @@ impl GpStudio {
         self.next_click = 0;
         self.last_tick = Instant::now();
         self.follow_key = None;
-        self.sync_rse();
-        self.sync_rse_fx();
         self.restart_audio_epoch();
         self.apply_mix();
         self.rebuild_clicks();
@@ -446,25 +411,12 @@ impl GpStudio {
                     m
                 }).collect();
                 assign_bend_channels(&mut self.mix);
-                // Same score reloaded for a view/track change: keep the user's
-                // customised effect chains/selection, only align counts.
-                self.rse_sounds = doc.rse_tracks.iter().map(|r| r.sounds.clone()).collect();
-                self.rse_sounds.resize(self.mix.len(), Vec::new());
-                self.rse_sound_sel.resize(self.mix.len(), 0);
-                for i in 0..self.rse_sound_sel.len() {
-                    let len = self.rse_sounds[i].len();
-                    self.rse_sound_sel[i] = self.rse_sound_sel[i].min(len.saturating_sub(1));
-                }
-                self.rse_fx.resize(self.mix.len(), Vec::new());
-                self.rse_fx_track = self.rse_fx_track.min(self.mix.len().saturating_sub(1));
                 self.current = Some(doc);
                 self.pos = old_pos.min(total);
                 self.playing = was_playing;
                 self.next_note = self.mix.iter().map(|t| lower_note(&t.notes, self.pos)).collect();
                 self.last_tick = Instant::now();
                 self.follow_key = None;
-                self.sync_rse();
-                self.sync_rse_fx();
                 self.restart_audio_epoch();
                 self.apply_mix();
                 self.rebuild_clicks();
@@ -516,6 +468,12 @@ impl GpStudio {
         self.audio.midi(9, 0xB0, 10, 64);
         self.audio.midi(9, 0xB0, 91, 18);
         self.audio.midi(9, 0xB0, 93, 12);
+        // Damped/dead guitar attacks use their own channel with GM Muted Guitar.
+        self.audio.midi(DEAD_NOTE_CHANNEL, 0xC0, 28, 0);
+        self.audio.midi(DEAD_NOTE_CHANNEL, 0xB0, 7, 127);
+        self.audio.midi(DEAD_NOTE_CHANNEL, 0xB0, 10, 64);
+        self.audio.midi(DEAD_NOTE_CHANNEL, 0xB0, 91, 18);
+        self.audio.midi(DEAD_NOTE_CHANNEL, 0xB0, 93, 12);
         for (i, t) in self.mix.iter().enumerate() {
             if t.drum { continue; }
             let primary = channel_for(i, false);
@@ -673,9 +631,11 @@ impl GpStudio {
         if self.current.is_none() { return; }
         let speed = self.epoch_speed.max(0.1);
         let epoch_pos = self.epoch_pos;
-        // Song time horizon 200 ms ahead of the playhead (independent of repaint
-        // jitter: events carry absolute epoch timestamps, not "delay from now").
-        let horizon = self.pos + 0.20 * speed;
+        // Hand the entire remaining song to the audio thread's own clock as soon
+        // as an epoch starts. Events carry absolute epoch timestamps, so after
+        // this single batch the output no longer depends on UI repaint cadence:
+        // a dropped/slow UI frame cannot delay or skip short Voice notes.
+        let horizon = self.total() + 1.0;
         let any_solo = self.mix.iter().any(|t| t.solo);
         let mut batch: Vec<audio::MidiBatchEvent> = Vec::new();
         let push = |batch: &mut Vec<audio::MidiBatchEvent>, note_id: u64, ch: i32, command: i32, data1: i32, data2: i32, at_secs: f64| {
@@ -693,20 +653,41 @@ impl GpStudio {
                 let note = &track.notes[*next];
                 *next += 1;
                 // Absolute epoch-timeline seconds; the engine anchors all events
-                // of this epoch to the same rendered-frame origin.
-                let at = ((note.start - epoch_pos) / speed).max(0.0);
-                let dur = (note.dur / speed).max(0.05);
+                // of this epoch to the same rendered-frame origin. A UI stall can
+                // make a note late: play only its remaining tail, and skip notes
+                // whose end already passed. Never turn a late short note into a
+                // zero-length on/off pair (which sounded as a dropped note).
+                let rel_start = (note.start - epoch_pos) / speed;
+                let rel_end = (note.start + note.dur - epoch_pos) / speed;
+                if rel_end <= 0.0 {
+                    continue;
+                }
+                let at = rel_start.max(0.0);
+                let dur = (rel_end - at).max(0.05);
                 let velocity = if track.drum {
                     (104.0 * track.volume).round().clamp(1.0, 127.0) as i32
                 } else {
                     100
                 };
                 for pitch in &note.pitches {
-                    // Bent pitches live on the track's auxiliary channel so a
-                    // channel-wide wheel movement never detunes held chord tones.
-                    let note_ch = if pitch.bend.is_some() { track.bend_channel.unwrap_or(ch) } else { ch };
+                    // Dead notes use the dedicated damped-string channel. Bent
+                    // pitches live on the track's auxiliary channel so a channel-wide
+                    // wheel movement never detunes held chord tones.
+                    let note_ch = if pitch.dead {
+                        DEAD_NOTE_CHANNEL
+                    } else if pitch.bend.is_some() {
+                        track.bend_channel.unwrap_or(ch)
+                    } else {
+                        ch
+                    };
                     let velocity = if track.drum {
                         velocity
+                    } else if pitch.dead {
+                        // Channel 15 is shared, so the source track's level is
+                        // carried by note velocity instead of its channel fader.
+                        (velocity as f32 * pitch.velocity * track.volume.clamp(0.0, 1.0))
+                            .round()
+                            .clamp(1.0, 127.0) as i32
                     } else {
                         (velocity as f32 * pitch.velocity).round().clamp(1.0, 127.0) as i32
                     };
@@ -758,160 +739,6 @@ impl GpStudio {
     }
 
     // ------------------------------------------------------------------ UI
-
-    /// MIDI channels that should be rendered from RSE banks, derived from the
-    /// score's `<RSE><Bank>` references and each track's sounding pitches.
-    fn rse_requests(&self) -> Vec<rse_engine::RseTrackRequest> {
-        let Some(doc) = &self.current else { return Vec::new(); };
-        let mut out = Vec::new();
-        for (i, t) in self.mix.iter().enumerate() {
-            if t.drum {
-                continue;
-            }
-            let Some(rse) = doc.rse_tracks.get(i) else { continue; };
-            let sel = self.rse_sound_sel.get(i).copied().unwrap_or(rse.active_sound);
-            let preset = rse.sounds.get(sel);
-            let Some(bank) = preset.and_then(|s| s.bank.as_ref()).or(rse.bank.as_ref()) else { continue; };
-            let pickup = preset.and_then(|s| s.pickup.clone()).or_else(|| rse.pickup.clone());
-            let mut pitches: Vec<i32> = Vec::new();
-            for note in &t.notes {
-                for p in &note.pitches {
-                    if !pitches.contains(&p.midi) {
-                        pitches.push(p.midi);
-                    }
-                }
-            }
-            pitches.sort_unstable();
-            if pitches.is_empty() {
-                continue;
-            }
-            let primary = channel_for(i, false);
-            out.push(rse_engine::RseTrackRequest {
-                channel: primary,
-                bank: bank.clone(),
-                pickup: pickup.clone(),
-                pitches: pitches.clone(),
-            });
-            if let Some(aux) = t.bend_channel {
-                if aux != primary {
-                    out.push(rse_engine::RseTrackRequest {
-                        channel: aux,
-                        bank: bank.clone(),
-                        pickup: pickup.clone(),
-                        pitches,
-                    });
-                }
-            }
-        }
-        out
-    }
-
-    /// Rebuild the pre-decoded RSE sample mapping for the current mix. The
-    /// audio engine skips the work when the requests are unchanged.
-    fn sync_rse(&mut self) {
-        let requests = self.rse_requests();
-        self.rse_status = self.audio.configure_rse(&requests);
-    }
-
-    /// Switch playback between GeneralUser GS SoundFont and RSE samples,
-    /// resynchronising the transport just like a mixer change.
-    fn set_rse_mode(&mut self, enabled: bool) {
-        if self.rse_enabled == enabled {
-            return;
-        }
-        if enabled {
-            self.sync_rse();
-        }
-        self.rse_enabled = enabled;
-        self.audio.set_rse_enabled(enabled);
-        self.restart_audio_epoch();
-        self.apply_mix();
-        self.reset_note_cursors();
-        self.next_click = self.lower_click(self.pos);
-        self.last_tick = Instant::now();
-        let text = if enabled {
-            if self.rse_status.contains("未加载") {
-                format!("RSE 采样不可用：{}", self.rse_status)
-            } else {
-                format!("已切换到 RSE 采样 · {}", self.rse_status)
-            }
-        } else {
-            "已切换到 GeneralUser GS SoundFont".to_string()
-        };
-        self.notice = Some((text, Instant::now()));
-    }
-
-    /// MIDI channels of one track that share its RSE effect chain.
-    fn rse_fx_channels(&self, ti: usize) -> Vec<i32> {
-        let Some(t) = self.mix.get(ti) else { return Vec::new(); };
-        if t.drum {
-            return Vec::new();
-        }
-        let primary = channel_for(ti, false);
-        let mut channels = vec![primary];
-        if let Some(aux) = t.bend_channel {
-            if aux != primary {
-                channels.push(aux);
-            }
-        }
-        channels
-    }
-
-    /// Push every track's current effect chain into the RSE engine. Channels
-    /// without an RSE mapping simply ignore the call.
-    fn sync_rse_fx(&self) {
-        for (ti, specs) in self.rse_fx.iter().enumerate() {
-            let channels = self.rse_fx_channels(ti);
-            if channels.is_empty() {
-                continue;
-            }
-            self.audio.rse_set_fx(&channels, specs);
-        }
-    }
-
-    /// Switch one track to another GP8 sound preset: replace its effect chain,
-    /// re-map RSE samples if the bank/pickup changed, and resynchronise the
-    /// transport. Presets were previously invisible because only Track/RSE was
-    /// parsed; modern .gp files keep them under <Sounds><Sound>.
-    fn select_rse_sound(&mut self, ti: usize, idx: usize) {
-        let Some(sound) = self.rse_sounds.get(ti).and_then(|v| v.get(idx)) else { return; };
-        if self.rse_sound_sel.get(ti).copied() == Some(idx) {
-            return;
-        }
-        self.rse_sound_sel[ti] = idx;
-        self.rse_fx[ti] = sound.fx.clone();
-        self.sync_rse();
-        self.sync_rse_fx();
-        if self.rse_enabled {
-            self.restart_audio_epoch();
-            self.apply_mix();
-            self.reset_note_cursors();
-            self.next_click = self.lower_click(self.pos);
-            self.last_tick = Instant::now();
-        } else {
-            self.ensure_rse_audible();
-        }
-    }
-
-    fn apply_track_fx(&mut self, ti: usize) {
-        if let Some(specs) = self.rse_fx.get(ti) {
-            let channels = self.rse_fx_channels(ti);
-            if !channels.is_empty() {
-                self.audio.rse_set_fx(&channels, specs);
-            }
-        }
-        self.ensure_rse_audible();
-    }
-
-    /// Effects only process the RSE sample channels. If the user edits a chain
-    /// while the app is still on the SoundFont path, switch to RSE so the tweak
-    /// is actually audible (when a bank was mapped).
-    fn ensure_rse_audible(&mut self) {
-        if !self.rse_enabled && self.rse_status.contains("通道") {
-            self.set_rse_mode(true);
-            self.notice = Some(("已切换到 RSE 采样音源以试听效果链".into(), Instant::now()));
-        }
-    }
 
     fn open_dialog_path(&mut self, ctx: &egui::Context, path: PathBuf) {
         if self.current.as_ref().map(|d| &d.info.path) == Some(&path) {
@@ -1009,14 +836,25 @@ mod bend_tests {
         let bend = gp_render::model::BendData { origin: 0.0, middle: 100.0, dest: 100.0, origin_offset: 0.0, middle_offset1: 25.0, middle_offset2: 25.0, dest_offset: 100.0 };
         let make = |name: &str, bend: Option<gp_render::model::BendData>, drum: bool| MixTrack {
             name: name.to_string(),
-            notes: vec![TrackNote { start: 0.0, dur: 0.5, pitches: vec![score::TrackPitch { midi: 60, velocity: 1.0, bend, beat_sec: 0.5 }] }],
+            notes: vec![TrackNote { start: 0.0, dur: 0.5, pitches: vec![score::TrackPitch { midi: 60, velocity: 1.0, bend, beat_sec: 0.5, dead: false }] }],
             program: 30, drum, instrument: "Guitar".into(), mute: false, solo: false, volume: 0.8, pan: 0.5, bend_channel: None,
         };
         let mut mix = vec![make("Rhythm", None, false), make("Lead", Some(bend), false), make("Drumkit", None, true)];
         assign_bend_channels(&mut mix);
         assert_eq!(mix[0].bend_channel, None, "unbent track stays on its primary channel");
         let aux = mix[1].bend_channel.expect("bent track gets an auxiliary channel");
-        assert!(aux != 9 && ![0, 1, 9].contains(&aux), "aux channel {aux} must be free and non-percussion");
+        assert!(aux != 9 && aux != DEAD_NOTE_CHANNEL && ![0, 1, 9].contains(&aux), "aux channel {aux} must be free and non-percussion");
         assert_eq!(mix[2].bend_channel, None);
+    }
+
+    #[test]
+    fn ordinary_tracks_never_use_the_reserved_percussion_or_dead_note_channels() {
+        for index in 0..24 {
+            let ch = channel_for(index, false);
+            assert!((0..16).contains(&ch));
+            assert!(ch != 9 && ch != DEAD_NOTE_CHANNEL, "track {index} claimed reserved channel {ch}");
+        }
+        assert_eq!(channel_for(4, true), 9);
+        assert_eq!(DEAD_NOTE_CHANNEL, 15, "interface reservation documented for developers");
     }
 }

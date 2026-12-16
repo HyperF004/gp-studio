@@ -1,4 +1,4 @@
-//! Focused sidebar workspaces: library, mixer, tone/FX, LINE-IN and plugins.
+//! Focused sidebar workspaces: library, mixer, LINE-IN and plugins.
 //! Only one is visible at a time beside the slim navigation rail.
 
 use std::time::Duration;
@@ -27,20 +27,6 @@ fn drawer_heading(ui: &mut Ui, title: &str, badge: Option<String>, subtitle: &st
     });
     ui.add_space(2.0);
     ui.label(RichText::new(subtitle).size(11.5).color(MUTED_2));
-}
-
-fn eyebrow_label(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).size(10.5).color(MUTED_2).strong());
-}
-
-fn pill(ui: &mut Ui, label: &str, fill: Color32, stroke: Color32, fg: Color32, dot: Color32) {
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font(10.5), fg);
-    let size = Vec2::new(galley.size().x + 30.0, 23.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect_filled(rect, 7.0, fill);
-    ui.painter().rect_stroke(rect.shrink(0.5), 7.0, Stroke::new(1.0, stroke), StrokeKind::Inside);
-    ui.painter().circle_filled(Pos2::new(rect.left() + 11.0, rect.center().y), 2.8, dot);
-    ui.painter().galley(Pos2::new(rect.left() + 19.0, rect.center().y - galley.size().y * 0.5), galley, fg);
 }
 
 fn empty_card(ui: &mut Ui, title: &str, line1: &str, line2: &str, min_h: f32) {
@@ -181,8 +167,7 @@ impl GpStudio {
             .show(ui, |ui| match tab {
                 WorkspaceTab::Library => self.library_panel(ui),
                 WorkspaceTab::Mixer => self.mixer_panel(ui),
-                WorkspaceTab::Tone => self.tone_panel(ui),
-                WorkspaceTab::Input => self.input_panel(ui),
+                    WorkspaceTab::Input => self.input_panel(ui),
             });
     }
 
@@ -344,133 +329,6 @@ impl GpStudio {
         }
     }
 
-    // ============================================================ tone / RSE
-    fn tone_panel(&mut self, ui: &mut Ui) {
-        let mut request_mode: Option<bool> = None;
-        let mut open_fx = false;
-        drawer_heading(ui, "音源与效果", None, "选择采样音源，塑造每条音轨的音色。");
-        ui.add_space(12.0);
-        egui::ScrollArea::vertical().id_salt("gp-tone-scroll").auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            eyebrow_label(ui, "采样音源");
-            ui.add_space(6.0);
-            let mut enabled = self.rse_enabled;
-            Frame::NONE.fill(SURFACE_2).stroke(Stroke::new(1.0, LINE)).corner_radius(12).inner_margin(Margin::symmetric(12, 11)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(bold("RSE 采样音色", 14.0, TEXT_SOFT));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.rse_enabled {
-                            if self.rse_status.contains("未加载") {
-                                pill(ui, "不可用", RED_SOFT, Color32::from_rgb(98, 52, 52), RED, RED);
-                            } else if self.rse_status.is_empty() {
-                                pill(ui, "等待音色库", SURFACE_3, LINE_STRONG, MUTED, MUTED_2);
-                            } else {
-                                pill(ui, "启用中", GREEN_SOFT, Color32::from_rgb(48, 92, 72), GREEN, GREEN);
-                            }
-                        } else {
-                            pill(ui, "SoundFont", SURFACE_3, LINE_STRONG, MUTED, MUTED_2);
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                ui.label(RichText::new("持续音使用真实采样，鼓组与未映射音轨由 SoundFont 发声。").size(11.5).color(MUTED));
-                ui.add_space(9.0);
-                if toggle_chip(ui, "启用 RSE 采样", &mut enabled, true, "在 RSE 采样与 GeneralUser GS SoundFont 之间切换") {
-                    request_mode = Some(enabled);
-                }
-                ui.add_space(6.0);
-                let detail = if self.rse_status.is_empty() { "打开带 RSE 音色库的乐谱后即可启用。".to_owned() } else { self.rse_status.clone() };
-                let dcolor = if self.rse_status.contains("未加载") { AMBER } else { MUTED_2 };
-                ui.label(RichText::new(detail).size(10.5).color(dcolor));
-                ui.add_space(3.0);
-                ui.horizontal(|ui| {
-                    let (ir, _) = ui.allocate_exact_size(Vec2::new(15.0, 15.0), Sense::hover());
-                    paint_icon(ui.painter(), ir.center(), 13.0, Icon::Info, MUTED_2, 1.4);
-                    ui.label(RichText::new("采样以 AMAudio 语义解码").size(10.5).color(MUTED_2)).on_hover_text("AMAudio 语义：smpl 循环点、cue 起点、音高/增益修正，支持 ±24 半音。\nRSE 采样不可用时，音轨仍由 SoundFont 发声。");
-                });
-            });
-
-            ui.add_space(16.0);
-            eyebrow_label(ui, "当前音轨效果链");
-            ui.add_space(6.0);
-            let len = self.mix.len();
-            if len == 0 {
-                empty_card(ui, "尚未打开乐谱", "打开乐谱后，可在这里为每条音轨", "编辑 GP8 预设与效果器链。", 140.0);
-                return;
-            }
-            let ti = self.track.min(len - 1);
-            let mapped_track = !self.mix[ti].drum && self.rse_status.contains("通道");
-            let track_name = self.mix[ti].name.clone();
-            let track_color = crate::TRACK_COLORS[ti % crate::TRACK_COLORS.len()];
-            let track_drum = self.mix[ti].drum;
-            let preset_name: Option<String> = self.rse_sounds.get(ti).and_then(|v| v.get(self.rse_sound_sel.get(ti).copied().unwrap_or(0))).map(|s| s.name.clone());
-            Frame::NONE.fill(SURFACE_2).stroke(Stroke::new(1.0, LINE)).corner_radius(12).inner_margin(Margin::symmetric(12, 11)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 7.0;
-                    let (dot, _) = ui.allocate_exact_size(Vec2::new(10.0, 24.0), Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 3.8, track_color);
-                    ui.add(egui::Label::new(bold(format!("{}. {}", ti + 1, track_name), 13.5, TEXT_SOFT)).truncate());
-                });
-                if let Some(pn) = &preset_name {
-                    if !pn.trim().is_empty() {
-                        ui.label(RichText::new(format!("GP8 预设  ·  {}", truncate_chars(pn.trim(), 26))).size(10.5).color(MUTED_2));
-                    }
-                }
-                ui.add_space(8.0);
-                let blocks = self.rse_fx.get(ti).map(|v| v.len()).unwrap_or(0);
-                if blocks == 0 {
-                    ui.label(RichText::new("干声直出  ·  尚未添加效果器").size(11.5).color(MUTED));
-                } else {
-                    let mut preview: Vec<(String, bool, &'static str)> = Vec::new();
-                    if let Some(specs) = self.rse_fx.get(ti) {
-                        for spec in specs.iter() {
-                            preview.push((crate::ui_fx::friendly_name(spec.display_name()).to_owned(), spec.bypass, spec.category()));
-                        }
-                    }
-                    for (idx, (name, bypassed, cat)) in preview.iter().enumerate().take(4) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(mono(format!("{:02}", idx + 1), 9.5, MUTED_2));
-                            ui.label(RichText::new(name).size(12.0).color(if *bypassed { MUTED_2 } else { TEXT_SOFT }));
-                            if *bypassed {
-                                ui.label(RichText::new("旁通").size(9.5).color(ACCENT));
-                            }
-                            let _ = cat;
-                        });
-                    }
-                    if preview.len() > 4 {
-                        ui.label(RichText::new(format!("+  另有 {} 个模块", preview.len() - 4)).size(10.5).color(MUTED_2));
-                    }
-                }
-                ui.add_space(10.0);
-                let bw = ui.available_width();
-                if accent_button(ui, "打开音色工作台", Vec2::new(bw, 38.0), 13.0, true).on_hover_text(if blocks > 0 { "查看完整信号链，展开模块调节参数" } else { "打开效果器库，为这条音轨添加效果器" }).clicked() {
-                    open_fx = true;
-                }
-                ui.add_space(6.0);
-                if track_drum {
-                    ui.label(RichText::new("鼓组不经过 RSE 效果链，仍由 SoundFont 打击乐发声。").size(10.5).color(MUTED_2));
-                } else if !mapped_track {
-                    ui.label(RichText::new("此音轨未映射 RSE 采样；效果链只作用于 RSE 声部。").size(10.5).color(AMBER));
-                } else if !self.rse_enabled {
-                    ui.label(RichText::new("调整模块或切换预设后，会自动启用 RSE 试听。").size(10.5).color(MUTED_2));
-                } else {
-                    ui.label(RichText::new(format!("{blocks} 个模块  ·  可在工作台中增删、重排与实时调节")).size(10.5).color(MUTED_2));
-                }
-            });
-        });
-        if let Some(enabled) = request_mode {
-            self.set_rse_mode(enabled);
-        }
-        if open_fx {
-            self.rse_fx_track = self.track.min(self.mix.len().saturating_sub(1));
-            self.rse_fx_open = true;
-        }
-    }
-
-    // ============================================================ input & plugins
     fn input_panel(&mut self, ui: &mut Ui) {
         drawer_heading(ui, "输入与插件", None, "实时乐器输入与本地扩展命令。");
         ui.add_space(11.0);
