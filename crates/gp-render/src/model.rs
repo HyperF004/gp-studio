@@ -47,6 +47,8 @@ pub struct NoteModel {
     /// Written pitch (Property name="TransposedPitch"): (step 0..6, octave, accidental -1/0/1).
     pub written: Option<(i32, i32, i32)>,
     /// GPX chromatic pitch class from Property name="Tone"/<Step> (0 = C, 11 = B).
+    /// Guitar Pro omits Tone for C-based notes; note_from fills it from the
+    /// note's Accidental (missing + Natural = 0, missing + Sharp = 1, missing + Flat = 11).
     pub tone: Option<i32>,
     /// GPX written octave from Property name="Octave"/<Number>.
     pub octave: Option<i32>,
@@ -58,8 +60,14 @@ pub struct NoteModel {
     pub accidental: Option<String>,
     pub tie_origin: bool,
     pub tie_destination: bool,
-    /// Ghost / Dead (x notehead).
+    /// Ghost note: played very softly, shown in parentheses in TAB. GPIF marks
+    /// it either with a note-level `<AntiAccent>normal</AntiAccent>` child
+    /// (what Guitar Pro 8 writes) or a `<Property name="Ghost"><Enable/></Property>`.
     pub ghost: bool,
+    /// Dead / muted note: unpitched percussive hit, drawn with an x notehead in
+    /// notation and an x in TAB. GPIF stores it as `<Property name="Muted"><Enable/></Property>`
+    /// (also tolerate `Dead`).
+    pub dead: bool,
     /// Start of a hammer-on / pull-off pair (GPIF HopoOrigin).
     pub hopo_origin: bool,
     /// End of a hammer-on / pull-off pair (GPIF HopoDestination).
@@ -300,7 +308,7 @@ impl ScoreModel {
                             let mut dest_pos = None;
                             'search: for bj in (bi + 1)..beat_count {
                                 for (di, dest) in voice[bj].notes.iter().enumerate() {
-                                    if dest.string == string && !dest.ghost {
+                                    if dest.string == string && !dest.ghost && !dest.dead {
                                         let lower = match (origin.fret, dest.fret) {
                                             (Some(a), Some(b)) => b < a,
                                             _ => match (origin.midi, dest.midi) {
@@ -568,6 +576,19 @@ fn note_from(n: &Element) -> NoteModel {
                         out.palm_muted = true;
                     }
                 }
+                // Ghost: soft, pitched note. Dead/muted: unpitched "x" hit.
+                // Both were previously missed because GP8 stores them as
+                // properties / AntiAccent instead of <Ghost>/<Dead> children.
+                "Ghost" => {
+                    if prop.child("Enable").is_some() || prop.children.is_empty() || !prop.text.trim().is_empty() {
+                        out.ghost = true;
+                    }
+                }
+                "Dead" | "Muted" => {
+                    if prop.child("Enable").is_some() || prop.children.is_empty() || !prop.text.trim().is_empty() {
+                        out.dead = true;
+                    }
+                }
                 "Bended" => {
                     bended = prop.child("Enable").is_some() || prop.children.is_empty() || !prop.text.trim().is_empty();
                 }
@@ -582,6 +603,23 @@ fn note_from(n: &Element) -> NoteModel {
             }
         }
     }
+    // GPX omits <Property name="Tone"> when the pitch class is C. The note's
+    // top-level <Accidental> disambiguates C natural from C sharp/flat:
+    //   Octave=5 + Accidental=Natural, no Tone  -> C5  (MIDI 72)
+    //   Octave=5 + Accidental=Sharp,   no Tone  -> C#5 (MIDI 73)
+    // Leaving Tone=None made the audio pitch resolver drop these notes entirely
+    // (heard as missing lead-voice notes) and the renderer lost their pitch too.
+    if out.tone.is_none() {
+        if let Some(octave) = out.octave {
+            if (0..=9).contains(&octave) {
+                let alter = n
+                    .child_text_ref("Accidental")
+                    .map(acc_from_text)
+                    .unwrap_or(0);
+                out.tone = Some(alter.rem_euclid(12));
+            }
+        }
+    }
     let tie = n.child("Tie");
     out.tie_origin = tie
         .and_then(|t| t.attr("origin"))
@@ -591,7 +629,18 @@ fn note_from(n: &Element) -> NoteModel {
         .and_then(|t| t.attr("destination"))
         .map(|v| v == "true")
         .unwrap_or(false);
-    out.ghost = n.child("Ghost").is_some() || n.child("Dead").is_some();
+    // GPIF ghost notes are written by Guitar Pro as <AntiAccent>normal</AntiAccent>.
+    if let Some(anti) = n.child("AntiAccent") {
+        if anti.text.trim().eq_ignore_ascii_case("normal") {
+            out.ghost = true;
+        }
+    }
+    if n.child("Ghost").is_some() {
+        out.ghost = true;
+    }
+    if n.child("Dead").is_some() || n.child("Muted").is_some() {
+        out.dead = true;
+    }
     // GPIF stores LetRing as a note child; tolerate it as a property too.
     if n.child("LetRing").is_some() {
         out.let_ring = true;
@@ -866,5 +915,81 @@ mod tests {
             }
         }
         assert!(bar_found, "fixture has full bars of quarter triplets");
+    }
+
+    #[test]
+    fn parses_gp8_ghost_antiaccent_and_muted_dead_properties() {
+        // Real Guitar Pro 8 GPIF uses <AntiAccent>normal</AntiAccent> for ghost
+        // notes and <Property name="Muted"><Enable/></Property> for dead notes.
+        // Neither is a <Ghost>/<Dead> child, so both were silently missed and
+        // the unpitched note then rendered as an open string ("0").
+        let xml = r#"<GPIF>
+            <Rhythms>
+                <Rhythm id="1"><NoteValue>Quarter</NoteValue></Rhythm>
+            </Rhythms>
+            <Notes>
+                <Note id="1"><AntiAccent>normal</AntiAccent><Properties>
+                    <Property name="String"><String>1</String></Property>
+                    <Property name="Fret"><Fret>5</Fret></Property>
+                </Properties></Note>
+                <Note id="2"><Properties>
+                    <Property name="String"><String>1</String></Property>
+                    <Property name="Muted"><Enable /></Property>
+                </Properties></Note>
+                <Note id="3"><Properties>
+                    <Property name="String"><String>2</String></Property>
+                    <Property name="Fret"><Fret>7</Fret></Property>
+                    <Property name="Ghost"><Enable /></Property>
+                </Properties></Note>
+                <Note id="4"><Properties>
+                    <Property name="String"><String>0</String></Property>
+                    <Property name="Fret"><Fret>0</Fret></Property>
+                </Properties></Note>
+            </Notes>
+            <Beats>
+                <Beat id="1"><Rhythm ref="1" /><Notes>1</Notes></Beat>
+                <Beat id="2"><Rhythm ref="1" /><Notes>2</Notes></Beat>
+                <Beat id="3"><Rhythm ref="1" /><Notes>3</Notes></Beat>
+                <Beat id="4"><Rhythm ref="1" /><Notes>4</Notes></Beat>
+            </Beats>
+            <Voices><Voice id="1"><Beats>1 2 3 4</Beats></Voice></Voices>
+            <Bars><Bar id="10"><Voices>1</Voices></Bar></Bars>
+        </GPIF>"#;
+        let root = gp_gpif::xml::parse(xml.as_bytes()).expect("test GPIF parses");
+        let model = ScoreModel::from_dom(&root).expect("model parses");
+        let beats = &model.bars.get(&10).expect("bar").voices[0];
+        let ghost = &beats[0].notes[0];
+        assert!(ghost.ghost, "AntiAccent normal is a ghost note");
+        assert!(!ghost.dead, "a ghost note is pitched, not a dead note");
+        assert_eq!(ghost.fret, Some(5), "ghost keeps its fret; it is not an open string");
+        let dead = &beats[1].notes[0];
+        assert!(dead.dead, "Muted property is a dead note");
+        assert!(!dead.ghost);
+        assert_eq!(dead.fret, None, "dead note has no fret");
+        let ghost_prop = &beats[2].notes[0];
+        assert!(ghost_prop.ghost, "tolerate the Ghost property variant");
+        assert_eq!(ghost_prop.fret, Some(7));
+        let open = &beats[3].notes[0];
+        assert!(!open.ghost && !open.dead);
+        assert_eq!(open.fret, Some(0), "a genuine open string is still fret 0");
+    }
+
+    #[test]
+    fn omitted_tone_defaults_to_c_and_honours_the_accidental_child() {
+        let xml = r#"<GPIF><Notes>
+            <Note id="1"><Properties><Property name="Octave"><Number>5</Number></Property></Properties><Accidental>Natural</Accidental></Note>
+            <Note id="2"><Properties><Property name="Octave"><Number>5</Number></Property></Properties><Accidental>Sharp</Accidental></Note>
+            <Note id="3"><Properties><Property name="Octave"><Number>4</Number></Property></Properties><Accidental>Flat</Accidental></Note>
+            <Note id="4"><Properties><Property name="Octave"><Number>6</Number></Property></Properties></Note>
+            <Note id="5"><Properties><Property name="Octave"><Number>4</Number></Property><Property name="Tone"><Step>11</Step></Property></Properties><Accidental>Natural</Accidental></Note>
+        </Notes></GPIF>"#;
+        let root = gp_gpif::xml::parse(xml.as_bytes()).expect("test GPIF parses");
+        let notes = root.child("Notes").expect("notes");
+        let parsed: Vec<NoteModel> = notes.children_named("Note").map(note_from).collect();
+        assert_eq!((parsed[0].tone, parsed[0].octave), (Some(0), Some(5)), "omitted Tone + Natural = C5");
+        assert_eq!((parsed[1].tone, parsed[1].octave), (Some(1), Some(5)), "omitted Tone + Sharp = C#5");
+        assert_eq!((parsed[2].tone, parsed[2].octave), (Some(11), Some(4)), "omitted Tone + Flat = B/C-flat pitch class");
+        assert_eq!((parsed[3].tone, parsed[3].octave), (Some(0), Some(6)), "unknown accidental still defaults to C");
+        assert_eq!(parsed[4].tone, Some(11), "an explicit Tone is already chromatic and must not be altered again");
     }
 }

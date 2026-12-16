@@ -309,14 +309,24 @@ pub fn render_page(
     } else {
         1.0
     };
-    let style = style
+    let mut style = style
         .clone()
         .with_rhythm_power(rp)
         .with_body_stretch(stretch);
 
-    // 1. systems, exactly as the file stores them (for the selected track: a
-    // multi-track score carries one layout per track, and falling back to track
-    // 0 would page a different score than the one being drawn)
+    // Staff and track context are needed up front for standard-notation line
+    // breaking (TAB keeps the stored GP8 system layout untouched).
+    let staff = resolve_staff(layout, model, opts);
+    let lines = staff.lines;
+    let space = staff.space_mm;
+    let track_model = model.tracks.get(opts.track);
+    let tuning: &[i32] = track_model.map(|t| t.tuning.as_slice()).unwrap_or(&[]);
+    let transposition = track_model.map(|t| t.transposition).unwrap_or(0);
+    let is_drum = track_model.map(|t| t.percussion).unwrap_or(false);
+
+    // 1. systems. For TAB, exactly as the file stores them (for the selected
+    // track: a multi-track score carries one layout per track). For standard
+    // notation, break lines by real engraved symbol widths instead.
     let slot = layout.staff_slot_of_track(opts.track);
     let rows = gp_layout::systems::predict(layout, Default::default());
     let layout_ints: Vec<i64> = rows
@@ -331,17 +341,27 @@ pub fn render_page(
     // otherwise render as staff-line-only systems with nothing in them, which
     // reads as a broken page rather than as a bad layout list.
     let n_bars = layout.master_bar_count();
-    slices.retain(|(start, _)| *start < n_bars);
+    if !staff.tab {
+        slices = notation_system_slices(
+            layout,
+            model,
+            &style,
+            opts,
+            space,
+            n_bars,
+            tuning,
+            transposition,
+            is_drum,
+            slot,
+        );
+    } else {
+        slices.retain(|(start, _)| *start < n_bars);
+    }
     if slices.is_empty() {
         anyhow::bail!("no systems in this score");
     }
 
-    // 2. staff geometry
-    let staff = resolve_staff(layout, model, opts);
-    let lines = staff.lines;
-    let space = staff.space_mm;
-
-    // 3. grids (the view's own staff slot, not the cross-track union)
+    // 2. grids (the view's own staff slot, not the cross-track union)
     let grids = grids_per_staff_slot(layout, slot);
 
     // 4. page assignment (vertical overflow decides the break)
@@ -397,12 +417,49 @@ pub fn render_page(
                 break;
             }
             let hdr = gp_layout::calibrate::bar_header_at(layout, mb, k == 0, slot);
+            // Standard notation needs room for a real clef, an optional key
+            // signature and stacked time-signature digits. The calibrated
+            // 4.041 mm fallback was measured for a compact single-line TAB
+            // head and makes notation glyphs collide. Widen only the header
+            // (never the glyph size) for notation; TAB keeps its geometry.
+            if !staff.tab && hdr.system_start {
+                let voice = model.bar_of(mb, slot).and_then(|b| b.voices.get(opts.voice));
+                let master = model.master_bars.get(mb);
+                let time = master.and_then(|m| m.time.as_deref());
+                let key = master.map(|m| m.accidentals).unwrap_or(0);
+                let clef = model
+                    .bar_of(mb, slot)
+                    .and_then(|b| b.clef.clone())
+                    .or_else(|| hdr.clef.clone())
+                    .unwrap_or_else(|| "G2".to_string());
+                let metrics = voice
+                    .map(|v| notation_bar_metrics(v, time, &clef, tuning, transposition, is_drum, key, space, opts))
+                    .unwrap_or_default();
+                let needed_base = notation_header_base_raw(
+                    Some(&clef),
+                    key,
+                    time,
+                    space,
+                    metrics.first_left_spaces,
+                )
+                .max(style.system_header_mm);
+                let current_base = style.header_mm(&hdr)
+                    - if hdr.first_bar_of_score { style.score_start_extra_mm } else { 0.0 };
+                if needed_base > current_base {
+                    style.set_header(
+                        hdr.clef.as_deref(),
+                        hdr.accidentals,
+                        hdr.time.as_deref(),
+                        needed_base,
+                    );
+                }
+            }
             fixed_sum += style.bar_fixed_mm(&hdr, mb + 1 == n_bars);
             hdrs.push(hdr);
         }
         let bars_n = hdrs.len();
         let is_last_system = s + 1 == slices.len();
-        let content = if is_last_system && bars_n == 1 {
+        let content = if staff.tab && is_last_system && bars_n == 1 {
             // The one-bar last system is a calibrated constant, so it does not
             // come from `uniform_content_mm` and needs the stretch applied here.
             opts.unstretched_content_mm * stretch
@@ -441,7 +498,7 @@ pub fn render_page(
                 y1: *y,
                 x2: x_body_right,
                 y2: *y,
-                width_mm: STAFF_LINE_W_MM,
+                width_mm: if staff.tab { STAFF_LINE_W_MM } else { 0.13 },
                 class: "staff-line",
                 data: vec![
                     ("system", s.to_string()),
@@ -455,57 +512,134 @@ pub fn render_page(
         if let Some(mb) = model.master_bars.get(*mb0) {
             let hdr = &hdrs[0];
             let bar_left = x_body_left + boxes[0].x_mm;
-            let clef_code = clef_glyph(hdr.clef.as_deref(), staff.tab);
-            items.push(Item::Glyph {
-                code: clef_code,
-                x: bar_left + 1.02,
-                y: *line_ys.get(line_ys.len().saturating_sub(2)).unwrap_or(&top),
-                space_mm: space,
-                rotate_deg: 0.0,
-                class: "clef",
-                data: vec![("system", s.to_string())],
-            });
-            if let Some(time) = mb.time.as_deref() {
-                if let Some((num, den)) = parse_time(time) {
-                    let tx = bar_left + 4.85;
-                    let mid = top + staff_h / 2.0;
-                    items.push(Item::Glyph {
-                        code: GlyphCode::TimeSig(num),
-                        x: tx,
-                        y: mid - 0.35,
-                        space_mm: space,
-                        rotate_deg: 0.0,
-                        class: "time-sig",
-                        data: vec![("system", s.to_string()), ("part", "num".into())],
-                    });
-                    items.push(Item::Glyph {
-                        code: GlyphCode::TimeSig(den),
-                        x: tx,
-                        y: mid + space + 0.35,
-                        space_mm: space,
-                        rotate_deg: 0.0,
-                        class: "time-sig",
-                        data: vec![("system", s.to_string()), ("part", "den".into())],
-                    });
+            let bottom_y = *line_ys.last().unwrap_or(&top);
+            if staff.tab {
+                // TAB keeps the calibrated one-line head geometry.
+                let clef_code = clef_glyph(hdr.clef.as_deref(), true);
+                items.push(Item::Glyph {
+                    code: clef_code,
+                    x: bar_left + 1.02,
+                    y: *line_ys.get(line_ys.len().saturating_sub(2)).unwrap_or(&top),
+                    space_mm: space,
+                    rotate_deg: 0.0,
+                    class: "clef",
+                    data: vec![("system", s.to_string())],
+                });
+                if let Some(time) = mb.time.as_deref() {
+                    if let Some((num, den)) = parse_time(time) {
+                        let tx = bar_left + 4.85;
+                        let mid = top + staff_h / 2.0;
+                        // TAB keeps the compact serif digits it was calibrated with.
+                        items.push(Item::Text {
+                            x: tx,
+                            y: mid - 0.35,
+                            size_mm: space * 1.6,
+                            text: num.to_string(),
+                            anchor: "middle",
+                            class: "time-sig",
+                            data: vec![("system", s.to_string()), ("part", "num".into())],
+                        });
+                        items.push(Item::Text {
+                            x: tx,
+                            y: mid + space + 0.35,
+                            size_mm: space * 1.6,
+                            text: den.to_string(),
+                            anchor: "middle",
+                            class: "time-sig",
+                            data: vec![("system", s.to_string()), ("part", "den".into())],
+                        });
+                    }
                 }
-            }
-            if mb.accidentals != 0 {
-                let key_x = bar_left + 3.2;
-                for (i, step) in key_positions(mb.accidentals).iter().enumerate() {
-                    let code = if mb.accidentals > 0 {
-                        GlyphCode::Sharp
-                    } else {
-                        GlyphCode::Flat
-                    };
-                    items.push(Item::Glyph {
-                        code,
-                        x: key_x + i as f64 * space * 0.62,
-                        y: line_ys[0] + staff_h - *step * space / 2.0,
-                        space_mm: space,
-                        rotate_deg: 0.0,
-                        class: "key-sig",
-                        data: vec![("system", s.to_string())],
-                    });
+                if mb.accidentals != 0 {
+                    let key_x = bar_left + 3.2;
+                    for (i, step) in tab_key_positions(mb.accidentals).iter().enumerate() {
+                        let code = if mb.accidentals > 0 { GlyphCode::Sharp } else { GlyphCode::Flat };
+                        items.push(Item::Glyph {
+                            code,
+                            x: key_x + i as f64 * space * 0.62,
+                            y: bottom_y - *step * space / 2.0,
+                            space_mm: space,
+                            rotate_deg: 0.0,
+                            class: "key-sig",
+                            data: vec![("system", s.to_string())],
+                        });
+                    }
+                }
+            } else {
+                // Standard engraved notation: SMuFL clef on its proper staff
+                // line, optional key signature, then a stacked time signature.
+                // Left barline closes the system (standard practice).
+                items.push(Item::Rect {
+                    x: x_body_left,
+                    y: line_ys[0],
+                    w: BARLINE_W_MM,
+                    h: staff_h,
+                    class: "barline",
+                    data: vec![("system", s.to_string()), ("mb", mb0.to_string()), ("pos", "left".into())],
+                });
+                let first_clef = model
+                    .bar_of(*mb0, slot)
+                    .and_then(|b| b.clef.clone())
+                    .or_else(|| hdr.clef.clone())
+                    .unwrap_or_else(|| "G2".to_string());
+                let (clef_code, clef_line) = clef_details(&first_clef);
+                let clef_x = bar_left + NOTATION_CLEF_PAD * space;
+                let clef_y = bottom_y - clef_line * space / 2.0;
+                let clef_adv = glyphs::glyph(clef_code).advance;
+                items.push(Item::Glyph {
+                    code: clef_code,
+                    x: clef_x,
+                    y: clef_y,
+                    space_mm: space,
+                    rotate_deg: 0.0,
+                    class: "clef",
+                    data: vec![("system", s.to_string())],
+                });
+                let mut cursor = clef_x + (clef_adv + NOTATION_CLEF_GAP) * space;
+                if mb.accidentals != 0 {
+                    let key_code = if mb.accidentals > 0 { GlyphCode::Sharp } else { GlyphCode::Flat };
+                    let key_adv = glyphs::glyph(key_code).advance;
+                    let key_step = key_adv * 0.95 * space;
+                    let positions = key_positions_for(&first_clef, mb.accidentals);
+                    for (i, step) in positions.iter().enumerate() {
+                        items.push(Item::Glyph {
+                            code: key_code,
+                            x: cursor + (i as f64 + 0.5) * key_step,
+                            y: bottom_y - *step * space / 2.0,
+                            space_mm: space,
+                            rotate_deg: 0.0,
+                            class: "key-sig",
+                            data: vec![("system", s.to_string())],
+                        });
+                    }
+                    cursor += positions.len() as f64 * key_step + NOTATION_KEY_GAP * space;
+                }
+                if let Some(time) = mb.time.as_deref() {
+                    if let Some((num, den)) = parse_time(time) {
+                        let time_adv = glyphs::glyph(GlyphCode::TimeSig(num))
+                            .advance
+                            .max(glyphs::glyph(GlyphCode::TimeSig(den)).advance);
+                        let tx = cursor + time_adv * space * 0.5;
+                        let mid = top + staff_h / 2.0;
+                        items.push(Item::Glyph {
+                            code: GlyphCode::TimeSig(num),
+                            x: tx,
+                            y: mid - space,
+                            space_mm: space,
+                            rotate_deg: 0.0,
+                            class: "time-sig",
+                            data: vec![("system", s.to_string()), ("part", "num".into())],
+                        });
+                        items.push(Item::Glyph {
+                            code: GlyphCode::TimeSig(den),
+                            x: tx,
+                            y: mid + space,
+                            space_mm: space,
+                            rotate_deg: 0.0,
+                            class: "time-sig",
+                            data: vec![("system", s.to_string()), ("part", "den".into())],
+                        });
+                    }
                 }
             }
         }
@@ -520,7 +654,7 @@ pub fn render_page(
             let grid = grids.get(mb).cloned().unwrap_or_default();
             let slots = shares(&grid, rp);
             let x0 = bx + style.first_beat_x_from_bar_left_mm(&hdrs[k]);
-            let widths = style.beat_widths_mm(b.content_mm, &slots);
+            let mut widths = style.beat_widths_mm(b.content_mm, &slots);
             let mut beat_x: Vec<f64> = Vec::with_capacity(slots.len());
             {
                 let mut acc = x0;
@@ -535,22 +669,75 @@ pub fn render_page(
             let mut spans: Vec<StemSpan> = Vec::new();
             if let Some(bar) = bar_model {
                 if let Some(voice) = bar.voices.get(opts.voice) {
+                    let bar_clef = bar
+                        .clef
+                        .clone()
+                        .or_else(|| hdrs.get(k).and_then(|h| h.clef.clone()))
+                        .unwrap_or_else(|| "G2".to_string());
+                    let key_alters = model.master_bars.get(mb).map(|m| m.accidentals).unwrap_or(0);
+                    // Chromatic spelling/accidental state is scoped to this bar.
+                    let mut accidental_state: std::collections::HashMap<(i32, i32), i32> =
+                        std::collections::HashMap::new();
+                    let stem_dirs = if staff.tab {
+                        Vec::new()
+                    } else {
+                        notation_stem_directions(
+                            voice,
+                            layout.master_bars.get(mb).and_then(|m| m.time.as_deref()),
+                            tuning,
+                            transposition,
+                            &bar_clef,
+                            is_drum,
+                            key_alters,
+                            space,
+                            opts,
+                        )
+                    };
+                    // Standard notation gets engraved beat widths: every slot
+                    // at least fits its glyphs (accidentals, flags, dots, rests),
+                    // with any surplus spread by duration. The old fixed share
+                    // law could allot a 32nd note or rest only 0.6 staff spaces.
+                    if !staff.tab {
+                        let time_ctx = model.master_bars.get(mb).and_then(|m| m.time.as_deref());
+                        let metrics = notation_bar_metrics(
+                            voice, time_ctx, &bar_clef, tuning, transposition, is_drum,
+                            key_alters, space, opts,
+                        );
+                        let required: f64 = metrics.slots_mm.iter().sum();
+                        let content_mm = b.content_mm.max(required);
+                        let extra = (content_mm - required).max(0.0);
+                        let weights: Vec<f64> = voice.iter().map(|bb| bb.duration.to_f64().max(1e-6)).collect();
+                        let total_weight: f64 = weights.iter().sum::<f64>().max(1e-9);
+                        widths.clear();
+                        beat_x.clear();
+                        let mut acc = x0;
+                        for i in 0..voice.len() {
+                            let req = metrics.slots_mm.get(i).copied().unwrap_or(0.0);
+                            let w = req + extra * (weights[i] / total_weight);
+                            beat_x.push(acc);
+                            widths.push(w);
+                            acc += w;
+                        }
+                    }
                     let mut onset = Rat::ZERO;
                     for (bi, beat) in voice.iter().enumerate() {
-                        // The onset grid is exact (Rat), so a beat finds its slot
-                        // by equality; anything without a slot (grace notes) is
-                        // interpolated inside the bar's content run.
-                        let slot = slots
-                            .iter()
-                            .position(|sl| sl.onset == onset)
-                            .and_then(|idx| {
-                                // `beat_x` holds the *absolute* left edge and
-                                // `widths` the slot width, so the right edge is
-                                // `p + w` — not `w` on its own.
-                                beat_x.get(idx).copied().map(|p| {
-                                    (p, p + widths.get(idx).copied().unwrap_or(0.0))
+                        // TAB finds its slot on the exact onset grid. Notation
+                        // indexes the engraved widths computed above directly.
+                        let slot = if !staff.tab {
+                            beat_x.get(bi).copied().map(|p| (p, p + widths.get(bi).copied().unwrap_or(0.0)))
+                        } else {
+                            slots
+                                .iter()
+                                .position(|sl| sl.onset == onset)
+                                .and_then(|idx| {
+                                    // `beat_x` holds the *absolute* left edge and
+                                    // `widths` the slot width, so the right edge is
+                                    // `p + w` — not `w` on its own.
+                                    beat_x.get(idx).copied().map(|p| {
+                                        (p, p + widths.get(idx).copied().unwrap_or(0.0))
+                                    })
                                 })
-                            });
+                        };
                         let (x, x_end) = match slot {
                             Some(pair) => pair,
                             None => {
@@ -588,6 +775,13 @@ pub fn render_page(
                             staff,
                             opts,
                             opts.page,
+                            &bar_clef,
+                            tuning,
+                            transposition,
+                            is_drum,
+                            key_alters,
+                            stem_dirs.get(bi).copied(),
+                            &mut accidental_state,
                             &mut tie_ends,
                             &mut hopo_starts,
                             &mut hopo_ends,
@@ -939,6 +1133,13 @@ fn draw_beat(
     staff: Side,
     opts: &RenderOptions,
     _page: usize,
+    clef: &str,
+    tuning: &[i32],
+    transposition: i32,
+    drum: bool,
+    key_alters: i64,
+    notation_dir: Option<stems::StemDirection>,
+    accidental_state: &mut std::collections::HashMap<(i32, i32), i32>,
     ties: &mut Vec<TieEnd>,
     hopo_starts: &mut Vec<HopoPos>,
     hopo_ends: &mut Vec<HopoPos>,
@@ -1147,33 +1348,35 @@ fn draw_beat(
                 beat_index,
             );
         } else {
-            let index = staff_index(n, line_ys.len(), space);
-            let y = line_ys[line_ys.len() - 1] - index * space / 2.0;
-            let head = if n.ghost {
+            // ---------- standard five-line notation ----------
+            let dead = n.dead;
+            let sp = notation_spelling(n, clef, tuning, transposition, dead, key_alters, drum);
+            let index = sp.staff_index;
+            let bottom_y = line_ys[line_ys.len() - 1];
+            let y = bottom_y - index * space / 2.0;
+            let head = if dead {
                 GlyphCode::NoteX
             } else {
                 glyphs::notehead_for_quarters(nominal, beat.dots)
             };
-            // Ledger lines belong to the note, not to the staff: notes above
-            // and below the five lines must remain readable instead of floating
-            // in empty space. Even staff positions are lines (0 = bottom line).
-            if head != GlyphCode::NoteX {
+            let head_adv = glyphs::glyph(head).advance;
+
+            // Ledger lines: every line outside the five-line staff that the
+            // notehead sits on or crosses, extending a little past the head.
+            {
                 let top_index = (line_ys.len().saturating_sub(1) * 2) as i32;
                 let rounded = index.round() as i32;
-                let mut ledger = if rounded < 0 {
-                    -2
-                } else {
-                    top_index + 2
-                };
+                let mut ledger = if rounded < 0 { -2 } else { top_index + 2 };
+                let half_w = (head_adv * 0.5 + 0.38) * space;
                 while (rounded < 0 && ledger >= rounded) || (rounded > top_index && ledger <= rounded) {
                     if ledger % 2 == 0 {
-                        let ly = line_ys[line_ys.len() - 1] - ledger as f64 * space / 2.0;
+                        let ly = bottom_y - ledger as f64 * space / 2.0;
                         items.push(Item::Line {
-                            x1: x - 0.92 * space,
+                            x1: x - half_w,
                             y1: ly,
-                            x2: x + 0.92 * space,
+                            x2: x + half_w,
                             y2: ly,
-                            width_mm: STAFF_LINE_W_MM,
+                            width_mm: 0.12,
                             class: "ledger-line",
                             data: vec![
                                 ("system", system.to_string()),
@@ -1189,6 +1392,46 @@ fn draw_beat(
                     }
                 }
             }
+
+            // Accidentals: engrave what differs from the key signature / the
+            // current state of this bar; tied continuations do not repeat it.
+            if !dead && !drum && !n.tie_destination && sp.step >= 0 {
+                let key_default = key_signature_alter(key_alters, sp.step);
+                let state_key = (sp.octave, sp.step);
+                let current = accidental_state.get(&state_key).copied().unwrap_or(key_default);
+                if sp.alter != current {
+                    let code = match sp.alter {
+                        a if a > 0 => GlyphCode::Sharp,
+                        a if a < 0 => GlyphCode::Flat,
+                        _ => GlyphCode::Natural,
+                    };
+                    let acc_adv = glyphs::glyph(code).advance;
+                    let acc_x = x - (head_adv * 0.5 + 0.22 + acc_adv * 0.5) * space;
+                    items.push(Item::Glyph {
+                        code,
+                        x: acc_x,
+                        y,
+                        space_mm: space,
+                        rotate_deg: 0.0,
+                        class: "accidental",
+                        data: vec![("mb", mb.to_string()), ("beat", beat_index.to_string())],
+                    });
+                    accidental_state.insert(state_key, sp.alter);
+                }
+            }
+
+            let mut head_data = vec![
+                ("system", system.to_string()),
+                ("mb", mb.to_string()),
+                ("beat", beat_index.to_string()),
+                ("string", n.string.to_string()),
+            ];
+            if n.ghost {
+                head_data.push(("ghost", "true".into()));
+            }
+            if dead {
+                head_data.push(("dead", "true".into()));
+            }
             items.push(Item::Glyph {
                 code: head,
                 x,
@@ -1196,13 +1439,25 @@ fn draw_beat(
                 space_mm: space,
                 rotate_deg: 0.0,
                 class: "notehead",
-                data: vec![
-                    ("system", system.to_string()),
-                    ("mb", mb.to_string()),
-                    ("beat", beat_index.to_string()),
-                    ("string", n.string.to_string()),
-                ],
+                data: head_data,
             });
+
+            // Augmentation dots belong to each notehead (not the middle line).
+            let on_line = (index.round() as i32) % 2 == 0;
+            for d in 0..beat.dots.max(0) {
+                let dot_y = y - if on_line { space * 0.5 } else { 0.0 };
+                let dot_x = x + (head_adv * 0.5 + 0.42 + d as f64 * 0.42) * space;
+                items.push(Item::Glyph {
+                    code: GlyphCode::AugDot,
+                    x: dot_x,
+                    y: dot_y,
+                    space_mm: space,
+                    rotate_deg: 0.0,
+                    class: "dot",
+                    data: vec![("mb", mb.to_string()), ("beat", beat_index.to_string())],
+                });
+            }
+
             if let Some(mark) = technique_label(n) {
                 items.push(Item::Text {
                     x: x + space * 0.86,
@@ -1228,53 +1483,7 @@ fn draw_beat(
             if let Some(bend) = &n.bend {
                 draw_bend(items, bend, x, y, space, mb, beat_index, n.string, false);
             }
-            if let Some(acc) = n.accidental.as_deref() {
-                let code = match acc {
-                    "Sharp" => GlyphCode::Sharp,
-                    "Flat" => GlyphCode::Flat,
-                    _ => GlyphCode::Natural,
-                };
-                items.push(Item::Glyph {
-                    code,
-                    x: x - 1.9 * space,
-                    y,
-                    space_mm: space,
-                    rotate_deg: 0.0,
-                    class: "accidental",
-                    data: vec![("mb", mb.to_string()), ("beat", beat_index.to_string())],
-                });
-            }
-            // A semibreve (and anything longer) has no stem at all — drawing one
-            // turns a whole note into something that reads as a filled half note.
-            if !stem_drawn && nominal < 4.0 - 1e-9 {
-                let direction = if opts.stems.trust_file_orientation {
-                    beat.stem_orientation
-                        .as_deref()
-                        .and_then(stems::StemDirection::from_text)
-                        .unwrap_or_else(|| stems::direction_for_index(index, &opts.stems))
-                } else {
-                    stems::direction_for_index(index, &opts.stems)
-                };
-                let stem = stems::stem_for(x, y, direction, nominal, space, &opts.stems);
-                items.push(Item::Line {
-                    x1: stem.x,
-                    y1: stem.y_notehead,
-                    x2: stem.x,
-                    y2: stem.y_end,
-                    width_mm: opts.stems.stroke_spaces * space,
-                    class: "stem",
-                    data: vec![("mb", mb.to_string()), ("beat", beat_index.to_string())],
-                });
-                stem_span = Some(StemSpan {
-                    beat: beat_index,
-                    x: stem.x,
-                    y_end: stem.y_end,
-                    direction: stem.direction,
-                    beams: stem.beams,
-                    onset: dur_onset,
-                });
-                stem_drawn = true;
-            }
+
             anchors.push(NoteAnchor {
                 mb,
                 system,
@@ -1287,12 +1496,12 @@ fn draw_beat(
                 tie_destination: n.tie_destination,
                 is_rest: false,
             });
-            // Same pitch ties to itself; a different pitch is a slur, which the
-            // file marks the same way and we do not pair.
+            // Same pitch ties to itself; the key uses the engraved diatonic
+            // staff position, which is also octave-exact for guitar/written pitch.
             push_tie(
                 ties,
                 n,
-                format!("p{}", staff_index(n, line_ys.len(), space).round() as i64),
+                format!("p{}", index.round() as i64),
                 x,
                 1.25 * space,
                 slot_end,
@@ -1304,26 +1513,101 @@ fn draw_beat(
         }
     }
 
-    // augmentation dot(s) to the right of the beat
-    for d in 0..beat.dots.max(0) {
-        let y = if let Some((_, _, anchor_y)) = tab_block {
-            anchor_y
-        } else {
-            line_ys[line_ys.len() / 2]
-        };
-        let dot_x = match tab_block {
-            Some((text_x, block_w, _)) => text_x + block_w * 0.5 + space * (0.55 + d as f64 * 0.6),
-            None => x + space * (1.4 + d as f64 * 0.6),
-        };
-        items.push(Item::Glyph {
-            code: GlyphCode::AugDot,
-            x: dot_x,
-            y,
-            space_mm: space,
-            rotate_deg: 0.0,
-            class: "dot",
-            data: vec![("mb", mb.to_string()), ("beat", beat_index.to_string())],
-        });
+    // Standard notation stems are derived from the whole chord (not from the
+    // first note) after all noteheads of this beat are known. Beamed groups use
+    // the shared direction computed in `notation_stem_directions`.
+    let mut stem_span = stem_span;
+    let mut stem_drawn = stem_drawn;
+    if !staff.tab && !beat.notes.is_empty() && nominal < 4.0 - 1e-9 {
+        let fallback_dir = beat
+            .stem_orientation
+            .as_deref()
+            .and_then(stems::StemDirection::from_text)
+            .unwrap_or(stems::StemDirection::Up);
+        let dir = notation_dir.unwrap_or(fallback_dir);
+        let bottom_y = line_ys[line_ys.len() - 1];
+        let middle_y = bottom_y - 2.0 * space;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut max_half = 0.59_f64;
+        for n in &beat.notes {
+            let sp = notation_spelling(n, clef, tuning, transposition, n.dead, key_alters, drum);
+            let y = bottom_y - sp.staff_index * space / 2.0;
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+            let head = if n.dead {
+                GlyphCode::NoteX
+            } else {
+                glyphs::notehead_for_quarters(nominal, beat.dots)
+            };
+            max_half = max_half.max(glyphs::glyph(head).advance * 0.5);
+        }
+        if min_y.is_finite() {
+            let stem_x = x + dir.sign() * (max_half * space + 0.03 * space);
+            let (y_start, mut y_end) = match dir {
+                stems::StemDirection::Up => (max_y, min_y - 3.5 * space),
+                stems::StemDirection::Down => (min_y, max_y + 3.5 * space),
+            };
+            // A stem always reaches the middle line when the note is farther
+            // away than the standard 3.5-space length.
+            match dir {
+                stems::StemDirection::Up => {
+                    if y_end > middle_y {
+                        y_end = middle_y;
+                    }
+                }
+                stems::StemDirection::Down => {
+                    if y_end < middle_y {
+                        y_end = middle_y;
+                    }
+                }
+            }
+            let width_mm = opts.stems.stroke_spaces * space;
+            items.push(Item::Line {
+                x1: stem_x,
+                y1: y_start,
+                x2: stem_x,
+                y2: y_end,
+                width_mm,
+                class: "stem",
+                data: vec![("mb", mb.to_string()), ("beat", beat_index.to_string())],
+            });
+            stem_span = Some(StemSpan {
+                beat: beat_index,
+                x: stem_x,
+                y_end,
+                direction: dir,
+                beams: stems::beam_count(nominal),
+                onset: dur_onset,
+            });
+            stem_drawn = true;
+        }
+    }
+    let _ = (&mut stem_span, &mut stem_drawn);
+
+    // TAB augmentation dots to the right of the beat. Notation dots are drawn
+    // per notehead above, each at its own staff position.
+    if staff.tab {
+        for d in 0..beat.dots.max(0) {
+            let y = if let Some((_, _, anchor_y)) = tab_block {
+                anchor_y
+            } else {
+                line_ys[line_ys.len() / 2]
+            };
+            let dot_x = match tab_block {
+                Some((text_x, block_w, _)) => text_x + block_w * 0.5 + space * (0.55 + d as f64 * 0.6),
+                None => x + space * (1.4 + d as f64 * 0.6),
+            };
+            items.push(Item::Glyph {
+                code: GlyphCode::AugDot,
+                x: dot_x,
+                y,
+                space_mm: space,
+                rotate_deg: 0.0,
+                class: "dot",
+                data: vec![("mb", mb.to_string()), ("beat", beat_index.to_string())],
+            });
+        }
     }
 
     stem_span
@@ -1597,7 +1881,7 @@ fn draw_beams(
             j += 1;
         }
         if j == i {
-            draw_flags(items, &spans[i], space, mb, opts);
+            draw_flags(items, &spans[i], space, mb, opts, stack_away);
             i += 1;
             continue;
         }
@@ -1606,6 +1890,37 @@ fn draw_beams(
         let x2 = spans[j].x;
         let level = spans[i..=j].iter().map(|s| s.beams).max().unwrap_or(0);
         let direction = spans[i].direction;
+        // Notation: beams are horizontal, so all stems of the group must reach
+        // the same beam height. Unbeamed stems already reach the middle line;
+        // extend the others with a short stem segment instead of leaving the
+        // beam floating above/below them.
+        let beam_y = if stack_away {
+            spans[i].y_end
+        } else {
+            let target = if direction.sign() > 0.0 {
+                spans[i..=j].iter().map(|s| s.y_end).fold(f64::INFINITY, f64::min)
+            } else {
+                spans[i..=j].iter().map(|s| s.y_end).fold(f64::NEG_INFINITY, f64::max)
+            };
+            for s in &spans[i..=j] {
+                if (s.y_end - target).abs() > 1e-6 {
+                    items.push(Item::Line {
+                        x1: s.x,
+                        y1: s.y_end,
+                        x2: s.x,
+                        y2: target,
+                        width_mm: style.stroke_spaces * space,
+                        class: "stem",
+                        data: vec![
+                            ("mb", mb.to_string()),
+                            ("beat", s.beat.to_string()),
+                            ("extended", "true".into()),
+                        ],
+                    });
+                }
+            }
+            target
+        };
         let stack_sign = if stack_away {
             -direction.sign()
         } else {
@@ -1617,8 +1932,12 @@ fn draw_beams(
             // Notated staff: extra beams go toward the noteheads (engraving
             // rule). Tablature: they stack away from the staff, which is what
             // every tab engine draws and what reads as a rhythm block.
-            let y = spans[i].y_end + stack_sign * k as f64 * style.beam_gap_spaces * space;
-            let thickness = style.stroke_spaces * space * 3.0;
+            let y = beam_y + stack_sign * k as f64 * style.beam_gap_spaces * space;
+            let thickness = if stack_away {
+                style.stroke_spaces * space * 3.0
+            } else {
+                0.5 * space
+            };
             items.push(Item::Rect {
                 x: x1,
                 y: y - thickness * 0.5,
@@ -1635,11 +1954,15 @@ fn draw_beams(
         // Close the beam stack at both ends. Stems stop at the *first* beam, so
         // without a cap the lower beams of a 16th/32nd group end in mid-air; an
         // engraver draws the outer stems through the whole stack.
-        let stack_end = spans[i].y_end
+        let stack_end = beam_y
             + stack_sign * (level.saturating_sub(1)) as f64 * style.beam_gap_spaces * space;
-        let cap_thickness = style.stroke_spaces * space * 3.0;
-        let top = stack_end.min(spans[i].y_end) - cap_thickness * 0.5;
-        let bottom = stack_end.max(spans[i].y_end) + cap_thickness * 0.5;
+        let cap_thickness = if stack_away {
+            style.stroke_spaces * space * 3.0
+        } else {
+            0.5 * space
+        };
+        let top = stack_end.min(beam_y) - cap_thickness * 0.5;
+        let bottom = stack_end.max(beam_y) + cap_thickness * 0.5;
         for (side, x) in [("left", x1), ("right", x2)] {
             items.push(Item::Rect {
                 x: x - style.stroke_spaces * space * 0.5,
@@ -1685,9 +2008,30 @@ fn beam_group_quarters(time: Option<&str>) -> f64 {
     }
 }
 
-/// Flags for a stem that is not beamed: one stroke per beam level.
-fn draw_flags(items: &mut Vec<Item>, span: &StemSpan, space: f64, mb: usize, opts: &RenderOptions) {
+/// Flags for a stem that is not beamed. Notation uses the real SMuFL flag
+/// glyphs from Bravura; TAB keeps its simple tapered hooks.
+fn draw_flags(items: &mut Vec<Item>, span: &StemSpan, space: f64, mb: usize, opts: &RenderOptions, tab: bool) {
     let style = &opts.stems;
+    if !tab {
+        if let Some(code) = glyphs::flag_for(span.beams, span.direction.sign() < 0.0) {
+            items.push(Item::Glyph {
+                code,
+                // SMuFL flag origins sit on the stem tip; nudge half a stroke
+                // so the flag grows out of the centre of the stem line.
+                x: span.x - style.stroke_spaces * 0.5 * space,
+                y: span.y_end,
+                space_mm: space,
+                rotate_deg: 0.0,
+                class: "flag",
+                data: vec![
+                    ("mb", mb.to_string()),
+                    ("beat", span.beat.to_string()),
+                    ("level", span.beams.to_string()),
+                ],
+            });
+        }
+        return;
+    }
     for k in 0..span.beams {
         let y = span.y_end + span.direction.sign() * k as f64 * style.beam_gap_spaces * space;
         // A small tapered hook, not a right-angled line. The sign follows the
@@ -1721,24 +2065,84 @@ fn tab_line(string: i32, lines: usize) -> usize {
     lines.saturating_sub(1).saturating_sub(idx)
 }
 
-/// Diatonic staff position (0 = bottom line) for a notation note.
-fn staff_index(n: &NoteModel, lines: usize, _space: f64) -> f64 {
-    // Written pitch; fall back to MIDI 60 = C4 = one ledger line below the treble staff.
-    let d = match n.written {
-        Some((step, octave, _)) => octave * 7 + step,
-        None => {
-            let midi = n.midi.unwrap_or(60);
-            28 + (midi - 60)
-        }
+// ---- Standard notation spelling, key signatures and spacing -----------------
+
+/// Horizontal padding (in staff spaces) before the clef / between header items.
+const NOTATION_CLEF_PAD: f64 = 0.65;
+const NOTATION_CLEF_GAP: f64 = 0.22;
+const NOTATION_KEY_GAP: f64 = 0.16;
+/// Clear gap between the last header glyph (time signature / key / clef) and
+/// the ink of the first note, INCLUDING any accidental reaching left of it.
+const NOTATION_HEADER_NOTE_GAP: f64 = 1.60;
+/// Minimum clear gap between neighbouring beats' ink in notation.
+const NOTATION_BEAT_GAP: f64 = 0.75;
+/// Minimum clear gap after the last beat before the barline.
+const NOTATION_END_GAP: f64 = 0.60;
+
+/// Base header width needed by a system-start bar in notation. The layout
+/// formula puts the first beat at bar_left + 3.0mm + header + 0.885mm.
+/// `first_left_spaces` is how far the first beat's ink (head, stem, accidental)
+/// reaches left of its anchor; the header must leave room for all of it.
+fn notation_header_base_raw(
+    clef: Option<&str>,
+    acc: i64,
+    time: Option<&str>,
+    space: f64,
+    first_left_spaces: f64,
+) -> f64 {
+    let (clef_code, _) = clef_details(clef.unwrap_or("G2"));
+    let clef_adv = glyphs::glyph(clef_code).advance;
+    let key_count = acc.unsigned_abs().min(7) as f64;
+    let key_adv = glyphs::glyph(if acc >= 0 { GlyphCode::Sharp } else { GlyphCode::Flat }).advance;
+    let key_w = if key_count > 0.0 {
+        key_count * key_adv * 0.95 + NOTATION_KEY_GAP
+    } else {
+        0.0
     };
-    // Treble clef: bottom line = E4 = 4*7 + 2 = 30.
-    let base = 30.0;
-    let _ = lines;
-    (d as f64 - base as f64) + 0.0
+    let time_w = match time.and_then(parse_time) {
+        Some((num, den)) => glyphs::glyph(GlyphCode::TimeSig(num))
+            .advance
+            .max(glyphs::glyph(GlyphCode::TimeSig(den)).advance),
+        None => 0.0,
+    };
+    let trailing = first_left_spaces.max(0.0) + NOTATION_HEADER_NOTE_GAP;
+    let total_spaces = NOTATION_CLEF_PAD + clef_adv + NOTATION_CLEF_GAP + key_w + time_w + trailing;
+    total_spaces * space - (3.0 + 0.885)
 }
 
-fn key_positions(accidentals: i64) -> Vec<f64> {
-    // [推断] standard key-signature order, in staff steps above the bottom line.
+/// Clef glyph and the staff position (in diatonic steps above the bottom line)
+/// of its registration line: G clef on G4 (line 2), F clef on F3 (line 6),
+/// C clef on the middle line (4) or the tenor line (6).
+fn clef_details(clef: &str) -> (GlyphCode, f64) {
+    match clef {
+        "F4" | "F3" | "F2" | "F5" => (GlyphCode::BassClef, 6.0),
+        "C3" => (GlyphCode::AltoClef, 4.0),
+        "C4" => (GlyphCode::AltoClef, 6.0),
+        "C5" => (GlyphCode::AltoClef, 8.0),
+        _ => (GlyphCode::TrebleClef, 2.0),
+    }
+}
+
+fn clef_glyph(clef: Option<&str>, tab: bool) -> GlyphCode {
+    if tab {
+        return GlyphCode::TabClef;
+    }
+    clef_details(clef.unwrap_or("G2")).0
+}
+
+/// Diatonic pitch number of the lowest staff line for a clef.
+fn clef_bottom_diatonic(clef: &str) -> f64 {
+    match clef {
+        "F4" | "F3" | "F2" | "F5" => 18.0, // G2 = 2*7 + 4
+        "C3" => 24.0,                     // alto: bottom line F3
+        "C4" => 22.0,                     // tenor: bottom line D3
+        "C5" => 20.0,
+        _ => 30.0,                        // treble: bottom line E4
+    }
+}
+
+/// Legacy/calibrated key-signature positions for the one-line TAB head.
+fn tab_key_positions(accidentals: i64) -> Vec<f64> {
     const SHARPS: [f64; 7] = [5.0, 2.0, 6.0, 3.0, 7.0, 4.0, 8.0];
     const FLATS: [f64; 7] = [3.0, 6.0, 2.0, 5.0, 1.0, 4.0, 0.0];
     let n = accidentals.unsigned_abs().min(7) as usize;
@@ -1749,15 +2153,228 @@ fn key_positions(accidentals: i64) -> Vec<f64> {
     }
 }
 
-fn clef_glyph(clef: Option<&str>, tab: bool) -> GlyphCode {
-    if tab {
-        return GlyphCode::TabClef;
+/// Key signature accidentals in standard order placed on the correct lines and
+/// spaces of the given clef (positions are staff steps above the bottom line).
+fn key_positions_for(clef: &str, accidentals: i64) -> Vec<f64> {
+    let n = accidentals.unsigned_abs().min(7) as usize;
+    let table = match clef {
+        "F4" | "F3" | "F2" | "F5" => {
+            if accidentals > 0 {
+                [6.0, 3.0, 7.0, 4.0, 1.0, 5.0, 2.0]
+            } else {
+                [2.0, 5.0, 1.0, 4.0, 0.0, 3.0, -1.0]
+            }
+        }
+        "C3" => {
+            if accidentals > 0 {
+                [7.0, 4.0, 8.0, 5.0, 2.0, 6.0, 3.0]
+            } else {
+                [3.0, 6.0, 2.0, 5.0, 1.0, 4.0, 0.0]
+            }
+        }
+        "C4" => {
+            if accidentals > 0 {
+                [2.0, 6.0, 3.0, 7.0, 4.0, 8.0, 5.0]
+            } else {
+                [5.0, 8.0, 4.0, 7.0, 3.0, 6.0, 2.0]
+            }
+        }
+        _ => {
+            if accidentals > 0 {
+                [8.0, 5.0, 9.0, 6.0, 3.0, 7.0, 4.0]
+            } else {
+                [4.0, 7.0, 3.0, 6.0, 2.0, 5.0, 1.0]
+            }
+        }
+    };
+    table[..n].to_vec()
+}
+
+/// Alteration (in semitones) that the key signature applies to a letter step.
+fn key_signature_alter(accidentals: i64, step: i32) -> i32 {
+    const SHARP_ORDER: [i32; 7] = [3, 0, 4, 1, 5, 2, 6]; // F C G D A E B
+    const FLAT_ORDER: [i32; 7] = [6, 2, 5, 1, 4, 0, 3];  // B E A D G C F
+    let n = accidentals.unsigned_abs().min(7) as usize;
+    if accidentals > 0 && SHARP_ORDER[..n].contains(&step) {
+        1
+    } else if accidentals < 0 && FLAT_ORDER[..n].contains(&step) {
+        -1
+    } else {
+        0
     }
-    match clef.unwrap_or("G2") {
-        "F4" | "F3" => GlyphCode::BassClef,
-        "C3" | "C4" | "C5" => GlyphCode::AltoClef,
-        _ => GlyphCode::TrebleClef,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NoteSpelling {
+    /// Diatonic steps above the bottom staff line (0 = bottom line).
+    staff_index: f64,
+    step: i32,
+    octave: i32,
+    alter: i32,
+}
+
+/// Resolve the written pitch and its staff position for one note.
+///
+/// Sources, in GPIF order: explicit TransposedPitch (written), Tone+Octave
+/// (written), Midi (sounding), or string+fret against the track tuning
+/// (sounding; written = sounding - instrument transposition, so guitar sounds
+/// an octave below its notation). Dead notes have no pitch and sit on the
+/// middle staff line instead of being guessed as an open string.
+fn notation_spelling(
+    n: &NoteModel,
+    clef: &str,
+    tuning: &[i32],
+    transposition: i32,
+    dead: bool,
+    key_alters: i64,
+    drum: bool,
+) -> NoteSpelling {
+    let base = clef_bottom_diatonic(clef);
+    if dead {
+        return NoteSpelling { staff_index: 4.0, step: -1, octave: 0, alter: 0 };
     }
+    if let Some((step, octave, alter)) = n.written {
+        let d = octave * 7 + step;
+        return NoteSpelling { staff_index: d as f64 - base, step, octave, alter };
+    }
+    let written_midi = if let (Some(tone), Some(octave)) = (n.tone, n.octave) {
+        // GPX Tone+Octave is the written pitch.
+        Some(12 * (octave + 1) + tone)
+    } else {
+        let sounding = if let Some(m) = n.midi {
+            Some(m)
+        } else if let Some(fret) = n.fret {
+            tuning.get(n.string.max(0) as usize).map(|open| open + fret)
+        } else {
+            None
+        };
+        sounding.map(|s| s - transposition)
+    };
+    if let Some(midi) = written_midi {
+        let use_flats = key_alters < 0;
+        let (step, alter) = spell_pitch_class(midi.rem_euclid(12), use_flats);
+        let octave = midi.div_euclid(12) - 1;
+        let d = octave * 7 + step;
+        return NoteSpelling { staff_index: d as f64 - base, step, octave, alter };
+    }
+    // No pitch (e.g. a percussion slot without Element): keep it on the middle
+    // line, never pretend it is an open string.
+    let _ = drum;
+    NoteSpelling { staff_index: 4.0, step: -1, octave: 0, alter: 0 }
+}
+
+fn spell_pitch_class(pc: i32, flats: bool) -> (i32, i32) {
+    const SHARP: [(i32, i32); 12] = [
+        (0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (3, 0),
+        (3, 1), (4, 0), (4, 1), (5, 0), (5, 1), (6, 0),
+    ];
+    const FLAT: [(i32, i32); 12] = [
+        (0, 0), (1, -1), (1, 0), (2, -1), (2, 0), (3, 0),
+        (4, -1), (4, 0), (5, -1), (5, 0), (6, -1), (6, 0),
+    ];
+    let table = if flats { &FLAT } else { &SHARP };
+    table[pc.clamp(0, 11) as usize]
+}
+
+fn chord_average_index(
+    beat: &BeatModel,
+    clef: &str,
+    tuning: &[i32],
+    transposition: i32,
+    dead: bool,
+) -> Option<f64> {
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for n in &beat.notes {
+        if n.dead || dead {
+            continue;
+        }
+        let sp = notation_spelling(n, clef, tuning, transposition, n.dead, 0, false);
+        sum += sp.staff_index;
+        count += 1;
+    }
+    if count == 0 {
+        // chords made only of dead notes use the middle line
+        return Some(4.0);
+    }
+    Some(sum / count as f64)
+}
+
+/// Decide stem direction per beat. Beamed groups share one direction (chosen
+/// from the group's notes as a whole); unbeamed beats use their own chord.
+/// A file-provided TransposedPitchStemOrientation wins when present.
+fn notation_stem_directions(
+    voice: &[BeatModel],
+    time: Option<&str>,
+    tuning: &[i32],
+    transposition: i32,
+    clef: &str,
+    _drum: bool,
+    _key_alters: i64,
+    _space: f64,
+    opts: &RenderOptions,
+) -> Vec<stems::StemDirection> {
+    use stems::StemDirection::{Down, Up};
+    let mut dirs = vec![Up; voice.len()];
+    let group_q = beam_group_quarters(time);
+    let mut onsets = Vec::with_capacity(voice.len());
+    let mut onset = Rat::ZERO;
+    for b in voice {
+        onsets.push(onset.to_f64());
+        onset = onset.add(b.duration);
+    }
+    let explicit = |b: &BeatModel| -> Option<stems::StemDirection> {
+        if !opts.stems.trust_file_orientation { return None; }
+        b.stem_orientation.as_deref().and_then(stems::StemDirection::from_text)
+    };
+    let fallback = |indices: &[usize]| -> stems::StemDirection {
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        for &k in indices {
+            if let Some(avg) = chord_average_index(&voice[k], clef, tuning, transposition, false) {
+                sum += avg;
+                count += 1;
+            }
+        }
+        if count == 0 { return Up; }
+        if sum / count as f64 >= 4.0 { Down } else { Up }
+    };
+    let mut i = 0usize;
+    while i < voice.len() {
+        let b = &voice[i];
+        let nominal = b.nominal_quarters();
+        let beams = stems::beam_count(nominal);
+        if b.rest || b.notes.is_empty() || nominal >= 4.0 - 1e-9 {
+            i += 1;
+            continue;
+        }
+        if beams == 0 {
+            dirs[i] = explicit(b).unwrap_or_else(|| fallback(&[i]));
+            i += 1;
+            continue;
+        }
+        let bucket = (onsets[i] / group_q + 1e-9).floor() as i64;
+        let mut indices = Vec::new();
+        let mut j = i;
+        while j < voice.len() {
+            let bj = &voice[j];
+            let nj = bj.nominal_quarters();
+            if bj.rest || bj.notes.is_empty() || nj >= 4.0 - 1e-9 || stems::beam_count(nj) == 0 {
+                break;
+            }
+            let bj_bucket = (onsets[j] / group_q + 1e-9).floor() as i64;
+            if bj_bucket != bucket { break; }
+            indices.push(j);
+            j += 1;
+        }
+        let file_dir = (i..j).find_map(|k| explicit(&voice[k]));
+        let dir = file_dir.unwrap_or_else(|| fallback(&indices));
+        for k in i..j {
+            dirs[k] = dir;
+        }
+        i = j.max(i + 1);
+    }
+    dirs
 }
 
 fn parse_time(text: &str) -> Option<(u8, u8)> {
@@ -1771,15 +2388,256 @@ fn parse_time(text: &str) -> Option<(u8, u8)> {
     }
 }
 
-fn fret_text(n: &NoteModel) -> String {
-    let base = match n.fret {
-        Some(f) => f.to_string(),
-        None => "0".to_string(),
+/// Horizontal ink extents of one notated beat relative to its anchor, in staff
+/// spaces. Left includes accidentals reaching into the preceding gap; right
+/// includes dots, stems and (for unbeamed notes) the real SMuFL flag width.
+fn notation_beat_extents(
+    beat: &BeatModel,
+    clef: &str,
+    tuning: &[i32],
+    transposition: i32,
+    drum: bool,
+    key_alters: i64,
+    direction: stems::StemDirection,
+    beamed: bool,
+) -> (f64, f64) {
+    let nominal = beat.nominal_quarters();
+    if beat.rest || beat.notes.is_empty() {
+        let code = glyphs::rest_for_quarters(nominal, beat.dots);
+        let half = glyphs::glyph(code).advance * 0.5;
+        let left = half;
+        let mut right = half;
+        if beat.dots > 0 {
+            right = right.max(1.4 + (beat.dots.max(1) - 1) as f64 * 0.6 + 0.2);
+        }
+        return (left, right);
+    }
+    let base_head = glyphs::notehead_for_quarters(nominal, beat.dots);
+    let mut left = 0.0_f64;
+    let mut right = 0.0_f64;
+    let mut max_half = 0.0_f64;
+    for n in &beat.notes {
+        let head_adv = glyphs::glyph(if n.dead { GlyphCode::NoteX } else { base_head }).advance;
+        let half = head_adv * 0.5;
+        max_half = max_half.max(half);
+        let mut nl = half;
+        let mut nr = half;
+        if !n.dead && !drum && !n.tie_destination {
+            let sp = notation_spelling(n, clef, tuning, transposition, false, key_alters, drum);
+            let key_default = key_signature_alter(key_alters, sp.step);
+            if sp.step >= 0 && sp.alter != key_default {
+                let acc = match sp.alter {
+                    a if a > 0 => GlyphCode::Sharp,
+                    a if a < 0 => GlyphCode::Flat,
+                    _ => GlyphCode::Natural,
+                };
+                nl = nl.max(half + 0.22 + glyphs::glyph(acc).advance);
+            }
+        }
+        if beat.dots > 0 {
+            nr = nr.max(half + 0.42 + (beat.dots.max(1) - 1) as f64 * 0.42 + 0.20);
+        }
+        if n.bend.is_some() {
+            // Bend arrows and bend labels extend a little beyond the note.
+            nr = nr.max(1.9);
+        }
+        left = left.max(nl);
+        right = right.max(nr);
+    }
+    let beams = stems::beam_count(nominal);
+    if nominal < 4.0 - 1e-9 {
+        let stem_reach = max_half + 0.03;
+        match direction {
+            stems::StemDirection::Up => right = right.max(stem_reach),
+            stems::StemDirection::Down => left = left.max(stem_reach),
+        }
+        if !beamed && beams > 0 {
+            if let Some(code) = glyphs::flag_for(beams, direction.sign() < 0.0) {
+                let adv = glyphs::glyph(code).advance;
+                let stem_x = if direction.sign() > 0.0 { stem_reach } else { -stem_reach };
+                right = right.max(stem_x + adv);
+            }
+        }
+    }
+    (left, right)
+}
+
+fn notation_has_beam_neighbor(
+    voice: &[BeatModel],
+    onsets: &[f64],
+    i: usize,
+    group_q: f64,
+) -> bool {
+    let b = &voice[i];
+    let nominal = b.nominal_quarters();
+    if b.rest || b.notes.is_empty() || nominal >= 4.0 - 1e-9 || stems::beam_count(nominal) == 0 {
+        return false;
+    }
+    let bucket = |on: f64| (on / group_q + 1e-9).floor() as i64;
+    let target = bucket(onsets[i]);
+    let good = |j: usize| -> bool {
+        let bj = &voice[j];
+        let nj = bj.nominal_quarters();
+        !bj.rest
+            && !bj.notes.is_empty()
+            && nj < 4.0 - 1e-9
+            && stems::beam_count(nj) > 0
+            && bucket(onsets[j]) == target
     };
+    (i > 0 && good(i - 1)) || (i + 1 < voice.len() && good(i + 1))
+}
+
+/// Air required by one bar of notation: its first-beat left ink overhang and
+/// the minimum width of every rhythmic slot. Slots are computed from the actual
+/// engraved glyphs, so a short 32nd/rest cannot collapse into a neighbour.
+fn notation_bar_metrics(
+    voice: &[BeatModel],
+    time: Option<&str>,
+    clef: &str,
+    tuning: &[i32],
+    transposition: i32,
+    drum: bool,
+    key_alters: i64,
+    space: f64,
+    opts: &RenderOptions,
+) -> NotationBarMetrics {
+    if voice.is_empty() {
+        return NotationBarMetrics::default();
+    }
+    let dirs = notation_stem_directions(voice, time, tuning, transposition, clef, drum, key_alters, space, opts);
+    let group_q = beam_group_quarters(time);
+    let mut onsets = Vec::with_capacity(voice.len());
+    let mut onset = Rat::ZERO;
+    for b in voice {
+        onsets.push(onset.to_f64());
+        onset = onset.add(b.duration);
+    }
+    let mut extents = Vec::with_capacity(voice.len());
+    for (i, b) in voice.iter().enumerate() {
+        let beamed = notation_has_beam_neighbor(voice, &onsets, i, group_q);
+        extents.push(notation_beat_extents(b, clef, tuning, transposition, drum, key_alters, dirs[i], beamed));
+    }
+    let mut slots_mm = Vec::with_capacity(voice.len());
+    for i in 0..voice.len() {
+        let width_spaces = if i + 1 < voice.len() {
+            extents[i].1 + extents[i + 1].0 + NOTATION_BEAT_GAP
+        } else {
+            extents[i].1 + NOTATION_END_GAP
+        };
+        slots_mm.push(width_spaces.max(0.8) * space);
+    }
+    NotationBarMetrics {
+        first_left_spaces: extents[0].0,
+        slots_mm,
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct NotationBarMetrics {
+    first_left_spaces: f64,
+    slots_mm: Vec<f64>,
+}
+
+/// Standard-notation line breaker. GP8's stored systems come from TAB widths
+/// and can cram 17 dense bars onto one line; notation is broken at A4 width
+/// using each bar's real ink requirements instead. Bars stay in order and the
+/// vertical pagination below assigns the resulting systems to pages.
+fn notation_system_slices(
+    layout: &Score,
+    model: &ScoreModel,
+    style: &PageStyle,
+    opts: &RenderOptions,
+    space: f64,
+    n_bars: usize,
+    tuning: &[i32],
+    transposition: i32,
+    drum: bool,
+    slot: usize,
+) -> Vec<(usize, usize)> {
+    let mut slices: Vec<(usize, usize)> = Vec::new();
+    let body_w = style.body_width_mm();
+    let anchor_plus_offset = style.begin_bar_line_anchor_mm + style.first_beat_offset_mm;
+    let right_margin = style.right_margin_mm;
+    // Mirrors style.header_table growth in the drawing pass (system starts only).
+    let mut header_bases: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    let mut cur_start: Option<usize> = None;
+    let mut cur_fixed = 0.0_f64;
+    let mut cur_max_content = 0.0_f64;
+    let mut cur_len = 0usize;
+    for mb in 0..n_bars {
+        let bar_model = model.bar_of(mb, slot);
+        let voice = bar_model.and_then(|b| b.voices.get(opts.voice));
+        let master = model.master_bars.get(mb);
+        let time = master.and_then(|m| m.time.as_deref());
+        let key = master.map(|m| m.accidentals).unwrap_or(0);
+        let clef = bar_model
+            .and_then(|b| b.clef.clone())
+            .or_else(|| gp_layout::calibrate::bar_header_at(layout, mb, false, slot).clef)
+            .unwrap_or_else(|| "G2".to_string());
+        let metrics = voice
+            .map(|v| notation_bar_metrics(v, time, &clef, tuning, transposition, drum, key, space, opts))
+            .unwrap_or_default();
+        let min_content: f64 = metrics.slots_mm.iter().sum();
+        let end_extra = if mb + 1 == n_bars { style.end_barline_extra_mm } else { 0.0 };
+        let cont_fixed = anchor_plus_offset + right_margin + end_extra;
+        let fits = cur_len > 0
+            && cur_fixed + cont_fixed + (cur_len + 1) as f64 * cur_max_content.max(min_content)
+                <= body_w + 1e-6;
+        if fits {
+            cur_fixed += cont_fixed;
+            cur_max_content = cur_max_content.max(min_content);
+            cur_len += 1;
+            continue;
+        }
+        if cur_len > 0 {
+            slices.push((cur_start.unwrap_or(0), cur_len));
+        }
+        // This bar opens a system: work out its engraved header including the
+        // first note's left ink (accidentals) and keep the largest width seen
+        // for the same clef/key/time combination, exactly as the drawing pass.
+        let raw_base = notation_header_base_raw(
+            Some(&clef),
+            key,
+            time,
+            space,
+            metrics.first_left_spaces,
+        )
+        .max(style.system_header_mm);
+        let header_key = format!("{}|{}|{}", clef, key, time.unwrap_or("-"));
+        let base = header_bases.get(&header_key).copied().unwrap_or(style.system_header_mm).max(raw_base);
+        header_bases.insert(header_key, base);
+        let score_extra = if mb == 0 { style.score_start_extra_mm } else { 0.0 };
+        cur_start = Some(mb);
+        cur_fixed = anchor_plus_offset + right_margin + end_extra + base + score_extra;
+        cur_max_content = min_content;
+        cur_len = 1;
+    }
+    if cur_len > 0 {
+        slices.push((cur_start.unwrap_or(0), cur_len));
+    }
+    if slices.is_empty() {
+        slices.push((0, n_bars.max(1)));
+    }
+    slices
+}
+
+fn fret_text(n: &NoteModel) -> String {
+    // Dead notes are unpitched "x" hits. Ghost notes keep their real fret and
+    // are wrapped in parentheses (Guitar Pro's TAB convention). An absent fret
+    // is unknown pitch, never an open string: display "?" instead of "0".
+    if n.dead {
+        return "x".to_string();
+    }
+    let Some(fret) = n.fret else {
+        return if n.ghost { "(?)".to_string() } else { "?".to_string() };
+    };
+    if n.ghost {
+        return format!("({fret})");
+    }
     if n.tie_destination {
-        format!("({base})")
+        format!("({fret})")
     } else {
-        base
+        fret.to_string()
     }
 }
 
@@ -1817,6 +2675,174 @@ pub fn resolve_staff(layout: &Score, model: &ScoreModel, opts: &RenderOptions) -
                     space_mm: opts.notation_spacing_mm,
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notation_spelling_resolves_written_pitch_and_dead_notes() {
+        let tuning = [40, 45, 50, 55, 59, 64];
+        let mut n = NoteModel::default();
+        // Sounding low E, written an octave higher (guitar convention).
+        n.string = 0;
+        n.fret = Some(0);
+        let sp = notation_spelling(&n, "G2", &tuning, -12, false, 0, false);
+        assert_eq!((sp.step, sp.octave, sp.alter), (2, 3, 0));
+        assert_eq!(sp.staff_index, -7.0, "written E3 on a treble staff");
+        // A genuine open string is still fret 0 / a real pitch.
+        assert_eq!(fret_text(&n), "0");
+        // The same note in bass clef sits relative to G2 (bottom line = 18).
+        let bass = notation_spelling(&n, "F4", &tuning, -12, false, 0, false);
+        assert_eq!(bass.staff_index, 23.0 - 18.0);
+        // Dead notes are unpitched: middle line, x in TAB, never "0".
+        let mut dead = NoteModel::default();
+        dead.string = 0;
+        dead.dead = true;
+        let d = notation_spelling(&dead, "G2", &tuning, -12, true, 0, false);
+        assert_eq!(d.staff_index, 4.0);
+        assert_eq!(fret_text(&dead), "x");
+        // A missing fret is unknown, not an open string.
+        let mut missing = NoteModel::default();
+        missing.string = 0;
+        assert_eq!(fret_text(&missing), "?");
+        missing.ghost = true;
+        assert_eq!(fret_text(&missing), "(?)");
+        let mut ghost = NoteModel::default();
+        ghost.string = 2;
+        ghost.fret = Some(7);
+        ghost.ghost = true;
+        assert_eq!(fret_text(&ghost), "(7)");
+        // D3 open + fret 7 = sounding A3, written A4 = staff step 3 (second space).
+        assert_eq!(notation_spelling(&ghost, "G2", &tuning, -12, false, 0, false).staff_index,
+                   3.0, "ghost keeps the real written pitch");
+    }
+
+    #[test]
+    fn key_signatures_alter_correct_steps_and_place_by_clef() {
+        assert_eq!(key_signature_alter(2, 3), 1); // F# in D major
+        assert_eq!(key_signature_alter(2, 0), 1); // C# in D major
+        assert_eq!(key_signature_alter(2, 4), 0); // G natural
+        assert_eq!(key_signature_alter(-2, 6), -1); // Bb in Bb major
+        assert_eq!(key_signature_alter(-2, 2), -1); // Eb in Bb major
+        assert_eq!(key_signature_alter(-2, 3), 0); // F natural
+        assert_eq!(key_signature_alter(0, 3), 0);
+        assert_eq!(key_positions_for("G2", 2), vec![8.0, 5.0]);
+        assert_eq!(key_positions_for("G2", -2), vec![4.0, 7.0]);
+        assert_eq!(key_positions_for("F4", 2), vec![6.0, 3.0]);
+        assert_eq!(key_positions_for("F4", -2), vec![2.0, 5.0]);
+    }
+
+    #[test]
+    fn clefs_register_on_their_standard_staff_lines() {
+        assert_eq!(clef_details("G2"), (GlyphCode::TrebleClef, 2.0));
+        assert_eq!(clef_details("F4"), (GlyphCode::BassClef, 6.0));
+        assert_eq!(clef_details("C3"), (GlyphCode::AltoClef, 4.0));
+        assert_eq!(clef_details("C4"), (GlyphCode::AltoClef, 6.0));
+        assert_eq!(clef_bottom_diatonic("G2"), 30.0);
+        assert_eq!(clef_bottom_diatonic("F4"), 18.0);
+    }
+
+    #[test]
+    fn bravura_glyphs_are_filled_outlines_with_expected_smufl_codes() {
+        for code in [
+            GlyphCode::TrebleClef, GlyphCode::BassClef, GlyphCode::AltoClef,
+            GlyphCode::Sharp, GlyphCode::Flat, GlyphCode::Natural, GlyphCode::AugDot,
+            GlyphCode::RestWhole, GlyphCode::RestQuarter, GlyphCode::Rest8th,
+            GlyphCode::NoteWhole, GlyphCode::NoteHalf, GlyphCode::NoteBlack, GlyphCode::NoteX,
+            GlyphCode::Flag8Up, GlyphCode::Flag16Down,
+        ] {
+            let g = glyphs::glyph(code);
+            assert!(matches!(g.shape, crate::glyphs::GlyphShape::FilledPath(p) if p.len() > 20), "real outline for {code:?}");
+            assert!(g.advance > 0.3, "positive advance for {code:?}");
+        }
+        assert_eq!(glyphs::glyph(GlyphCode::TrebleClef).code.code(), 0xE050);
+        assert_eq!(glyphs::glyph(GlyphCode::NoteX).code.code(), 0xE0A9);
+        assert_eq!(glyphs::flag_for(1, false), Some(GlyphCode::Flag8Up));
+        assert_eq!(glyphs::flag_for(2, true), Some(GlyphCode::Flag16Down));
+        assert_eq!(glyphs::notehead_for_quarters(0.5, 0), GlyphCode::NoteBlack);
+        assert_eq!(glyphs::notehead_for_quarters(2.0, 0), GlyphCode::NoteHalf);
+        assert_eq!(glyphs::rest_for_quarters(0.25, 0), GlyphCode::Rest16th);
+    }
+
+    #[test]
+    fn engraved_slots_keep_dense_rests_and_short_notes_apart() {
+        let space = 1.5;
+        let opts = RenderOptions::default();
+        let tuning = [40, 45, 50, 55, 59, 64];
+        let mut rest_half = BeatModel::default();
+        rest_half.rest = true;
+        rest_half.duration = Rat::new(2, 1);
+        let mut rest_eighth = BeatModel::default();
+        rest_eighth.rest = true;
+        rest_eighth.duration = Rat::new(1, 2);
+        let mut note = BeatModel::default();
+        note.duration = Rat::new(1, 2);
+        let mut n = NoteModel::default();
+        n.string = 2;
+        n.fret = Some(5);
+        note.notes = vec![n];
+        let voice = vec![rest_half, note.clone(), rest_eighth.clone(), note, rest_eighth];
+        let metrics = notation_bar_metrics(
+            &voice, Some("4/4"), "G2", &tuning, -12, false, 0, space, &opts,
+        );
+        assert_eq!(metrics.slots_mm.len(), 5);
+        // Each of the first four slots includes the next symbol's left ink and
+        // a mandatory clear gap; the rhythmic short note cannot collapse.
+        for w in &metrics.slots_mm[..4] {
+            assert!(*w >= 1.8 * space, "slot too narrow: {w:.2} mm");
+        }
+        assert!(metrics.slots_mm[4] >= 1.0 * space);
+        assert!(metrics.slots_mm.iter().sum::<f64>() > 10.0,
+            "dense bar needs real width, got {:.2} mm", metrics.slots_mm.iter().sum::<f64>());
+    }
+
+    #[test]
+    fn system_header_clearance_counts_a_first_beat_accidental() {
+        let space = 1.5;
+        let opts = RenderOptions::default();
+        let tuning = [40, 45, 50, 55, 59, 64];
+        let make_voice = |alter: i32| -> Vec<BeatModel> {
+            let mut n = NoteModel::default();
+            n.written = Some((3, 4, alter)); // F4 natural or F#4
+            let mut b = BeatModel::default();
+            b.duration = Rat::new(1, 1);
+            b.notes = vec![n];
+            vec![b]
+        };
+        let m_nat = notation_bar_metrics(&make_voice(0), Some("4/4"), "G2", &tuning, -12, false, 0, space, &opts);
+        let m_sharp = notation_bar_metrics(&make_voice(1), Some("4/4"), "G2", &tuning, -12, false, 0, space, &opts);
+        assert!(m_sharp.first_left_spaces > m_nat.first_left_spaces + 1.2);
+        let base_nat = notation_header_base_raw(Some("G2"), 0, Some("4/4"), space, m_nat.first_left_spaces);
+        let base_sharp = notation_header_base_raw(Some("G2"), 0, Some("4/4"), space, m_sharp.first_left_spaces);
+        assert!(base_sharp - base_nat > 1.5,
+            "header must reserve the accidental's left overhang ({base_sharp:.2} vs {base_nat:.2})");
+    }
+
+    #[test]
+    fn real_lead_fixture_bar_two_gets_readable_spacing_on_natural_a4() {
+        let path = std::path::Path::new(r"E:/re-guitarpro/samples/言って.gpx");
+        if !path.exists() {
+            return;
+        }
+        let opts = RenderOptions {
+            staff: StaffChoice::Notation,
+            track: 0,
+            stretch: 1.0,
+            ..RenderOptions::default()
+        };
+        let (page, _) = crate::render(path, &opts).expect("render lead notation");
+        assert!((page.width_mm - 210.0).abs() < 0.01, "A4 width, not stretched TAB paper");
+        let sys = page.systems.iter().find(|s| s.bars.iter().any(|b| b.mb == 1)).expect("bar 2");
+        assert!(sys.bars.len() <= 15, "dense bars must not be crammed 17 per line");
+        let bar2 = sys.bars.iter().find(|b| b.mb == 1).unwrap();
+        assert_eq!(bar2.marks.len(), 5, "half rest + two eighth notes/rests");
+        for pair in bar2.marks.windows(2) {
+            let gap = pair[1].x_mm - pair[0].x_mm;
+            assert!(gap >= 2.2, "bar 2 slot spacing collapsed to {gap:.2} mm");
         }
     }
 }

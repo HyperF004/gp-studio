@@ -8,7 +8,7 @@
 //!
 //! This is a **silent** transport: it produces the times at which the playhead
 //! must be at a given x, which is all a follow-along practice view needs. It is
-//! not an audio engine — no samples, no mixing, and no RSE (third-party IP).
+//! not an audio engine — no samples, no mixing and no audio device code.
 //! Nothing here needs Guitar Pro at runtime.
 //!
 //! ## What is `[观测]` and what is `[推断]`

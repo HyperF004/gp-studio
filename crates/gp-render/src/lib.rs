@@ -12,6 +12,7 @@
 //! Units are millimetres, origin = page top-left. See crate::layout for the
 //! coordinate contract and analysis/notes/gp-render-impl.md for the evidence.
 
+mod bravura;
 pub mod glyphs;
 pub mod layout;
 pub mod model;
