@@ -668,7 +668,15 @@ pub fn render_page(
             let mut marks: Vec<BeatMark> = Vec::new();
             let mut spans: Vec<StemSpan> = Vec::new();
             if let Some(bar) = bar_model {
-                if let Some(voice) = bar.voices.get(opts.voice) {
+                let simile = bar.simile.as_deref().map(str::trim).filter(|kind| {
+                    matches!(*kind, "Simple" | "FirstOfDouble" | "SecondOfDouble")
+                });
+                if let Some(kind) = simile {
+                    // These bars intentionally carry no voices: they are the
+                    // one/two-bar repeat shorthand. Keep their music for
+                    // playback (ScoreModel::performed_bar) and engrave the mark.
+                    draw_simile_mark(&mut items, bx, b.width_mm, line_ys[line_ys.len() / 2], space, mb, kind);
+                } else if let Some(voice) = bar.voices.get(opts.voice) {
                     let bar_clef = bar
                         .clef
                         .clone()
@@ -1118,6 +1126,62 @@ fn draw_palm_mute(items: &mut Vec<Item>, beat: &BeatModel, mb: usize, beat_index
     }
 }
 
+/// Engrave a simile (measure-repeat) mark in the middle of a bar.
+/// Simple is the familiar percent-like one-bar repeat; SecondOfDouble closes a
+/// two-bar pattern and gets the double-slash variant. FirstOfDouble contributes
+/// the first music bar of that pair and follows Guitar Pro in drawing no mark.
+fn draw_simile_mark(
+    items: &mut Vec<Item>,
+    bar_x: f64,
+    bar_w: f64,
+    y: f64,
+    space: f64,
+    mb: usize,
+    kind: &str,
+) {
+    if kind == "FirstOfDouble" {
+        return;
+    }
+    let cx = bar_x + bar_w * 0.5;
+    let half = space * 0.62;
+    let data = vec![("mb", mb.to_string()), ("kind", kind.to_string())];
+    if kind == "SecondOfDouble" {
+        // Two-bar repeat: two parallel diagonals between the two dots.
+        for dx in [-0.22 * space, 0.22 * space] {
+            items.push(Item::Line {
+                x1: cx - half + dx,
+                y1: y + half,
+                x2: cx + half + dx - 0.16 * space,
+                y2: y - half,
+                width_mm: space * 0.13,
+                class: "simile-slash",
+                data: data.clone(),
+            });
+        }
+    } else {
+        items.push(Item::Line {
+            x1: cx - half,
+            y1: y + half,
+            x2: cx + half,
+            y2: y - half,
+            width_mm: space * 0.16,
+            class: "simile-slash",
+            data: data.clone(),
+        });
+    }
+    for (dx, dy) in [(-half * 0.78, -half * 0.46), (half * 0.78, half * 0.46)] {
+        items.push(Item::Ellipse {
+            cx: cx + dx,
+            cy: y + dy,
+            rx: space * 0.13,
+            ry: space * 0.13,
+            filled: true,
+            class: "simile-dot",
+            data: data.clone(),
+        });
+    }
+}
+
 fn draw_beat(
     items: &mut Vec<Item>,
     anchors: &mut Vec<NoteAnchor>,
@@ -1203,6 +1267,92 @@ fn draw_beat(
 
     if beat.notes.iter().any(|n| n.palm_muted) {
         draw_palm_mute(items, beat, mb, beat_index, x, x_end, line_ys, space);
+    }
+
+    // Rhythmic slash notation: GP keeps the sounding chord/notes on the beat,
+    // but engraves one slash instead of the fret numbers (TAB) or noteheads.
+    // Keep stems, beams, dots and our pitch anchors; only the head changes.
+    // A tied continuation follows the reference viewer and falls through to a
+    // normal note so the tie remains readable.
+    if beat.slashed && !beat.notes.iter().any(|n| n.tie_destination) {
+        let slash_x = if staff.tab { (x + x_end) * 0.5 } else { x };
+        let slash_y = line_ys[line_ys.len() / 2];
+        let data = vec![
+            ("system", system.to_string()),
+            ("mb", mb.to_string()),
+            ("beat", beat_index.to_string()),
+        ];
+        items.push(Item::Polyline {
+            points: vec![
+                (slash_x - 0.38 * space, slash_y + 0.58 * space),
+                (slash_x + 0.38 * space, slash_y - 0.58 * space),
+            ],
+            width_mm: space * 0.18,
+            class: "slash-notehead",
+            data: data.clone(),
+        });
+        // Playback/pitch tracking still sees every real note behind the slash.
+        for n in &beat.notes {
+            anchors.push(NoteAnchor {
+                mb,
+                system,
+                beat: beat_index,
+                x_mm: slash_x,
+                y_mm: slash_y,
+                string: n.string,
+                fret: n.fret,
+                midi: n.midi,
+                tie_destination: n.tie_destination,
+                is_rest: false,
+            });
+        }
+        for d in 0..beat.dots.max(0) {
+            items.push(Item::Glyph {
+                code: GlyphCode::AugDot,
+                x: slash_x + space * (0.72 + d as f64 * 0.56),
+                y: slash_y,
+                space_mm: space,
+                rotate_deg: 0.0,
+                class: "dot",
+                data: data.clone(),
+            });
+        }
+        let mut stem_span = None;
+        if nominal < 4.0 - 1e-9 {
+            let (stem_x, start_y, end_y, direction) = if staff.tab {
+                let bottom = line_ys.last().copied().unwrap_or(slash_y);
+                let baseline = bottom + 2.5 * space;
+                (slash_x, slash_y + 0.46 * space, baseline, stems::StemDirection::Down)
+            } else {
+                let direction = notation_dir.unwrap_or(stems::StemDirection::Down);
+                match direction {
+                    stems::StemDirection::Up => {
+                        (slash_x + 0.46 * space, slash_y + 0.52 * space, slash_y - 3.5 * space, direction)
+                    }
+                    stems::StemDirection::Down => {
+                        (slash_x - 0.46 * space, slash_y - 0.52 * space, slash_y + 3.5 * space, direction)
+                    }
+                }
+            };
+            items.push(Item::Line {
+                x1: stem_x,
+                y1: start_y,
+                x2: stem_x,
+                y2: end_y,
+                width_mm: opts.stems.stroke_spaces * space,
+                class: "stem",
+                data: data.clone(),
+            });
+            stem_span = Some(StemSpan {
+                beat: beat_index,
+                x: stem_x,
+                y_end: end_y,
+                direction,
+                beams: stems::beam_count(nominal),
+                onset: dur_onset,
+            });
+        }
+        return stem_span;
     }
 
     // The first note of a beat decides the stem direction (GP8 stores it per beat).
@@ -1926,57 +2076,98 @@ fn draw_beams(
         } else {
             direction.sign()
         };
-        for k in 0..level {
-            // Horizontal beams (beam_slope_max = 0), so every stem end shares a
-            // y; extra beams stack toward the notehead the way flags do.
-            // Notated staff: extra beams go toward the noteheads (engraving
-            // rule). Tablature: they stack away from the staff, which is what
-            // every tab engine draws and what reads as a rhythm block.
-            let y = beam_y + stack_sign * k as f64 * style.beam_gap_spaces * space;
-            let thickness = if stack_away {
-                style.stroke_spaces * space * 3.0
-            } else {
-                0.5 * space
-            };
-            items.push(Item::Rect {
-                x: x1,
-                y: y - thickness * 0.5,
-                w: (x2 - x1).max(style.stroke_spaces * space),
-                h: thickness,
-                class: "beam",
-                data: vec![
-                    ("mb", mb.to_string()),
-                    ("beat", spans[i].beat.to_string()),
-                    ("level", k.to_string()),
-                ],
-            });
-        }
-        // Close the beam stack at both ends. Stems stop at the *first* beam, so
-        // without a cap the lower beams of a 16th/32nd group end in mid-air; an
-        // engraver draws the outer stems through the whole stack.
-        let stack_end = beam_y
-            + stack_sign * (level.saturating_sub(1)) as f64 * style.beam_gap_spaces * space;
-        let cap_thickness = if stack_away {
+        // Horizontal beams (beam_slope_max = 0), so every stem end shares a
+        // y; extra beams stack toward the notehead the way flags do.
+        // Notated staff: extra beams go toward the noteheads (engraving rule).
+        // Tablature: they stack away from the staff, which is what every tab
+        // engine draws and what reads as a rhythm block.
+        let beam_gap = style.beam_gap_spaces * space;
+        let thickness = if stack_away {
             style.stroke_spaces * space * 3.0
         } else {
             0.5 * space
         };
-        let top = stack_end.min(beam_y) - cap_thickness * 0.5;
-        let bottom = stack_end.max(beam_y) + cap_thickness * 0.5;
-        for (side, x) in [("left", x1), ("right", x2)] {
+        let beam_y_at = |k: usize| beam_y + stack_sign * k as f64 * beam_gap;
+        let count = j - i + 1;
+        for k in 0..level {
+            // Each beam level is owned only by the notes whose value needs it.
+            // In 16th–8th–16th the secondary level exists on the first and last
+            // notes only: they get inward-pointing partial beams ("stubs"), not
+            // a second beam across the whole group. Spanning the full group was
+            // what made this syncopation read as three equal short notes.
+            let mut rel = 0usize;
+            while rel < count {
+                while rel < count && spans[i + rel].beams <= k {
+                    rel += 1;
+                }
+                if rel >= count {
+                    break;
+                }
+                let mut end = rel;
+                while end + 1 < count && spans[i + end + 1].beams > k {
+                    end += 1;
+                }
+                let left = spans[i + rel].x;
+                let right = spans[i + end].x;
+                let (rx, rw, partial) = if end > rel {
+                    (left.min(right), (right - left).abs(), false)
+                } else {
+                    // A lone secondary beam attaches to its stem and points
+                    // toward the rest of the beamed group.
+                    let abs_idx = i + rel;
+                    let toward_right = abs_idx < j;
+                    let neighbor_x = if toward_right { spans[abs_idx + 1].x } else { spans[abs_idx - 1].x };
+                    let distance = (neighbor_x - left).abs();
+                    let length = (distance * 0.48).clamp(0.48 * space, 0.95 * space).min(distance * 0.9);
+                    if toward_right { (left, length, true) } else { (left - length, length, true) }
+                };
+                let y = beam_y_at(k);
+                let mut data = vec![
+                    ("mb", mb.to_string()),
+                    ("beat", spans[i + rel].beat.to_string()),
+                    ("level", k.to_string()),
+                ];
+                if partial {
+                    data.push(("partial", "true".into()));
+                }
+                items.push(Item::Rect {
+                    x: rx,
+                    y: y - thickness * 0.5,
+                    w: rw.max(style.stroke_spaces * space),
+                    h: thickness,
+                    class: "beam",
+                    data,
+                });
+                rel = end + 1;
+            }
+        }
+        // Stems stop at the primary beam. Extend every stem whose own note has
+        // more beams through its deepest stack level; this closes the stack at
+        // the ends and reaches secondary/tertiary beams on interior notes too.
+        for abs_idx in i..=j {
+            let span = &spans[abs_idx];
+            let depth = span.beams.saturating_sub(1);
+            if depth == 0 {
+                continue;
+            }
+            let stack_end = beam_y_at(depth);
+            let top = stack_end.min(beam_y) - thickness * 0.5;
+            let bottom = stack_end.max(beam_y) + thickness * 0.5;
+            let side = if abs_idx == i { "left" } else if abs_idx == j { "right" } else { "inner" };
             items.push(Item::Rect {
-                x: x - style.stroke_spaces * space * 0.5,
+                x: span.x - style.stroke_spaces * space * 0.5,
                 y: top,
                 w: style.stroke_spaces * space,
                 h: bottom - top,
                 class: "beam-end",
                 data: vec![
                     ("mb", mb.to_string()),
-                    ("beat", spans[i].beat.to_string()),
+                    ("beat", span.beat.to_string()),
                     ("side", side.to_string()),
                 ],
             });
         }
+        let _ = (x1, x2);
         i = j + 1;
     }
 }
@@ -2844,5 +3035,75 @@ mod tests {
             let gap = pair[1].x_mm - pair[0].x_mm;
             assert!(gap >= 2.2, "bar 2 slot spacing collapsed to {gap:.2} mm");
         }
+    }
+
+    #[test]
+    fn real_simile_bars_are_engraved_as_repeat_shorthand_not_blank() {
+        let path = std::path::Path::new(r"F:/guitar tab/Hana to Mizuame,Saishuu Densha.gp");
+        if !path.exists() { return; }
+        let opts = RenderOptions { staff: StaffChoice::Tab, track: 3, all_pages: true, ..RenderOptions::default() };
+        let (page, _) = crate::render(path, &opts).expect("render Guitar3 TAB");
+        let mut marked = Vec::new();
+        for item in &page.items {
+            if let Item::Line { class, data, .. } = item {
+                if *class == "simile-slash" {
+                    if let Some(mb) = data.iter().find(|(k, _)| *k == "mb").and_then(|(_, v)| v.parse::<usize>().ok()) {
+                        marked.push(mb);
+                    }
+                }
+            }
+        }
+        assert!(marked.contains(&81) && marked.contains(&82), "bars 82 and 83 are Simple similes, marked={marked:?}");
+        let rests_inside_simile = page.items.iter().any(|item| matches!(item,
+            Item::Glyph { code, class: "rest", data, .. }
+            if matches!(code, GlyphCode::RestWhole | GlyphCode::RestHalf | GlyphCode::RestQuarter)
+                && data.iter().any(|(k, v)| *k == "mb" && v == "81")));
+        assert!(!rests_inside_simile, "a simile bar must show its repeat mark, not a rest");
+    }
+
+    #[test]
+    fn real_slashed_chords_are_drawn_as_rhythm_slashes_not_fret_numbers() {
+        let path = std::path::Path::new(r"F:/guitar tab/Guitar Pro File/転がる岩、君に朝が降る.gp");
+        if !path.exists() { return; }
+        let opts = RenderOptions { staff: StaffChoice::Tab, track: 2, all_pages: true, ..RenderOptions::default() };
+        let (page, _) = crate::render(path, &opts).expect("render guitar 2 TAB");
+        let slashes = page.items.iter().filter(|item| matches!(item,
+            Item::Polyline { class: "slash-notehead", data, .. }
+            if data.iter().any(|(k, v)| *k == "mb" && v == "40"))).count();
+        assert_eq!(slashes, 8, "bar 41 is eight rhythm slashes over eight sounding chords");
+        let bar41_frets = page.items.iter().filter(|item| matches!(item,
+            Item::Text { class: "fret", data, .. }
+            if data.iter().any(|(k, v)| *k == "mb" && v == "40"))).count();
+        assert_eq!(bar41_frets, 0, "slash notation omits the redundant fret numbers");
+    }
+
+    #[test]
+    fn syncopated_sixteenth_eighth_sixteenth_gets_inward_partial_beams() {
+        let span = |beat: usize, x: f64, beams: usize, onset: f64| StemSpan {
+            beat, x, y_end: 20.0, direction: stems::StemDirection::Down, beams, onset,
+        };
+        // One quarter-note group: 16th (2 beams), 8th (1 beam), 16th (2 beams).
+        let spans = [span(0, 10.0, 2, 0.0), span(1, 22.0, 1, 0.25), span(2, 34.0, 2, 0.5)];
+        let mut items = Vec::new();
+        draw_beams(&mut items, &spans, 1.0, 1.5, 7, &RenderOptions::default(), true);
+        let beams: Vec<(usize, bool, f64, f64)> = items.iter().filter_map(|item| {
+            let Item::Rect { class: "beam", x, w, data, .. } = item else { return None };
+            let level = data.iter().find(|(k, _)| *k == "level")?.1.parse().ok()?;
+            let partial = data.iter().any(|(k, v)| *k == "partial" && v == "true");
+            Some((level, partial, *x, *w))
+        }).collect();
+        let primary: Vec<_> = beams.iter().filter(|b| b.0 == 0).collect();
+        assert_eq!(primary.len(), 1, "one primary beam joins all three stems");
+        assert!(!primary[0].1 && (primary[0].3 - 24.0).abs() < 1e-6, "primary spans the whole group");
+        let secondary: Vec<_> = beams.iter().filter(|b| b.0 == 1).collect();
+        assert_eq!(secondary.len(), 2, "secondary level belongs only to the two 16ths");
+        assert!(secondary.iter().all(|b| b.1), "lone secondary segments are partial beams");
+        assert!(secondary.iter().all(|b| b.3 < 12.0), "they are short stubs, not another full-group beam");
+        let left = secondary.iter().min_by(|a, b| a.2.total_cmp(&b.2)).unwrap();
+        let right = secondary.iter().max_by(|a, b| a.2.total_cmp(&b.2)).unwrap();
+        assert!((left.2 - 10.0).abs() < 1e-6 && left.2 + left.3 > 10.0, "first stub points inward (right)");
+        assert!((right.2 + right.3 - 34.0).abs() < 1e-6 && right.2 < 34.0, "last stub points inward (left)");
+        assert!(!items.iter().any(|item| matches!(item, Item::Rect { class: "beam-end", data, .. }
+            if data.iter().any(|(k, v)| *k == "beat" && v == "1"))), "middle eighth must not extend to the secondary level");
     }
 }

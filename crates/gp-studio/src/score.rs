@@ -331,9 +331,9 @@ fn build_track_audio(
         for (instance, step) in timeline.order.iter().enumerate() {
             let Some(clock) = timeline.bars.get(instance) else { continue; };
             if !(clock.bpm > 0.0) { continue; }
-            let Some(mb) = model.master_bars.get(step.mb) else { continue; };
-            let Some(bar_id) = mb.bar_ids.get(slot) else { continue; };
-            let Some(bar) = model.bars.get(bar_id) else { continue; };
+            // Simile bars carry no voices of their own; playback follows the
+            // repeated written bar (one-bar or two-bar pattern), recursively.
+            let Some(bar) = model.performed_bar(step.mb, slot) else { continue; };
             if ties.len() < bar.voices.len() {
                 ties.resize(bar.voices.len(), std::collections::HashMap::new());
             }

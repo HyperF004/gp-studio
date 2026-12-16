@@ -100,6 +100,10 @@ pub struct BeatModel {
     /// heuristic when it is present.
     pub stem_orientation: Option<String>,
     pub has_freetext: bool,
+    /// GPIF `<Slashed/>`: rhythmic slash notation. Guitar Pro still stores the
+    /// sounding notes on these beats; only the engraved noteheads are omitted.
+    /// The renderer substitutes a slash while playback uses the real notes.
+    pub slashed: bool,
     /// First beat of a continuous palm-mute run (annotated across bars).
     pub palm_mute_start: bool,
     /// Last beat of a continuous palm-mute run.
@@ -243,6 +247,7 @@ impl ScoreModel {
                             .child_text("TransposedPitchStemOrientation")
                             .map(|s| s.trim().to_string()),
                         has_freetext: b.child("FreeText").is_some(),
+                        slashed: b.child("Slashed").is_some(),
                         palm_mute_start: false,
                         palm_mute_end: false,
                     },
@@ -488,6 +493,35 @@ impl ScoreModel {
             return None;
         }
         self.bars.get(&id)
+    }
+
+    /// The bar whose music is performed at a master bar.
+    ///
+    /// Guitar Pro's simile bars are stored with empty voices and only a
+    /// `SimileMark`; they are instructions to repeat written music, not rests.
+    /// Following Guitar Pro / alphaTab semantics:
+    /// * `Simple` repeats the immediately preceding bar;
+    /// * `FirstOfDouble` and `SecondOfDouble` repeat the bar two positions
+    ///   earlier (the two halves of the repeated two-bar pattern).
+    /// A source bar can itself be a simile, so resolution is recursive. The
+    /// returned bar is the original engraved bar (used by playback); the simile
+    /// bar itself is kept unchanged so the renderer can draw the repeat sign.
+    pub fn performed_bar(&self, mb: usize, slot: usize) -> Option<&BarModel> {
+        let mut at = mb;
+        // A cycle is malformed input; bounded resolution turns it into no bar.
+        for _ in 0..=self.master_bars.len() {
+            let id = *self.master_bars.get(at)?.bar_ids.get(slot)?;
+            if id < 0 {
+                return None;
+            }
+            let bar = self.bars.get(&id)?;
+            match bar.simile.as_deref().map(str::trim) {
+                Some("Simple") => at = at.checked_sub(1)?,
+                Some("FirstOfDouble") | Some("SecondOfDouble") => at = at.checked_sub(2)?,
+                _ => return Some(bar),
+            }
+        }
+        None
     }
 }
 
@@ -991,5 +1025,77 @@ mod tests {
         assert_eq!((parsed[2].tone, parsed[2].octave), (Some(11), Some(4)), "omitted Tone + Flat = B/C-flat pitch class");
         assert_eq!((parsed[3].tone, parsed[3].octave), (Some(0), Some(6)), "unknown accidental still defaults to C");
         assert_eq!(parsed[4].tone, Some(11), "an explicit Tone is already chromatic and must not be altered again");
+    }
+
+    #[test]
+    fn slashed_beats_keep_their_sounding_notes() {
+        let xml = r#"<GPIF>
+            <Rhythms><Rhythm id="1"><NoteValue>Eighth</NoteValue></Rhythm></Rhythms>
+            <Notes><Note id="1"><Properties>
+                <Property name="String"><String>1</String></Property>
+                <Property name="Fret"><Fret>3</Fret></Property>
+            </Properties></Note></Notes>
+            <Beats>
+                <Beat id="1"><Rhythm ref="1" /><Notes>1</Notes><Slashed /></Beat>
+                <Beat id="2"><Rhythm ref="1" /><Notes>1</Notes></Beat>
+            </Beats>
+            <Voices><Voice id="1"><Beats>1 2</Beats></Voice></Voices>
+            <Bars><Bar id="1"><Clef>G2</Clef><Voices>1 -1</Voices></Bar></Bars>
+            <MasterBars><MasterBar><Bars>1</Bars></MasterBar></MasterBars>
+        </GPIF>"#;
+        let root = gp_gpif::xml::parse(xml.as_bytes()).expect("test GPIF parses");
+        let model = ScoreModel::from_dom(&root).expect("model parses");
+        let voice = &model.bars[&1].voices[0];
+        assert!(voice[0].slashed, "Slashed beat child is parsed");
+        assert!(!voice[0].rest && voice[0].notes.len() == 1, "underlying note is real, not a rest");
+        assert_eq!(voice[0].notes[0].fret, Some(3), "slash shorthand keeps the fingering for playback");
+        assert!(!voice[1].slashed);
+    }
+
+    #[test]
+    fn simile_bars_resolve_to_the_repeated_music() {
+        let normal = |tag: i32| {
+            let mut b = BarModel::default();
+            let mut beat = BeatModel::default();
+            let mut n = NoteModel::default();
+            n.fret = Some(tag);
+            beat.notes.push(n);
+            b.voices.push(vec![beat]);
+            b
+        };
+        let simile = |kind: &str| BarModel { simile: Some(kind.to_string()), ..Default::default() };
+        // 0:A 1:B 2:Simple->B 3:Simple->2->B, then 4:X0 5:X1 are new originals;
+        // 6:FirstOfDouble->4, 7:SecondOfDouble->5, repeated by 8/9.
+        let bars = vec![
+            normal(0), normal(1), simile("Simple"), simile("Simple"),
+        ];
+        let mut map = BTreeMap::new();
+        for (i, b) in bars.into_iter().enumerate() { map.insert(i as i64, b); }
+        let mut model = ScoreModel {
+            master_bars: (0..4).map(|i| MasterBarModel {
+                index: i,
+                bar_ids: vec![i as i64],
+                ..Default::default()
+            }).collect(),
+            bars: map,
+            ..Default::default()
+        };
+        let fret_at = |m: &ScoreModel, mb: usize| m.performed_bar(mb, 0).and_then(|b| b.voices[0][0].notes[0].fret);
+        assert_eq!(fret_at(&model, 0), Some(0));
+        assert_eq!(fret_at(&model, 1), Some(1));
+        assert_eq!(fret_at(&model, 2), Some(1), "Simple repeats previous bar");
+        assert_eq!(fret_at(&model, 3), Some(1), "chained Simple resolves recursively");
+        for (mb, fret) in [(4, 10), (5, 11)] {
+            model.master_bars.push(MasterBarModel { index: mb, bar_ids: vec![mb as i64], ..Default::default() });
+            model.bars.insert(mb as i64, normal(fret));
+        }
+        for (offset, kind) in ["FirstOfDouble", "SecondOfDouble", "FirstOfDouble", "SecondOfDouble"].into_iter().enumerate() {
+            let mb = 6 + offset;
+            model.master_bars.push(MasterBarModel { index: mb, bar_ids: vec![mb as i64], ..Default::default() });
+            model.bars.insert(mb as i64, BarModel { simile: Some(kind.to_string()), ..Default::default() });
+        }
+        for (offset, fret) in [10, 11, 10, 11].into_iter().enumerate() {
+            assert_eq!(fret_at(&model, 6 + offset), Some(fret), "two-bar simile alternates the two source bars, even when its source is itself a simile");
+        }
     }
 }

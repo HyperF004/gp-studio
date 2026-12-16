@@ -923,4 +923,40 @@ mod tests {
         assert_eq!(notes.len(), 370, "all Voice notes including omitted-Tone C pitches must be extracted");
         assert!(notes.iter().all(|n| !n.pitches.is_empty()));
     }
+
+    #[test]
+    fn real_simile_and_slashed_passages_keep_their_performed_notes() {
+        let ctx = egui::Context::default();
+        // Figure 1: Guitar3 bars 82/83 are Simple similes of bar 81. They have
+        // no voices in GPIF, so audio must resolve the repeated source bar.
+        let hana = std::path::Path::new(r"F:/guitar tab/Hana to Mizuame,Saishuu Densha.gp");
+        if hana.exists() {
+            let doc = crate::score::load_document(&ctx, hana, 0, 0, crate::score::StaffView::Auto).unwrap();
+            let track = &doc.tracks_audio[3];
+            let count_at = |mb: usize| {
+                doc.timeline.bars.iter().filter(|c| c.mb == mb).map(|c| {
+                    track.notes.iter().filter(|n| n.start >= c.start_sec - 1e-6 && n.start < c.start_sec + c.seconds - 1e-6).count()
+                }).sum::<usize>()
+            };
+            let source = count_at(80);
+            assert!(source > 0, "bar 81 has the written riff");
+            assert_eq!(count_at(81), source, "bar 82 (Simple) repeats bar 81 in performed audio");
+            assert_eq!(count_at(82), source, "bar 83 chains the simile and also repeats bar 81");
+        }
+        // Figure 2: Guitar2 bar 41 is entirely <Slashed/>: one repeated chord
+        // per eighth note, with the real notes still stored behind each slash.
+        let rolling = std::path::Path::new(r"F:/guitar tab/Guitar Pro File/転がる岩、君に朝が降る.gp");
+        if rolling.exists() {
+            let doc = crate::score::load_document(&ctx, rolling, 0, 0, crate::score::StaffView::Auto).unwrap();
+            let clock = doc.timeline.bars.iter().find(|c| c.mb == 40).expect("bar 41 clock");
+            let track = &doc.tracks_audio[2];
+            let bar: Vec<_> = track.notes.iter().filter(|n| n.start >= clock.start_sec - 1e-6 && n.start < clock.start_sec + clock.seconds - 1e-6).collect();
+            assert_eq!(bar.len(), 8, "eight sounding chord attacks behind eight rhythm slashes");
+            for chord in &bar {
+                let pitches: Vec<i32> = chord.pitches.iter().map(|p| p.midi).collect();
+                assert_eq!(pitches, vec![69, 74, 79], "slash shorthand keeps the real chord pitches");
+                assert!(chord.pitches.iter().all(|p| !p.dead && p.bend.is_none()));
+            }
+        }
+    }
 }
