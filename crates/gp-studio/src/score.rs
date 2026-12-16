@@ -313,7 +313,6 @@ fn build_track_audio(
 ) -> Vec<TrackAudio> {
     let mut result = Vec::with_capacity(names.len());
     for (ti, name) in names.iter().enumerate() {
-        let slot = layout.staff_slot_of_track(ti);
         let track_meta = model.tracks.get(ti);
         let tab = track_meta.map(|t| t.tab).unwrap_or(false);
         let (mut program, mut drum) = default_track_instrument(name, tab);
@@ -334,9 +333,15 @@ fn build_track_audio(
         // event's duration (across beats, bars, and unrolled repeats), so a
         // tied note really sustains until the final tied destination ends.
         let mut pitch_notes: Vec<PitchEvent> = Vec::new();
-        // One active tie map per voice index, persistent across performed bars.
-        let mut ties: Vec<std::collections::HashMap<i32, usize>> = Vec::new();
-        for (instance, step) in timeline.order.iter().enumerate() {
+        // A piano track owns several physical staves (right hand treble and
+        // left hand bass). Every one of them is part of the same instrument
+        // and plays through its mix track; collecting only the first slot
+        // would render the bass staff but leave it silent.
+        for slot in gp_render::staff_slots_of_track(layout, ti) {
+          // One active tie map per voice index, persistent across performed bars.
+          // Ties must stay independent for each hand, so start a fresh map per staff.
+          let mut ties: Vec<std::collections::HashMap<i32, usize>> = Vec::new();
+          for (instance, step) in timeline.order.iter().enumerate() {
             let Some(clock) = timeline.bars.get(instance) else { continue; };
             if !(clock.bpm > 0.0) { continue; }
             // Simile bars carry no voices of their own; playback follows the
@@ -460,6 +465,7 @@ fn build_track_audio(
                     }
                 }
             }
+          }
         }
         // Re-group simultaneous pitches with the same lifetime into chord events,
         // preserving each pitch's articulation metadata.
@@ -717,5 +723,55 @@ mod tests {
             .map(|n| n.start).collect();
         assert!(e5.len() >= 3, "expected three touching E5 cells, got {e5:?}");
         assert!(e5.windows(2).all(|w| (w[1] - w[0] - 1.0 / 6.0).abs() < 0.01));
+    }
+
+    /// A GP8 piano owns two physical staves but is one mix track. The bass
+    /// clef was engraved without reaching the audio list: opening the piano
+    /// produced only the treble right hand. Both hands must feed one track.
+    #[test]
+    fn real_piano_track_audio_contains_both_treble_and_bass_staves() {
+        let path = Path::new(r"F:\guitar tab\Hana to Mizuame,Saishuu Densha.gp");
+        if !path.exists() { return; }
+        let doc = load_score_for_app(path).expect("piano score loads");
+        let slots = gp_render::staff_slots_of_track(&doc.layout, 0);
+        assert_eq!(slots, vec![0, 1], "piano has right- and left-hand staves");
+        let model = &doc.score_model;
+        let tuning = &model.tracks[0].tuning;
+        let mut written: [std::collections::BTreeSet<i32>; 2] = Default::default();
+        let mut bass_onsets: Vec<f64> = Vec::new();
+        for (instance, step) in doc.timeline.order.iter().enumerate() {
+            let Some(clock) = doc.timeline.bars.get(instance) else { continue; };
+            for (hand, slot) in slots.iter().copied().enumerate() {
+                let Some(bar) = model.performed_bar(step.mb, slot) else { continue; };
+                for voice in &bar.voices {
+                    let mut offset = 0.0f64;
+                    for beat in voice {
+                        let dur = beat.duration.to_f64() * 60.0 / clock.bpm;
+                        if !beat.rest && hand == 1 && !beat.notes.is_empty() { bass_onsets.push(clock.start_sec + offset); }
+                        for n in &beat.notes {
+                            if let Some(p) = note_sounding_midi(n, tuning, 0, false) { written[hand].insert(p); }
+                        }
+                        offset += dur;
+                    }
+                }
+            }
+        }
+        assert!(written[0].len() >= 8 && written[1].len() >= 8, "fixture has notes on both hands: {} / {}", written[0].len(), written[1].len());
+        let piano = doc.tracks_audio.first().expect("piano mix track");
+        let scheduled: std::collections::BTreeSet<i32> = piano.notes.iter().flat_map(|n| n.pitches.iter().map(|p| p.midi)).collect();
+        for pitch in written[0].union(&written[1]) {
+            assert!(scheduled.contains(pitch), "written piano pitch {pitch} is missing from audio events");
+        }
+        let left_only: Vec<i32> = written[1].difference(&written[0]).copied().collect();
+        assert!(!left_only.is_empty(), "left hand has its own bass-register pitches: {left_only:?}");
+        let lowest = *written[1].iter().next().expect("bass pitches");
+        assert!(lowest < 60, "left hand reaches below middle C, lowest={lowest}");
+        // Left-hand notes also have real onsets within the musical clock, so
+        // they actually sound rather than merely decorating the audio pitch set.
+        let bass_note_count = piano.notes.iter().filter(|n| n.pitches.iter().any(|p| written[1].contains(&p.midi) && !written[0].contains(&p.midi))).count();
+        assert!(bass_note_count >= 10, "bass-only pitches are scheduled as audible events: got {bass_note_count}");
+        let first_bass_start = bass_onsets.iter().copied().fold(f64::INFINITY, f64::min);
+        let first_bass_audio = piano.notes.iter().filter(|n| n.pitches.iter().any(|p| written[1].contains(&p.midi) && !written[0].contains(&p.midi))).map(|n| n.start).fold(f64::INFINITY, f64::min);
+        assert!((first_bass_audio - first_bass_start).abs() < 1e-6, "left-hand first attack is scheduled at its written onset: {first_bass_audio} vs {first_bass_start}");
     }
 }
