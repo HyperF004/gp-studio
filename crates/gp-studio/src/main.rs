@@ -117,6 +117,72 @@ fn channel_for(index: usize, drum: bool) -> i32 {
     }
 }
 
+/// How consecutive chord attacks are brushed by the automatic strummer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StrumMode {
+    /// Down, up, down, … for each multi-note attack on the track.
+    Alternate,
+    /// Low string to high string every time.
+    Down,
+    /// High string to low string every time.
+    Up,
+}
+
+impl StrumMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self { Self::Alternate => "交替", Self::Down => "下扫", Self::Up => "上扫" }
+    }
+    fn down(self, chord_ordinal: usize) -> bool {
+        match self { Self::Alternate => chord_ordinal % 2 == 0, Self::Down => true, Self::Up => false }
+    }
+}
+
+/// General MIDI guitar programs (nylon/steel/jazz/clean/muted/overdrive/
+/// distortion/harmonics). Bass and keyboard tracks keep their block attacks.
+fn is_strummable_program(program: u8) -> bool {
+    matches!(program, 24..=31)
+}
+
+fn is_strum_chord(note: &TrackNote) -> bool {
+    note.pitches.iter().filter(|p| !p.dead).count() >= 2
+}
+
+/// Per-pitch (delay in real output seconds, velocity gain) for one chord.
+/// Rank 0 is the first plucked string. A downstroke starts at the lowest MIDI
+/// pitch and a upstroke at the highest. The first string carries full velocity
+/// and subsequent strings taper gently (about -1.4 dB across six strings).
+/// For very short chords the interval is capped so the roll never consumes
+/// more than 45% of the written duration.
+fn strum_pitch_plan(
+    note: &TrackNote,
+    enabled: bool,
+    down: bool,
+    gap_ms: f32,
+    speed: f64,
+    dur_secs: f64,
+) -> Vec<(f64, f32)> {
+    let mut plan = vec![(0.0, 1.0); note.pitches.len()];
+    let mut order: Vec<usize> = note.pitches.iter().enumerate()
+        .filter(|(_, p)| !p.dead)
+        .map(|(i, _)| i)
+        .collect();
+    let count = order.len();
+    if !enabled || count < 2 {
+        return plan;
+    }
+    order.sort_by_key(|&i| note.pitches[i].midi);
+    let raw_step = gap_ms.max(0.0) as f64 / 1000.0 / speed.max(0.1);
+    let capped_step = dur_secs.max(0.05) / (count - 1) as f64 * 0.45;
+    let step = raw_step.min(capped_step);
+    for (ascending_rank, &pitch_index) in order.iter().enumerate() {
+        let rank = if down { ascending_rank } else { count - 1 - ascending_rank };
+        let delay = rank as f64 * step;
+        let gain = 1.0 - 0.14 * rank as f32 / (count - 1) as f32;
+        plan[pitch_index] = (delay, gain);
+    }
+    plan
+}
+
 /// Give tracks that contain bends a secondary MIDI channel carrying the same
 /// program/volume/pan. Pitch bend is channel-wide in General MIDI, so isolating
 /// bent tracks keeps their bends from detuning ordinary accompaniment notes.
@@ -255,6 +321,10 @@ struct GpStudio {
     follow: bool,
     metro: bool,
     sound: bool,
+    /// Automatically brush guitar chords by staggering their note onsets.
+    strum: bool,
+    strum_ms: f32,
+    strum_mode: StrumMode,
     volume: f32,
     subdiv: u32,
     zoom: f32,
@@ -301,6 +371,9 @@ impl GpStudio {
             follow: true,
             metro: false,
             sound: true,
+            strum: true,
+            strum_ms: 12.0,
+            strum_mode: StrumMode::Alternate,
             volume: 0.68,
             subdiv: 1,
             zoom: 0.0,
@@ -649,6 +722,14 @@ impl GpStudio {
                 continue;
             }
             let ch = channel_for(ti, track.drum);
+            let strum_track = self.strum && !track.drum && is_strummable_program(track.program);
+            // Keep down/up alternation anchored to the song's chord sequence,
+            // even when playback is resumed halfway through it.
+            let mut chord_ordinal = if strum_track {
+                track.notes[..(*next).min(track.notes.len())].iter().filter(|n| is_strum_chord(n)).count()
+            } else {
+                0
+            };
             while *next < track.notes.len() && track.notes[*next].start <= horizon {
                 let note = &track.notes[*next];
                 *next += 1;
@@ -669,7 +750,15 @@ impl GpStudio {
                 } else {
                     100
                 };
-                for pitch in &note.pitches {
+                let strum_chord = strum_track && is_strum_chord(note);
+                let downstroke = self.strum_mode.down(chord_ordinal);
+                let plan = if strum_chord {
+                    chord_ordinal += 1;
+                    strum_pitch_plan(note, true, downstroke, self.strum_ms, speed, dur)
+                } else {
+                    Vec::new()
+                };
+                for (pi, pitch) in note.pitches.iter().enumerate() {
                     // Dead notes use the dedicated damped-string channel. Bent
                     // pitches live on the track's auxiliary channel so a channel-wide
                     // wheel movement never detunes held chord tones.
@@ -691,22 +780,29 @@ impl GpStudio {
                     } else {
                         (velocity as f32 * pitch.velocity).round().clamp(1.0, 127.0) as i32
                     };
+                    // Auto-strum only changes the attack/release timestamps and
+                    // a gentle per-string velocity taper. Each pitch still keeps
+                    // its own fresh note identity and its full written duration.
+                    let (pitch_delay, velocity_gain) = plan.get(pi).copied().unwrap_or((0.0, 1.0));
+                    let pitch_at = at + pitch_delay;
+                    let pitch_end = pitch_at + dur;
+                    let velocity = ((velocity as f32 * velocity_gain).round() as i32).clamp(1, 127);
                     // A fresh identity per attack, shared only with its own
                     // release. Consecutive notes of one pitch therefore own
                     // separate voices: the old release can never end the new note.
                     self.next_note_seq = self.next_note_seq.wrapping_add(1).max(1);
                     let note_id = self.next_note_seq;
                     if let Some(bend) = &pitch.bend {
-                        schedule_bend_curve(&mut batch, note_ch, bend, at, pitch.beat_sec / speed);
+                        schedule_bend_curve(&mut batch, note_ch, bend, pitch_at, pitch.beat_sec / speed);
                     }
-                    push(&mut batch, note_id, note_ch, 0x90, pitch.midi, velocity, at);
-                    push(&mut batch, note_id, note_ch, 0x80, pitch.midi, 0, at + dur);
+                    push(&mut batch, note_id, note_ch, 0x90, pitch.midi, velocity, pitch_at);
+                    push(&mut batch, note_id, note_ch, 0x80, pitch.midi, 0, pitch_end);
                     if pitch.bend.is_some() {
                         // Release the wheel back to centre at note-off. For two
                         // consecutive bent notes the reset is queued first and
                         // the next note's bend curve is queued after it on the
                         // same frame, so the new bend starts from its own value.
-                        push(&mut batch, 0, note_ch, 0xE0, 0, 64, at + dur);
+                        push(&mut batch, 0, note_ch, 0xE0, 0, 64, pitch_end);
                     }
                 }
             }
@@ -856,5 +952,58 @@ mod bend_tests {
         }
         assert_eq!(channel_for(4, true), 9);
         assert_eq!(DEAD_NOTE_CHANNEL, 15, "interface reservation documented for developers");
+    }
+
+    fn chord_note(midis: &[(i32, bool)]) -> TrackNote {
+        TrackNote {
+            start: 0.0,
+            dur: 1.0,
+            pitches: midis.iter().map(|&(midi, dead)| score::TrackPitch {
+                midi, velocity: 1.0, bend: None, beat_sec: 1.0, dead,
+            }).collect(),
+        }
+    }
+
+    #[test]
+    fn automatic_strum_rolls_down_low_to_high_and_up_high_to_low() {
+        let chord = chord_note(&[(40, false), (45, false), (52, false), (57, false), (64, false)]);
+        let down = strum_pitch_plan(&chord, true, true, 12.0, 1.0, 1.0);
+        for (rank, (delay, gain)) in down.iter().enumerate() {
+            assert!((delay - rank as f64 * 0.012).abs() < 1e-9, "downstroke low -> high delay at rank {rank}");
+            let expected_gain = 1.0 - 0.14 * rank as f32 / 4.0;
+            assert!((gain - expected_gain).abs() < 1e-6, "velocity tapers by string");
+        }
+        let up = strum_pitch_plan(&chord, true, false, 12.0, 1.0, 1.0);
+        assert!((up[4].0 - 0.0).abs() < 1e-9, "upstroke starts on the highest string");
+        assert!((up[0].0 - 0.048).abs() < 1e-9, "upstroke ends on the lowest string");
+        assert!(up[4].1 > up[0].1);
+        let fast = strum_pitch_plan(&chord, true, true, 12.0, 2.0, 1.0);
+        assert!((fast[4].0 - 0.024).abs() < 1e-9, "roll stretches with slower playback speed");
+        let off = strum_pitch_plan(&chord, false, true, 12.0, 1.0, 1.0);
+        assert!(off.iter().all(|&(delay, gain)| delay == 0.0 && gain == 1.0), "switch off leaves a block chord");
+    }
+
+    #[test]
+    fn automatic_strum_caps_very_short_chords_and_skips_dead_hits() {
+        let short = chord_note(&[(40, false), (45, false), (52, false), (57, false), (64, false)]);
+        let plan = strum_pitch_plan(&short, true, true, 25.0, 1.0, 0.02);
+        assert!(plan.last().unwrap().0 <= 0.05 * 0.45 + 1e-9, "roll cannot consume a short rhythm");
+        let mixed = chord_note(&[(40, true), (60, false), (64, false)]);
+        let p = strum_pitch_plan(&mixed, true, true, 12.0, 1.0, 1.0);
+        assert_eq!(p[0], (0.0, 1.0), "dead note is not part of the pitched strum roll");
+        assert!((p[1].0 - 0.0).abs() < 1e-9 && (p[2].0 - 0.012).abs() < 1e-9);
+    }
+
+    #[test]
+    fn automatic_strum_targets_guitar_programs_and_alternates_chord_attacks() {
+        for p in [24, 25, 27, 29, 30, 31] { assert!(is_strummable_program(p), "GM guitar {p}"); }
+        for p in [0, 6, 32, 33, 40, 85, 104] { assert!(!is_strummable_program(p), "non-guitar program {p}"); }
+        assert!(is_strum_chord(&chord_note(&[(52, false), (57, false)])));
+        assert!(!is_strum_chord(&chord_note(&[(52, false)])));
+        assert!(!is_strum_chord(&chord_note(&[(40, true), (45, true)])));
+        assert!(StrumMode::Alternate.down(0));
+        assert!(!StrumMode::Alternate.down(1));
+        assert!(StrumMode::Down.down(3));
+        assert!(!StrumMode::Up.down(0));
     }
 }

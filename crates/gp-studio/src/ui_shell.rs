@@ -8,7 +8,7 @@ use eframe::egui::{self, Align, Align2, Color32, FontFamily, FontId, Frame, Layo
 use crate::score::StaffView;
 use crate::ui_theme::*;
 use crate::ui_widgets::*;
-use crate::GpStudio;
+use crate::{GpStudio, StrumMode};
 
 pub const RAIL_W: f32 = 68.0;
 pub const DRAWER_W: f32 = 304.0;
@@ -322,6 +322,9 @@ impl GpStudio {
         let has_doc = self.current.is_some();
         let old_metro = self.metro;
         let old_sound = self.sound;
+        let old_strum = self.strum;
+        let old_strum_ms = self.strum_ms;
+        let old_strum_mode = self.strum_mode;
         let mut speed_changed = false;
         let mut seek_request: Option<f64> = None;
         let mut restart = false;
@@ -376,6 +379,23 @@ impl GpStudio {
                     toggle_chip(ui, "跟随", &mut self.follow, true, "播放时自动滚动到当前小节");
                     toggle_chip(ui, "节拍器", &mut self.metro, true, "播放节拍器提示音");
                     toggle_chip(ui, "音轨声音", &mut self.sound, true, "播放各音轨的声音（关闭后只保留节拍器）");
+                    toggle_chip(ui, "自动扫弦", &mut self.strum, true, "吉他和弦按弦序错开几毫秒依次拨响；可调方向和间隔");
+                    if self.strum {
+                        egui::ComboBox::from_id_salt("strum-mode").width(54.0)
+                            .selected_text(self.strum_mode.label())
+                            .show_ui(ui, |ui| {
+                                for v in [StrumMode::Alternate, StrumMode::Down, StrumMode::Up] {
+                                    ui.selectable_value(&mut self.strum_mode, v, v.label());
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("strum-ms").width(64.0)
+                            .selected_text(format!("{:.0} ms", self.strum_ms))
+                            .show_ui(ui, |ui| {
+                                for v in [8.0f32, 12.0, 18.0, 25.0] {
+                                    ui.selectable_value(&mut self.strum_ms, v, format!("{v:.0} ms/弦"));
+                                }
+                            });
+                    }
                     tool_divider(ui);
                     tool_label(ui, "总音量");
                     let vr = flat_slider(ui, &mut self.volume, 68.0, 24.0, true, false);
@@ -442,7 +462,8 @@ impl GpStudio {
         if speed_changed {
             self.reset_scheduling();
         }
-        if old_metro != self.metro || old_sound != self.sound {
+        if old_metro != self.metro || old_sound != self.sound
+            || old_strum != self.strum || old_strum_ms != self.strum_ms || old_strum_mode != self.strum_mode {
             self.resync_mix();
         }
         // subdivision change is detected via the click rebuild below
