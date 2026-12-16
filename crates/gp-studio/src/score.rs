@@ -1,6 +1,7 @@
 //! Score loading and native rasterisation for GP Studio.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use anyhow::{Context, Result};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use gp_layout::PageStyle;
@@ -9,6 +10,7 @@ use gp_render::{model, render_page, svg, RenderOptions, StaffChoice, PLAYER_DEFA
 use serde::{Deserialize, Serialize};
 
 /// 5 px per paper millimetre: sharp at 100% zoom and reasonable at 150%.
+#[allow(dead_code)]
 const RASTER_PX_PER_MM: f32 = 5.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +47,7 @@ pub struct DocInfo {
     pub tracks: Vec<String>,
 }
 
+#[allow(dead_code)]
 pub struct PageTex {
     pub texture: TextureHandle,
     pub width_mm: f32,
@@ -96,8 +99,13 @@ pub struct TrackAudio {
 pub struct LoadedDoc {
     pub info: DocInfo,
     pub timeline: Timeline,
+    #[allow(dead_code)]
     pub pages: Vec<PageTex>,
     pub tracks_audio: Vec<TrackAudio>,
+    /// Parsed layout model, shared with the background adaptive renderer.
+    pub layout: Arc<gp_layout::Score>,
+    /// Parsed engraving model, shared with the background adaptive renderer.
+    pub score_model: Arc<model::ScoreModel>,
 }
 
 /// Instrument programs selectable in the track mixer. All are General MIDI
@@ -518,6 +526,7 @@ fn song_meta(data: &[u8]) -> (Option<String>, Option<String>) {
 }
 
 /// Render one page SVG to an opaque RGBA pixmap at a fixed paper density.
+#[allow(dead_code)]
 fn rasterize(svg_text: &str) -> Result<(Vec<u8>, u32, u32)> {
     let resolver = usvg::FontdbResolver::system();
     let resolvers = usvg::Resolvers { font: &resolver, ..Default::default() };
@@ -538,6 +547,7 @@ fn rasterize(svg_text: &str) -> Result<(Vec<u8>, u32, u32)> {
 }
 
 /// Load a score, render every page, rasterise it and build the transport.
+#[allow(dead_code)]
 pub fn load_document(ctx: &egui::Context, path: &Path, track: usize, voice: usize, staff: StaffView) -> Result<LoadedDoc> {
     let data = std::fs::read(path).with_context(|| format!("读取 {}", path.display()))?;
     let ext = extension_of(path);
@@ -589,11 +599,49 @@ pub fn load_document(ctx: &egui::Context, path: &Path, track: usize, voice: usiz
     }
     let timeline = gp_render::timeline::build_with(&layout, &pages_geom, Playback { track, voice })?;
     let tracks_audio = build_track_audio(&layout, &model, &timeline, &tracks);
+    let layout = Arc::new(layout);
+    let model = Arc::new(model);
     Ok(LoadedDoc {
         info: DocInfo { path: path.to_path_buf(), name, title, artist, format, bars: layout.master_bars.len(), tracks },
         timeline,
         pages: pages_tex,
         tracks_audio,
+        layout,
+        score_model: model,
+    })
+}
+
+/// Parse the score once and build only the musical clock + audio events. Page
+/// engraving is performed separately by the responsive background renderer,
+/// so opening a document never blocks on a fixed-resolution raster pass.
+pub fn load_score_for_app(path: &Path) -> Result<LoadedDoc> {
+    let data = std::fs::read(path).with_context(|| format!("读取 {}", path.display()))?;
+    let ext = extension_of(path);
+    let format = detect_format(&data, &ext)?;
+    let (layout, model) = model::load(path).context("解析乐谱失败")?;
+    let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "score.gp".into());
+    let song = song_meta(&data);
+    let title = song.0.unwrap_or_else(|| Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.clone()));
+    let artist = song.1.unwrap_or_default();
+    let tracks: Vec<String> = layout.tracks.iter().enumerate().map(|(i, t)| {
+        t.name.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| format!("轨道 {}", i + 1))
+    }).collect();
+    if tracks.is_empty() {
+        anyhow::bail!("文件里没有可显示的轨道");
+    }
+    // Empty pages still produce the complete musical clock (bars/order/tempo);
+    // the visible stops are installed when the first track strip arrives.
+    let timeline = gp_render::timeline::build_with(&layout, &[], Playback::default())?;
+    let tracks_audio = build_track_audio(&layout, &model, &timeline, &tracks);
+    let layout = Arc::new(layout);
+    let model = Arc::new(model);
+    Ok(LoadedDoc {
+        info: DocInfo { path: path.to_path_buf(), name, title, artist, format, bars: layout.master_bars.len(), tracks },
+        timeline,
+        pages: Vec::new(),
+        tracks_audio,
+        layout,
+        score_model: model,
     })
 }
 #[cfg(test)]

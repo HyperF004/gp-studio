@@ -17,7 +17,7 @@
 //! We use the *minimum* observed gap (18.254 mm), so the first two systems land
 //! exactly on GP8's y and the rest drift: [未知], see analysis/notes/gp-render-impl.md.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use gp_layout::calibrate::system_slices;
 use gp_layout::page::{lay_out_system, PageStyle};
 use gp_layout::spacing::{grids_per_staff_slot, shares};
@@ -37,7 +37,6 @@ pub enum StaffChoice {
     Tab,
     Notation,
 }
-
 /// Everything the page builder needs.
 #[derive(Clone, Debug)]
 pub struct RenderOptions {
@@ -90,6 +89,26 @@ pub struct RenderOptions {
     /// bars readable. The player defaults to 1.6 because 16th-note runs at
     /// GP8's own 190 mm body collide when the glyphs are our approximations.
     pub stretch: f64,
+    /// Explicit line breaks for responsive/screen rendering. Each entry is
+    /// `(first_master_bar, bar_count)` in document order. `None` keeps the
+    /// stored TAB systems / automatic notation breaks unchanged.
+    pub system_slices: Option<Vec<(usize, usize)>>,
+    /// Spread each system's horizontal budget by rhythm density instead of
+    /// giving every bar the same width. The weight is the same sqrt-of-gap
+    /// law the beat spacing uses, so a dense bar naturally receives more room
+    /// and a mostly-empty bar compacts — the way Guitar Pro reflows a screen.
+    pub rhythm_justify: bool,
+    /// Optional shared rhythm weights indexed by master bar. Multi-track screen
+    /// views pass one shared vector so every stacked staff gets identical bar
+    /// lines; `None` derives the weight from this track's selected voice.
+    pub rhythm_weights: Option<Vec<f64>>,
+    /// Internal override for one physical staff of a multi-staff track. `None`
+    /// uses the first staff of `track` (the historical single-staff path).
+    pub staff_slot: Option<usize>,
+    /// Minimum notation system-start header width (base mm, without the
+    /// first-bar extra). Grand-staff engraving uses the same floor for both
+    /// hands so every barline on the two staves lands on the same x.
+    pub notation_header_floor_mm: Option<f64>,
 }
 
 impl Default for RenderOptions {
@@ -110,6 +129,11 @@ impl Default for RenderOptions {
             track: 0,
             voice: 0,
             stretch: 1.0,
+            system_slices: None,
+            rhythm_justify: false,
+            rhythm_weights: None,
+            staff_slot: None,
+            notation_header_floor_mm: None,
         }
     }
 }
@@ -327,7 +351,7 @@ pub fn render_page(
     // 1. systems. For TAB, exactly as the file stores them (for the selected
     // track: a multi-track score carries one layout per track). For standard
     // notation, break lines by real engraved symbol widths instead.
-    let slot = layout.staff_slot_of_track(opts.track);
+    let slot = opts.staff_slot.unwrap_or_else(|| layout.staff_slot_of_track(opts.track));
     let rows = gp_layout::systems::predict(layout, Default::default());
     let layout_ints: Vec<i64> = rows
         .get(opts.track)
@@ -341,7 +365,20 @@ pub fn render_page(
     // otherwise render as staff-line-only systems with nothing in them, which
     // reads as a broken page rather than as a bad layout list.
     let n_bars = layout.master_bar_count();
-    if !staff.tab {
+    if let Some(custom) = &opts.system_slices {
+        // Caller owns the line breaks (responsive screen layout). Keep only
+        // in-range, non-empty slices and never let them cross the score end.
+        slices = custom
+            .iter()
+            .filter_map(|(start, len)| {
+                if *start >= n_bars || *len == 0 {
+                    None
+                } else {
+                    Some((*start, (*len).min(n_bars - *start)))
+                }
+            })
+            .collect();
+    } else if !staff.tab {
         slices = notation_system_slices(
             layout,
             model,
@@ -410,6 +447,7 @@ pub fn render_page(
 
         // ---- horizontal: fixed sums, then the uniform content budget ----
         let mut hdrs: Vec<BarHeader> = Vec::with_capacity(*len);
+        let mut rhythm_weights: Vec<f64> = Vec::with_capacity(*len);
         let mut fixed_sum = 0.0;
         for k in 0..*len {
             let mb = start + k;
@@ -442,7 +480,8 @@ pub fn render_page(
                     space,
                     metrics.first_left_spaces,
                 )
-                .max(style.system_header_mm);
+                .max(style.system_header_mm)
+                .max(opts.notation_header_floor_mm.unwrap_or(0.0));
                 let current_base = style.header_mm(&hdr)
                     - if hdr.first_bar_of_score { style.score_start_extra_mm } else { 0.0 };
                 if needed_base > current_base {
@@ -456,22 +495,63 @@ pub fn render_page(
             }
             fixed_sum += style.bar_fixed_mm(&hdr, mb + 1 == n_bars);
             hdrs.push(hdr);
+            // Prefer the selected voice from the score model: gp-layout's
+            // legacy grid cache can lag behind GP8 voice references. The
+            // model's performed rational durations are the same values the
+            // transport and audio scheduler use.
+            let mut weight = opts.rhythm_weights.as_ref().and_then(|w| w.get(mb)).copied().unwrap_or(0.0);
+            if weight <= 1e-9 {
+                weight = model
+                    .bar_of(mb, slot)
+                    .and_then(|bar| bar.voices.get(opts.voice))
+                    .map(|voice| {
+                        voice
+                            .iter()
+                            .filter(|beat| beat.duration > Rat::ZERO)
+                            .map(|beat| beat.duration.to_f64().sqrt())
+                            .sum::<f64>()
+                    })
+                    .unwrap_or(0.0);
+            }
+            if weight <= 1e-9 {
+                weight = grids.get(mb).map(gp_layout::spacing::sqrt_weight).unwrap_or(0.0);
+            }
+            // A bar with no stored voice is engraved as a full empty measure,
+            // which is as wide as a whole-bar rest. Give it that same weight
+            // instead of collapsing it to the minimum content width.
+            let quarters = model
+                .master_bars
+                .get(mb)
+                .and_then(|m| m.time.as_deref())
+                .and_then(parse_time)
+                .map(|(num, den)| num as f64 * 4.0 / den.max(1) as f64)
+                .unwrap_or(4.0);
+            rhythm_weights.push(if weight > 1e-9 { weight } else { quarters.max(0.0).sqrt() });
         }
         let bars_n = hdrs.len();
         let is_last_system = s + 1 == slices.len();
-        let content = if staff.tab && is_last_system && bars_n == 1 {
+        let content = if opts.rhythm_justify {
+            0.0
+        } else if staff.tab && is_last_system && bars_n == 1 {
             // The one-bar last system is a calibrated constant, so it does not
             // come from `uniform_content_mm` and needs the stretch applied here.
             opts.unstretched_content_mm * stretch
         } else {
             style.uniform_content_mm(fixed_sum, bars_n)
         };
+        let weight_sum: f64 = rhythm_weights.iter().sum::<f64>().max(1e-9);
+        let justified_unit = (style.uniform_content_mm(fixed_sum, bars_n) * bars_n as f64) / weight_sum;
         let parts: Vec<(usize, BarHeader, f64, bool)> = hdrs
             .iter()
             .enumerate()
             .map(|(k, hdr)| {
                 let mb = start + k;
-                (mb, hdr.clone(), content, mb + 1 == n_bars)
+                let bar_content = if opts.rhythm_justify {
+                    justified_unit * rhythm_weights.get(k).copied().unwrap_or(1.0)
+                } else {
+                    content
+                };
+                (mb, hdr.clone(), bar_content, mb + 1 == n_bars)
             })
             .collect();
         let boxes = lay_out_system(&style, s, &parts);
@@ -514,56 +594,33 @@ pub fn render_page(
             let bar_left = x_body_left + boxes[0].x_mm;
             let bottom_y = *line_ys.last().unwrap_or(&top);
             if staff.tab {
-                // TAB keeps the calibrated one-line head geometry.
-                let clef_code = clef_glyph(hdr.clef.as_deref(), true);
-                items.push(Item::Glyph {
-                    code: clef_code,
-                    x: bar_left + 1.02,
-                    y: *line_ys.get(line_ys.len().saturating_sub(2)).unwrap_or(&top),
-                    space_mm: space,
-                    rotate_deg: 0.0,
-                    class: "clef",
-                    data: vec![("system", s.to_string())],
+                // Modern TAB systems carry no clef/key/time blob. A vertical
+                // start barline closes the staff on the left, and the three
+                // letters T / A / B are stacked vertically inside the six-line
+                // grid — the compact Guitar Pro system-start signature.
+                items.push(Item::Rect {
+                    x: x_body_left,
+                    y: line_ys[0],
+                    w: BARLINE_W_MM,
+                    h: staff_h,
+                    class: "barline",
+                    data: vec![("system", s.to_string()), ("mb", mb0.to_string()), ("pos", "left".into())],
                 });
-                if let Some(time) = mb.time.as_deref() {
-                    if let Some((num, den)) = parse_time(time) {
-                        let tx = bar_left + 4.85;
-                        let mid = top + staff_h / 2.0;
-                        // TAB keeps the compact serif digits it was calibrated with.
-                        items.push(Item::Text {
-                            x: tx,
-                            y: mid - 0.35,
-                            size_mm: space * 1.6,
-                            text: num.to_string(),
-                            anchor: "middle",
-                            class: "time-sig",
-                            data: vec![("system", s.to_string()), ("part", "num".into())],
-                        });
-                        items.push(Item::Text {
-                            x: tx,
-                            y: mid + space + 0.35,
-                            size_mm: space * 1.6,
-                            text: den.to_string(),
-                            anchor: "middle",
-                            class: "time-sig",
-                            data: vec![("system", s.to_string()), ("part", "den".into())],
-                        });
-                    }
-                }
-                if mb.accidentals != 0 {
-                    let key_x = bar_left + 3.2;
-                    for (i, step) in tab_key_positions(mb.accidentals).iter().enumerate() {
-                        let code = if mb.accidentals > 0 { GlyphCode::Sharp } else { GlyphCode::Flat };
-                        items.push(Item::Glyph {
-                            code,
-                            x: key_x + i as f64 * space * 0.62,
-                            y: bottom_y - *step * space / 2.0,
-                            space_mm: space,
-                            rotate_deg: 0.0,
-                            class: "key-sig",
-                            data: vec![("system", s.to_string())],
-                        });
-                    }
+                let letters_x = x_body_left + space * 1.52;
+                // Scale the three letters with the actual string count: the
+                // fractions fill a six-string guitar staff top-to-bottom and
+                // also keep a four-string bass TAB neatly inside its grid.
+                let letter_size = staff_h * (1.48 / 5.0);
+                for (letter, fraction) in [("T", 0.304), ("A", 0.676), ("B", 1.012)] {
+                    items.push(Item::Text {
+                        x: letters_x,
+                        y: top + staff_h * fraction,
+                        size_mm: letter_size,
+                        text: letter.to_string(),
+                        anchor: "middle",
+                        class: "tab-clef",
+                        data: vec![("system", s.to_string()), ("letter", letter.to_string())],
+                    });
                 }
             } else {
                 // Standard engraved notation: SMuFL clef on its proper staff
@@ -652,7 +709,31 @@ pub fn render_page(
 
             // beats of voice 0, mapped onto the share law
             let grid = grids.get(mb).cloned().unwrap_or_default();
-            let slots = shares(&grid, rp);
+            let bar_model = model.bar_of(mb, slot);
+            // Responsive screen rows use the model's own performed durations
+            // for TAB spacing. This keeps every note's written start aligned
+            // with its x position (and fixes GP8 voice caches that expose only
+            // a subset of onsets); the calibrated default path is untouched.
+            let model_grid = if opts.rhythm_justify && staff.tab {
+                bar_model.and_then(|bar| bar.voices.get(opts.voice)).and_then(|voice| {
+                    let mut onsets = Vec::with_capacity(voice.len());
+                    let mut pos = Rat::ZERO;
+                    for beat in voice {
+                        if beat.duration > Rat::ZERO {
+                            onsets.push(pos);
+                            pos = pos.add(beat.duration);
+                        }
+                    }
+                    if onsets.is_empty() {
+                        None
+                    } else {
+                        Some(gp_layout::spacing::Grid { onsets, end: pos })
+                    }
+                })
+            } else {
+                None
+            };
+            let slots = shares(model_grid.as_ref().unwrap_or(&grid), rp);
             let x0 = bx + style.first_beat_x_from_bar_left_mm(&hdrs[k]);
             let mut widths = style.beat_widths_mm(b.content_mm, &slots);
             let mut beat_x: Vec<f64> = Vec::with_capacity(slots.len());
@@ -664,7 +745,6 @@ pub fn render_page(
                 }
             }
 
-            let bar_model = model.bar_of(mb, slot);
             let mut marks: Vec<BeatMark> = Vec::new();
             let mut spans: Vec<StemSpan> = Vec::new();
             if let Some(bar) = bar_model {
@@ -882,6 +962,164 @@ pub fn render_page(
     })
 }
 
+/// Vertical distance between the top lines of adjacent staves in a piano
+/// grand staff. Studio notation strips reserve this much extra height.
+pub const GRAND_STAFF_SHIFT_MM: f64 = 15.0;
+
+/// Physical staff slots owned by one track. A normal instrument has one; the
+/// acoustic piano in a GP8 score owns two (treble right hand, bass left hand).
+pub fn staff_slots_of_track(layout: &Score, track: usize) -> Vec<usize> {
+    let mut first = 0usize;
+    for (i, t) in layout.tracks.iter().enumerate() {
+        let n = t.staves.max(1);
+        if i == track { return (first..first + n).collect(); }
+        first += n;
+    }
+    vec![layout.staff_slot_of_track(track)]
+}
+
+fn shift_item_y(item: &mut Item, dy: f64) {
+    match item {
+        Item::Line { y1, y2, .. } | Item::DashedLine { y1, y2, .. } => { *y1 += dy; *y2 += dy; }
+        Item::Rect { y, .. } | Item::Glyph { y, .. } | Item::Text { y, .. } => *y += dy,
+        Item::Ellipse { cy, .. } => *cy += dy,
+        Item::Curve { y1, y2, .. } => { *y1 += dy; *y2 += dy; }
+        Item::Polyline { points, .. } => for (_, y) in points { *y += dy; },
+    }
+}
+
+fn brace_points(x: f64, top: f64, bottom: f64) -> Vec<(f64, f64)> {
+    let mid = (top + bottom) * 0.5;
+    let half = (bottom - top) * 0.5;
+    let cubic = |p: [(f64, f64); 4], t: f64| -> (f64, f64) {
+        let u = 1.0 - t;
+        let w0 = u * u * u; let w1 = 3.0 * u * u * t; let w2 = 3.0 * u * t * t; let w3 = t * t * t;
+        (w0 * p[0].0 + w1 * p[1].0 + w2 * p[2].0 + w3 * p[3].0, w0 * p[0].1 + w1 * p[1].1 + w2 * p[2].1 + w3 * p[3].1)
+    };
+    // Curly brace: right tip at the top, convex upper lobe, then the waist
+    // sweeps left to the centre point. The lower half mirrors it exactly.
+    let a = [(x + 1.24, top), (x + 0.20, top + half * 0.02), (x + 1.02, top + half * 0.30), (x + 0.24, top + half * 0.52)];
+    let b = [a[3], (x - 0.22, top + half * 0.72), (x + 0.18, top + half * 0.91), (x - 0.82, mid)];
+    let mut up = Vec::with_capacity(27);
+    for i in 0..=13 { up.push(cubic(a, i as f64 / 13.0)); }
+    for i in 1..=13 { up.push(cubic(b, i as f64 / 13.0)); }
+    let mut pts = up.clone();
+    for (px, py) in up.iter().rev().skip(1) { pts.push((*px, 2.0 * mid - *py)); }
+    pts
+}
+
+/// Engrave every staff of a multi-staff track (GP8 grand-staff piano) into one
+/// notation row. Both hands are laid out with the same slices, shared rhythm
+/// weights and unified header width, then stacked vertically with continuous
+/// barlines and a brace. For ordinary one-staff instruments this is exactly
+/// [render_page]. Callers supply `system_slices` and a single `only_system`,
+/// as the responsive studio engraver does.
+pub fn render_grand_page(
+    layout: &Score,
+    model: &ScoreModel,
+    style: &PageStyle,
+    opts: &RenderOptions,
+) -> Result<Page> {
+    let slots = staff_slots_of_track(layout, opts.track);
+    if slots.len() <= 1 || opts.staff == StaffChoice::Tab { return render_page(layout, model, style, opts); }
+    anyhow::ensure!(opts.system_slices.is_some(), "grand-staff rendering needs caller-owned system slices");
+    anyhow::ensure!(opts.only_system.is_some(), "grand-staff rendering lays out one requested system row at a time");
+    let shift = GRAND_STAFF_SHIFT_MM * (slots.len() - 1) as f64;
+    anyhow::ensure!(style.page_h_mm > shift + 8.0, "grand-staff page is too short for {} staves", slots.len());
+    let mut part_style = style.clone();
+    part_style.page_h_mm = style.page_h_mm - shift;
+    let mut part_opts = opts.clone();
+    if part_opts.rhythm_justify && part_opts.rhythm_weights.is_none() {
+        let n = layout.master_bar_count();
+        let mut weights = vec![0.0f64; n];
+        for mb in 0..n {
+            let mut best = 0.0f64;
+            for &slot in &slots {
+                if let Some(voice) = model.bar_of(mb, slot).and_then(|b| b.voices.get(opts.voice)) {
+                    best = best.max(voice.iter().filter(|b| b.duration > Rat::ZERO).map(|b| b.duration.to_f64().sqrt()).sum::<f64>());
+                }
+            }
+            weights[mb] = if best > 1e-9 { best } else { 2.0 };
+        }
+        part_opts.rhythm_weights = Some(weights);
+    }
+    // First pass calibrates each hand's notation header independently.
+    let mut parts: Vec<Page> = Vec::with_capacity(slots.len());
+    for &slot in &slots {
+        part_opts.staff_slot = Some(slot);
+        part_opts.notation_header_floor_mm = None;
+        parts.push(render_page(layout, model, &part_style, &part_opts)?);
+    }
+    // A grand staff needs one shared header column: whichever hand needs more
+    // room (clef/key/time/accidental clearance) dictates the first beat x for
+    // both. Re-render both with that common base so bar lines stay aligned.
+    let mut floor = 0.0f64;
+    for part in &parts {
+        if let Some(first) = part.systems.first().and_then(|s| s.bars.first()) {
+            let extra = if first.mb == 0 { part_style.score_start_extra_mm } else { 0.0 };
+            floor = floor.max(first.header_mm - extra);
+        }
+    }
+    if floor > 0.0 {
+        part_opts.notation_header_floor_mm = Some(floor);
+        for (k, &slot) in slots.iter().enumerate() {
+            part_opts.staff_slot = Some(slot);
+            parts[k] = render_page(layout, model, &part_style, &part_opts)?;
+        }
+    }
+    let mut it = parts.into_iter();
+    let mut combined = it.next().context("grand staff has no upper staff")?;
+    anyhow::ensure!(combined.systems.len() == 1, "grand-staff row contains exactly one requested system");
+    let sys_index = combined.systems[0].index;
+    let page_index = combined.systems[0].page;
+    let upper_bottom = *combined.systems[0].lines_mm.last().context("upper staff has no lines")?;
+    let barline_xs = combined.systems[0].barlines_mm.clone();
+    let x_left = part_style.margin_left_mm;
+    let mut previous_bottom = upper_bottom;
+    let mut lower_tops: Vec<(f64, f64)> = Vec::new(); // (top line of lower staff, bottom line of previous staff)
+    for (k, mut part) in it.enumerate() {
+        anyhow::ensure!(part.systems.len() == 1, "grand-staff row contains exactly one requested system");
+        let dy = GRAND_STAFF_SHIFT_MM * (k + 1) as f64;
+        // Measure numbers annotate the system once, above the top staff only.
+        part.items.retain(|it| !matches!(it, Item::Text { class: "bar-number", .. }));
+        for item in &mut part.items { shift_item_y(item, dy); }
+        let lower = &mut part.systems[0];
+        for y in &mut lower.lines_mm { *y += dy; }
+        for note in &mut lower.notes { note.y_mm += dy; }
+        lower.page = page_index;
+        let lower_top = *lower.lines_mm.first().context("lower staff has no lines")?;
+        let lower_bottom = *lower.lines_mm.last().unwrap_or(&lower_top);
+        lower_tops.push((lower_top, previous_bottom));
+        previous_bottom = lower_bottom;
+        combined.systems[0].lines_mm.extend(lower.lines_mm.iter().copied());
+        combined.systems[0].notes.extend(lower.notes.iter().cloned());
+        combined.items.extend(part.items);
+    }
+    // Join both staves with continuous barlines at the left edge and at every
+    // engraved barline, keeping the heavier final bar of the score heavier.
+    let mut all_x = vec![x_left]; all_x.extend(barline_xs.iter().copied());
+    for (gi, &x) in all_x.iter().enumerate() {
+        let w = if gi + 1 == all_x.len() { END_BARLINE_W_MM } else { BARLINE_W_MM };
+        for (li, &(lower_top, upper_prev_bottom)) in lower_tops.iter().enumerate() {
+            combined.items.push(Item::Rect {
+                x: x - w, y: upper_prev_bottom, w, h: (lower_top - upper_prev_bottom).max(0.0),
+                class: "barline",
+                data: vec![("system", sys_index.to_string()), ("pos", "grand-join".into()), ("staff", (li + 1).to_string())],
+            });
+        }
+    }
+    let grand_top = combined.systems[0].lines_mm.first().copied().unwrap_or(part_style.margin_top_mm);
+    let grand_bottom = *combined.systems[0].lines_mm.last().unwrap_or(&previous_bottom);
+    combined.items.push(Item::Polyline {
+        points: brace_points(x_left - 1.30, grand_top - 0.15, grand_bottom + 0.15),
+        width_mm: 0.34,
+        class: "brace",
+        data: vec![("system", sys_index.to_string()), ("kind", "grand-staff".into())],
+    });
+    combined.height_mm = style.page_h_mm;
+    Ok(combined)
+}
+
 /// One end of a tie. Collected while drawing, paired after the whole page is
 /// laid out — a tie routinely crosses a barline, so it cannot be resolved inside
 /// `draw_beat`.
@@ -949,6 +1187,9 @@ struct HopoPos {
     string: i32,
     x: f64,
     y: f64,
+    /// Top line of the six-line TAB staff. `Some` means the H/P/T label is
+    /// engraved above the complete grid instead of between its string lines.
+    staff_top: Option<f64>,
     mark: Option<&'static str>,
 }
 
@@ -991,9 +1232,16 @@ fn draw_hopo_arcs(items: &mut Vec<Item>, starts: &[HopoPos], ends: &[HopoPos], s
             ("mark", mark.to_string()),
         ];
         items.push(Item::Polyline { points, width_mm: 0.23, class: "hopo-slur", data: data.clone() });
+        // Guitar Pro prints the technique letter in the annotation lane above
+        // the six-line TAB grid. Keeping it on the string's own y put H/P/T
+        // between the frets, where it collided with digits and staff lines.
+        let label_y = match start.staff_top {
+            Some(top) => top - space * 1.42,
+            None => base_y - bulge - 0.30 * space,
+        };
         items.push(Item::Text {
             x: (x0 + x1) * 0.5,
-            y: base_y - bulge - 0.30 * space,
+            y: label_y,
             size_mm: (space * 0.92).max(1.15),
             text: mark.to_string(),
             anchor: "middle",
@@ -1388,10 +1636,11 @@ fn draw_beat(
                     ("string", n.string.to_string()),
                 ],
             });
+            let top_line = line_ys.first().copied().unwrap_or(y);
             if let Some(mark) = technique_label(n) {
                 items.push(Item::Text {
                     x: text_x + space * 0.72,
-                    y: y + baseline_shift - space * 0.52,
+                    y: top_line - space * 1.42,
                     size_mm: (space * 0.95).max(1.15),
                     text: mark.to_string(),
                     anchor: "middle",
@@ -1406,12 +1655,12 @@ fn draw_beat(
             }
             let hopo_y = y + baseline_shift - space * 1.34;
             if n.hopo_origin {
-                hopo_starts.push(HopoPos { mb, string: n.string, x: text_x, y: hopo_y, mark: n.hopo_mark });
+                hopo_starts.push(HopoPos { mb, string: n.string, x: text_x, y: hopo_y, staff_top: Some(top_line), mark: n.hopo_mark });
             }
             // Every note is a potential slur destination: some GP8 files only
             // write HopoOrigin on the start and expect the next same-string note
             // to be the destination.
-            hopo_ends.push(HopoPos { mb, string: n.string, x: text_x, y: hopo_y, mark: n.hopo_mark });
+            hopo_ends.push(HopoPos { mb, string: n.string, x: text_x, y: hopo_y, staff_top: Some(top_line), mark: n.hopo_mark });
             if let Some(bend) = &n.bend {
                 draw_bend(items, bend, text_x, y + baseline_shift, space, mb, beat_index, n.string, true);
             }
@@ -1626,10 +1875,10 @@ fn draw_beat(
             }
             let hopo_y = y - space * 0.92;
             if n.hopo_origin {
-                hopo_starts.push(HopoPos { mb, string: n.string, x, y: hopo_y, mark: n.hopo_mark });
+                hopo_starts.push(HopoPos { mb, string: n.string, x, y: hopo_y, staff_top: None, mark: n.hopo_mark });
             }
             // Every note can be the destination of a preceding HOPO origin.
-            hopo_ends.push(HopoPos { mb, string: n.string, x, y: hopo_y, mark: n.hopo_mark });
+            hopo_ends.push(HopoPos { mb, string: n.string, x, y: hopo_y, staff_top: None, mark: n.hopo_mark });
             if let Some(bend) = &n.bend {
                 draw_bend(items, bend, x, y, space, mb, beat_index, n.string, false);
             }
@@ -2076,98 +2325,61 @@ fn draw_beams(
         } else {
             direction.sign()
         };
-        // Horizontal beams (beam_slope_max = 0), so every stem end shares a
-        // y; extra beams stack toward the notehead the way flags do.
-        // Notated staff: extra beams go toward the noteheads (engraving rule).
-        // Tablature: they stack away from the staff, which is what every tab
-        // engine draws and what reads as a rhythm block.
-        let beam_gap = style.beam_gap_spaces * space;
-        let thickness = if stack_away {
+        // Rolled back to the pre-syncopation engraving: every beam level spans
+        // the complete beamed group. The later per-level partial-beam rewrite
+        // made the apparent note values disagree with the written durations, so
+        // it is intentionally absent here; timing data itself stays untouched.
+        for k in 0..level {
+            // Horizontal beams (beam_slope_max = 0), so every stem end shares a
+            // y; extra beams stack toward the notehead the way flags do.
+            // Notated staff: extra beams go toward the noteheads (engraving
+            // rule). Tablature: they stack away from the staff, which is what
+            // every tab engine draws and what reads as a rhythm block.
+            let y = beam_y + stack_sign * k as f64 * style.beam_gap_spaces * space;
+            let thickness = if stack_away {
+                style.stroke_spaces * space * 3.0
+            } else {
+                0.5 * space
+            };
+            items.push(Item::Rect {
+                x: x1,
+                y: y - thickness * 0.5,
+                w: (x2 - x1).max(style.stroke_spaces * space),
+                h: thickness,
+                class: "beam",
+                data: vec![
+                    ("mb", mb.to_string()),
+                    ("beat", spans[i].beat.to_string()),
+                    ("level", k.to_string()),
+                ],
+            });
+        }
+        // Close the beam stack at both ends. Stems stop at the *first* beam, so
+        // without a cap the lower beams of a 16th/32nd group end in mid-air; an
+        // engraver draws the outer stems through the whole stack.
+        let stack_end = beam_y
+            + stack_sign * (level.saturating_sub(1)) as f64 * style.beam_gap_spaces * space;
+        let cap_thickness = if stack_away {
             style.stroke_spaces * space * 3.0
         } else {
             0.5 * space
         };
-        let beam_y_at = |k: usize| beam_y + stack_sign * k as f64 * beam_gap;
-        let count = j - i + 1;
-        for k in 0..level {
-            // Each beam level is owned only by the notes whose value needs it.
-            // In 16th–8th–16th the secondary level exists on the first and last
-            // notes only: they get inward-pointing partial beams ("stubs"), not
-            // a second beam across the whole group. Spanning the full group was
-            // what made this syncopation read as three equal short notes.
-            let mut rel = 0usize;
-            while rel < count {
-                while rel < count && spans[i + rel].beams <= k {
-                    rel += 1;
-                }
-                if rel >= count {
-                    break;
-                }
-                let mut end = rel;
-                while end + 1 < count && spans[i + end + 1].beams > k {
-                    end += 1;
-                }
-                let left = spans[i + rel].x;
-                let right = spans[i + end].x;
-                let (rx, rw, partial) = if end > rel {
-                    (left.min(right), (right - left).abs(), false)
-                } else {
-                    // A lone secondary beam attaches to its stem and points
-                    // toward the rest of the beamed group.
-                    let abs_idx = i + rel;
-                    let toward_right = abs_idx < j;
-                    let neighbor_x = if toward_right { spans[abs_idx + 1].x } else { spans[abs_idx - 1].x };
-                    let distance = (neighbor_x - left).abs();
-                    let length = (distance * 0.48).clamp(0.48 * space, 0.95 * space).min(distance * 0.9);
-                    if toward_right { (left, length, true) } else { (left - length, length, true) }
-                };
-                let y = beam_y_at(k);
-                let mut data = vec![
-                    ("mb", mb.to_string()),
-                    ("beat", spans[i + rel].beat.to_string()),
-                    ("level", k.to_string()),
-                ];
-                if partial {
-                    data.push(("partial", "true".into()));
-                }
-                items.push(Item::Rect {
-                    x: rx,
-                    y: y - thickness * 0.5,
-                    w: rw.max(style.stroke_spaces * space),
-                    h: thickness,
-                    class: "beam",
-                    data,
-                });
-                rel = end + 1;
-            }
-        }
-        // Stems stop at the primary beam. Extend every stem whose own note has
-        // more beams through its deepest stack level; this closes the stack at
-        // the ends and reaches secondary/tertiary beams on interior notes too.
-        for abs_idx in i..=j {
-            let span = &spans[abs_idx];
-            let depth = span.beams.saturating_sub(1);
-            if depth == 0 {
-                continue;
-            }
-            let stack_end = beam_y_at(depth);
-            let top = stack_end.min(beam_y) - thickness * 0.5;
-            let bottom = stack_end.max(beam_y) + thickness * 0.5;
-            let side = if abs_idx == i { "left" } else if abs_idx == j { "right" } else { "inner" };
+        let top = stack_end.min(beam_y) - cap_thickness * 0.5;
+        let bottom = stack_end.max(beam_y) + cap_thickness * 0.5;
+        for (side, x) in [("left", x1), ("right", x2)] {
             items.push(Item::Rect {
-                x: span.x - style.stroke_spaces * space * 0.5,
+                x: x - style.stroke_spaces * space * 0.5,
                 y: top,
                 w: style.stroke_spaces * space,
                 h: bottom - top,
                 class: "beam-end",
                 data: vec![
                     ("mb", mb.to_string()),
-                    ("beat", span.beat.to_string()),
+                    ("beat", spans[i].beat.to_string()),
                     ("side", side.to_string()),
                 ],
             });
         }
-        let _ = (x1, x2);
         i = j + 1;
     }
 }
@@ -2314,13 +2526,6 @@ fn clef_details(clef: &str) -> (GlyphCode, f64) {
     }
 }
 
-fn clef_glyph(clef: Option<&str>, tab: bool) -> GlyphCode {
-    if tab {
-        return GlyphCode::TabClef;
-    }
-    clef_details(clef.unwrap_or("G2")).0
-}
-
 /// Diatonic pitch number of the lowest staff line for a clef.
 fn clef_bottom_diatonic(clef: &str) -> f64 {
     match clef {
@@ -2329,18 +2534,6 @@ fn clef_bottom_diatonic(clef: &str) -> f64 {
         "C4" => 22.0,                     // tenor: bottom line D3
         "C5" => 20.0,
         _ => 30.0,                        // treble: bottom line E4
-    }
-}
-
-/// Legacy/calibrated key-signature positions for the one-line TAB head.
-fn tab_key_positions(accidentals: i64) -> Vec<f64> {
-    const SHARPS: [f64; 7] = [5.0, 2.0, 6.0, 3.0, 7.0, 4.0, 8.0];
-    const FLATS: [f64; 7] = [3.0, 6.0, 2.0, 5.0, 1.0, 4.0, 0.0];
-    let n = accidentals.unsigned_abs().min(7) as usize;
-    if accidentals > 0 {
-        SHARPS[..n].to_vec()
-    } else {
-        FLATS[..n].to_vec()
     }
 }
 
@@ -3078,7 +3271,7 @@ mod tests {
     }
 
     #[test]
-    fn syncopated_sixteenth_eighth_sixteenth_gets_inward_partial_beams() {
+    fn syncopated_beams_keep_the_rolled_back_full_group_engraving() {
         let span = |beat: usize, x: f64, beams: usize, onset: f64| StemSpan {
             beat, x, y_end: 20.0, direction: stems::StemDirection::Down, beams, onset,
         };
@@ -3086,24 +3279,255 @@ mod tests {
         let spans = [span(0, 10.0, 2, 0.0), span(1, 22.0, 1, 0.25), span(2, 34.0, 2, 0.5)];
         let mut items = Vec::new();
         draw_beams(&mut items, &spans, 1.0, 1.5, 7, &RenderOptions::default(), true);
-        let beams: Vec<(usize, bool, f64, f64)> = items.iter().filter_map(|item| {
+        let beams: Vec<(usize, f64, f64)> = items.iter().filter_map(|item| {
             let Item::Rect { class: "beam", x, w, data, .. } = item else { return None };
+            assert!(!data.iter().any(|(k, _)| *k == "partial"), "partial beam rewrite stays rolled back");
             let level = data.iter().find(|(k, _)| *k == "level")?.1.parse().ok()?;
-            let partial = data.iter().any(|(k, v)| *k == "partial" && v == "true");
-            Some((level, partial, *x, *w))
+            Some((level, *x, *w))
         }).collect();
-        let primary: Vec<_> = beams.iter().filter(|b| b.0 == 0).collect();
-        assert_eq!(primary.len(), 1, "one primary beam joins all three stems");
-        assert!(!primary[0].1 && (primary[0].3 - 24.0).abs() < 1e-6, "primary spans the whole group");
-        let secondary: Vec<_> = beams.iter().filter(|b| b.0 == 1).collect();
-        assert_eq!(secondary.len(), 2, "secondary level belongs only to the two 16ths");
-        assert!(secondary.iter().all(|b| b.1), "lone secondary segments are partial beams");
-        assert!(secondary.iter().all(|b| b.3 < 12.0), "they are short stubs, not another full-group beam");
-        let left = secondary.iter().min_by(|a, b| a.2.total_cmp(&b.2)).unwrap();
-        let right = secondary.iter().max_by(|a, b| a.2.total_cmp(&b.2)).unwrap();
-        assert!((left.2 - 10.0).abs() < 1e-6 && left.2 + left.3 > 10.0, "first stub points inward (right)");
-        assert!((right.2 + right.3 - 34.0).abs() < 1e-6 && right.2 < 34.0, "last stub points inward (left)");
-        assert!(!items.iter().any(|item| matches!(item, Item::Rect { class: "beam-end", data, .. }
-            if data.iter().any(|(k, v)| *k == "beat" && v == "1"))), "middle eighth must not extend to the secondary level");
+        assert_eq!(beams.len(), 2, "both beam levels belong to the whole group");
+        assert!(beams.iter().all(|(_, x, w)| (*x - 10.0).abs() < 1e-6 && (*w - 24.0).abs() < 1e-6));
+        let ends: Vec<_> = items.iter().filter_map(|item| {
+            let Item::Rect { class: "beam-end", data, .. } = item else { return None };
+            Some(data.iter().find(|(k, _)| *k == "beat")?.1.as_str())
+        }).collect();
+        assert_eq!(ends, vec!["0", "0"], "only the outer stems are capped");
+    }
+
+    #[test]
+    fn adaptive_screen_layout_reflows_bars_and_gives_dense_measures_more_width() {
+        let path = std::path::Path::new(r"F:/guitar tab/Hana to Mizuame,Saishuu Densha.gp");
+        if !path.exists() { return; }
+        let (layout, model) = crate::model::load(path).expect("load target score");
+        let mut style = PageStyle::a4_10mm();
+        style.page_w_mm = 226.0;
+        style.margin_left_mm = 7.0;
+        style.margin_right_mm = 7.0;
+        style.margin_top_mm = 9.5;
+        style.margin_bottom_mm = 0.0;
+        style.page_h_mm = 31.25;
+        let opts = RenderOptions {
+            staff: StaffChoice::Tab,
+            track: 2,
+            only_system: Some(0),
+            system_slices: Some(vec![(58, 2)]),
+            rhythm_justify: true,
+            first_system_top_mm: 9.5,
+            ..RenderOptions::default()
+        };
+        let page = render_page(&layout, &model, &style, &opts).expect("adaptive strip renders");
+        assert_eq!(page.systems.len(), 1);
+        let bars = &page.systems[0].bars;
+        assert_eq!(bars.iter().map(|b| b.mb).collect::<Vec<_>>(), vec![58, 59], "caller-owned line break is honoured");
+        let dense = bars[0].width_mm;
+        let empty = bars[1].width_mm;
+        assert!(dense > empty * 2.2, "dense bar {dense:.2} mm should be far wider than empty bar {empty:.2} mm");
+        let used: f64 = bars.iter().map(|b| b.width_mm).sum();
+        assert!((used - style.body_width_mm()).abs() < 1e-6, "the row fills the responsive body: {used}");
+    }
+
+    #[test]
+    fn real_tab_hopo_labels_sit_above_the_six_string_grid() {
+        let path = std::path::Path::new(r"E:\re-guitarpro\out\export\MIDI\revalidate\dot_tuplet.gp");
+        if !path.exists() { return; }
+        let opts = RenderOptions { staff: StaffChoice::Tab, track: 2, all_pages: true, ..RenderOptions::default() };
+        let (page, _) = crate::render(path, &opts).expect("render HOPO triplet TAB");
+        let first_top: std::collections::HashMap<usize, f64> = page.systems.iter().map(|s| (s.index, s.lines_mm[0])).collect();
+        let mut checked = 0usize;
+        for item in &page.items {
+            let Item::Text { class: "technique", y, data, .. } = item else { continue };
+            let mb: usize = data.iter().find(|(k, _)| *k == "mb").unwrap().1.parse().unwrap();
+            let Some(system) = page.systems.iter().find(|s| s.bars.iter().any(|b| b.mb == mb)) else { continue };
+            let top = first_top[&system.index];
+            assert!(*y < top - 1.0, "H/P/T label at y={y:.2} must stay above the TAB grid top {top:.2} (mb {mb})");
+            checked += 1;
+        }
+        assert!(checked > 0, "the real triplet guitar part contains HOPO technique labels");
+    }
+
+    #[test]
+    fn shared_rhythm_weights_align_bar_lines_across_simultaneous_staves() {
+        let path = std::path::Path::new(r"F:/guitar tab/Hana to Mizuame,Saishuu Densha.gp");
+        if !path.exists() { return; }
+        let (layout, model) = crate::model::load(path).expect("load target score");
+        let mut style = PageStyle::a4_10mm();
+        style.page_w_mm = 312.0;
+        style.margin_left_mm = 7.0;
+        style.margin_right_mm = 7.0;
+        style.margin_top_mm = 9.5;
+        style.margin_bottom_mm = 0.0;
+        style.page_h_mm = 31.45;
+        // A deliberately uneven shared weight vector: both tracks must use
+        // these same system widths even though their own rhythms differ.
+        let weights: Vec<f64> = (0..layout.master_bar_count()).map(|mb| 2.0 + (mb % 5) as f64).collect();
+        let render = |track: usize| {
+            let opts = RenderOptions {
+                staff: StaffChoice::Tab, track, only_system: Some(0),
+                system_slices: Some(vec![(50, 4)]), rhythm_justify: true,
+                rhythm_weights: Some(weights.clone()), first_system_top_mm: 9.5,
+                ..RenderOptions::default()
+            };
+            render_page(&layout, &model, &style, &opts).expect("shared system renders")
+        };
+        let a = render(2);
+        let b = render(3);
+        let ba = &a.systems[0].bars;
+        let bb = &b.systems[0].bars;
+        assert_eq!(ba.len(), 4);
+        assert_eq!(bb.len(), 4);
+        for k in 0..4 {
+            assert!((ba[k].x_mm - bb[k].x_mm).abs() < 1e-6, "bar {k} left edges align");
+            assert!((ba[k].width_mm - bb[k].width_mm).abs() < 1e-6, "bar {k} widths align");
+        }
+        assert!(ba[0].width_mm < ba[1].width_mm, "the lighter bar compacts relative to the denser bar");
+    }
+
+    #[test]
+    fn tab_system_start_is_closed_by_barline_and_stacks_bold_tab_letters() {
+        let path = std::path::Path::new(r"F:/guitar tab/Hana to Mizuame,Saishuu Densha.gp");
+        if !path.exists() { return; }
+        let (layout, model) = crate::model::load(path).expect("load target score");
+        let style = PageStyle::a4_10mm();
+        let opts = RenderOptions { staff: StaffChoice::Tab, track: 2, all_pages: true, ..RenderOptions::default() };
+        let page = render_page(&layout, &model, &style, &opts).expect("TAB page renders");
+        let first = &page.systems[0];
+        assert_eq!(first.lines_mm.len(), 6, "guitar TAB uses the six-string grid");
+        let top = first.lines_mm[0];
+        let bottom = *first.lines_mm.last().unwrap();
+        let mut letters: Vec<(String, f64, f64)> = Vec::new();
+        let mut left_closed = false;
+        for item in &page.items {
+            match item {
+                Item::Rect { class: "barline", x, y, w, h, data, .. } => {
+                    let system = data.iter().find(|(k, _)| *k == "system").and_then(|(_, v)| v.parse::<usize>().ok());
+                    let pos = data.iter().find(|(k, _)| *k == "pos").map(|(_, v)| v.as_str());
+                    if system == Some(0) && pos == Some("left") {
+                        assert!((*x - style.margin_left_mm).abs() < 1e-9, "start barline on left edge");
+                        assert!((*y - top).abs() < 1e-9 && *h >= bottom - top - 1e-9, "barline closes all six string lines");
+                        assert!(*w > 0.0);
+                        left_closed = true;
+                    }
+                }
+                Item::Text { class: "tab-clef", text, x, y, data, .. } => {
+                    if data.iter().any(|(k, v)| *k == "system" && v == "0") { letters.push((text.clone(), *x, *y)); }
+                }
+                Item::Glyph { code, class, data, .. } => {
+                    // No old Bravura TAB blob, key signature or time digits at a TAB start.
+                    assert!(!(*code == GlyphCode::TabClef && data.iter().any(|(k, v)| *k == "system" && v == "0")), "legacy TAB glyph removed");
+                    if matches!(*class, "key-sig" | "time-sig") {
+                        assert!(!data.iter().any(|(k, v)| *k == "system" && v == "0"), "TAB start carries no {class} clutter");
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(left_closed, "TAB system has a left closing barline");
+        assert_eq!(letters.iter().map(|(t, _, _)| t.as_str()).collect::<Vec<_>>(), vec!["T", "A", "B"]);
+        assert!(letters.windows(2).all(|w| (w[0].1 - w[1].1).abs() < 1e-9), "letters share one vertical column");
+        assert!(letters[0].2 > top && letters[2].2 < bottom + 0.5, "letters span the six-line grid: letters={letters:?} top={top} bottom={bottom}");
+        assert!(letters[0].2 < letters[1].2 && letters[1].2 < letters[2].2, "T, A, B go top to bottom");
+        let svg = crate::svg::to_svg(&page);
+        assert!(svg.contains("preserveAspectRatio=\"none\""), "raster viewport follows exact paper mm");
+    }
+
+    #[test]
+    fn svg_keeps_fractional_millimetre_page_dimensions_exact() {
+        let page = Page {
+            width_mm: 175.1234,
+            height_mm: 31.4567,
+            systems: Vec::new(),
+            items: Vec::new(),
+            staff: Side { lines: 6, space_mm: 2.25, tab: true },
+        };
+        let svg = crate::svg::to_svg(&page);
+        assert!(svg.contains("width=\"175.123400mm\" height=\"31.456700mm\""), "physical size must not round to whole mm");
+        assert!(svg.contains("preserveAspectRatio=\"none\""), "no xMidYMid letterboxing inside the texture");
+    }
+
+    #[test]
+    fn piano_notation_is_a_grand_staff_with_both_clefs_and_aligned_barlines() {
+        let path = std::path::Path::new(r"F:/guitar tab/Hana to Mizuame,Saishuu Densha.gp");
+        if !path.exists() { return; }
+        let (layout, model) = crate::model::load(path).expect("load target score");
+        assert_eq!(staff_slots_of_track(&layout, 0), vec![0, 1], "acoustic piano owns treble and bass staves");
+        let mut style = PageStyle::a4_10mm();
+        style.page_w_mm = 180.0;
+        style.margin_left_mm = 7.0;
+        style.margin_right_mm = 7.0;
+        style.margin_top_mm = 9.5;
+        style.margin_bottom_mm = 0.0;
+        style.page_h_mm = 46.45;
+        let weights = vec![2.0; layout.master_bar_count()];
+        let opts = RenderOptions {
+            staff: StaffChoice::Notation, track: 0, only_system: Some(0),
+            system_slices: Some(vec![(0, 4)]), rhythm_justify: true, rhythm_weights: Some(weights),
+            first_system_top_mm: 9.6, ..RenderOptions::default()
+        };
+        let page = render_grand_page(&layout, &model, &style, &opts).expect("piano grand staff renders");
+        assert_eq!(page.systems.len(), 1);
+        assert!((page.height_mm - style.page_h_mm).abs() < 1e-9);
+        let sys = &page.systems[0];
+        assert_eq!(sys.lines_mm.len(), 10, "two five-line staves are stacked");
+        let upper_top = sys.lines_mm[0];
+        let upper_bottom = sys.lines_mm[4];
+        let lower_top = sys.lines_mm[5];
+        let lower_bottom = sys.lines_mm[9];
+        assert!((lower_top - upper_top - GRAND_STAFF_SHIFT_MM).abs() < 1e-9, "bass staff sits below treble");
+        assert!(lower_top > upper_bottom + 5.0, "hands are separated by a real inter-staff gap");
+        assert_eq!(sys.bars.iter().map(|b| b.mb).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        let mut clefs = Vec::new();
+        let mut upper_bar_x = Vec::new();
+        let mut lower_bar_x = Vec::new();
+        let mut upper_heads = 0usize;
+        let mut lower_heads = 0usize;
+        let mut brace = false;
+        let mut joins = 0usize;
+        let mut bar_numbers = 0usize;
+        for item in &page.items {
+            match item {
+                Item::Glyph { code, class: "clef", y, .. } => clefs.push((*code, *y)),
+                Item::Glyph { class: "notehead", y, .. } => {
+                    if *y >= lower_top - 2.0 { lower_heads += 1; } else if *y <= upper_bottom + 3.0 { upper_heads += 1; }
+                }
+                Item::Rect { class: "barline", x, y, data, .. } => {
+                    let pos = data.iter().find(|(k, _)| *k == "pos").map(|(_, v)| v.as_str());
+                    if pos == Some("right") {
+                        if *y <= upper_top + 1e-6 { upper_bar_x.push(*x); }
+                        else if (*y - lower_top).abs() < 1e-6 { lower_bar_x.push(*x); }
+                    }
+                    if pos == Some("grand-join") { joins += 1; }
+                }
+                Item::Text { class: "bar-number", y, .. } => {
+                    assert!(*y < upper_top, "measure numbers belong above the top staff only, got y={y}");
+                    bar_numbers += 1;
+                }
+                Item::Polyline { class: "brace", points, .. } => {
+                    assert!(points.len() > 20, "brace is a sampled curve");
+                    let lo = points.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                    let hi = points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+                    assert!(lo <= upper_top && hi >= lower_bottom, "brace spans both staves");
+                    brace = true;
+                }
+                _ => {}
+            }
+        }
+        clefs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        assert_eq!(clefs.len(), 2, "one clef per hand, not a treble-only line");
+        assert_eq!(clefs[0].0, GlyphCode::TrebleClef);
+        assert_eq!(clefs[1].0, GlyphCode::BassClef, "lower staff starts with the F/bass clef");
+        assert!(clefs[0].1 < upper_bottom && clefs[1].1 > lower_top && clefs[1].1 < lower_bottom);
+        assert!(upper_heads > 4, "right hand melody is engraved");
+        assert!(lower_heads > 4, "left-hand bass notes are engraved in the lower register");
+        upper_bar_x.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        lower_bar_x.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(upper_bar_x.len(), 4);
+        assert_eq!(lower_bar_x.len(), upper_bar_x.len());
+        for (a, b) in upper_bar_x.iter().zip(&lower_bar_x) { assert!((a - b).abs() < 1e-9, "barline x {a} vs {b} aligns on both hands"); }
+        assert!(upper_bar_x.windows(2).all(|w| w[1] > w[0]), "bars advance across the row");
+        assert!(brace, "grand staff has a piano brace");
+        assert_eq!(joins, 5, "four right edges plus the left edge bridge the two staves");
+        assert_eq!(bar_numbers, 4, "one measure number per bar, on the treble staff only");
+        let svg = crate::svg::to_svg(&page);
+        assert!(svg.contains("class=\"brace\"") && svg.contains("class=\"clef\""), "grand staff survives SVG export");
     }
 }

@@ -19,7 +19,12 @@ pub fn to_svg(page: &Page) -> String {
     let w_px = page.width_mm * PX_PER_MM;
     let h_px = page.height_mm * PX_PER_MM;
     s.push_str(&format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"{:.0}mm\" height=\"{:.0}mm\" viewBox=\"0 0 {:.4} {:.4}\">\n",
+        // Keep the physical size exact. Rounding width/height to whole mm
+        // made the viewBox aspect differ from the viewport, so SVG's default
+        // xMidYMid letterboxed and shrank the drawing inside our pixmap. That
+        // both compressed note spacing and shifted the engraving relative to
+        // overlays (the playhead) that use the true page millimetres.
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"{:.6}mm\" height=\"{:.6}mm\" viewBox=\"0 0 {:.6} {:.6}\" preserveAspectRatio=\"none\">\n",
         page.width_mm, page.height_mm, w_px, h_px
     ));
     s.push_str(&format!(
@@ -198,7 +203,7 @@ fn emit(s: &mut String, item: &Item) {
                     data_attr(data),
                     escape(text)
                 ));
-            } else if matches!(*class, "technique" | "bend-label" | "palm-mute") {
+            } else if matches!(*class, "technique" | "bend-label" | "palm-mute" | "tab-clef") {
                 s.push_str(&format!(
                     "    <text class=\"{}\" x=\"{:.4}\" y=\"{:.4}\" font-family=\"Arial, Helvetica, sans-serif\" font-size=\"{:.4}\" font-weight=\"700\" text-anchor=\"{}\" fill=\"#000\"{}>{}</text>\n",
                     class,

@@ -9,12 +9,14 @@
 mod audio;
 mod linein;
 mod plugins;
+mod preferences;
 mod score;
 mod soundfont;
 mod ui_theme;
 mod ui_widgets;
 mod ui_shell;
 mod ui_panels;
+mod view;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -22,7 +24,6 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32};
 use score::{DocInfo, LoadedDoc, StaffView, TrackAudio, TrackNote};
 
-const PX_PER_MM: f32 = 96.0 / 25.4;
 const TRACK_COLORS: [Color32; 8] = [
     Color32::from_rgb(228, 162, 98),
     Color32::from_rgb(127, 167, 217),
@@ -265,6 +266,8 @@ struct MixTrack {
     solo: bool,
     volume: f32,
     pan: f32,
+    /// Included in the engraved multi-track score view.
+    visible: bool,
     /// Auxiliary MIDI channel used only for bent pitches of this track.
     bend_channel: Option<i32>,
 }
@@ -281,6 +284,7 @@ impl MixTrack {
             solo: false,
             volume: 0.8,
             pan: 0.5,
+            visible: false,
             bend_channel: None,
         };
         if let Some(o) = old {
@@ -291,6 +295,7 @@ impl MixTrack {
             track.solo = o.solo;
             track.volume = o.volume;
             track.pan = o.pan;
+            track.visible = o.visible;
         }
         track
     }
@@ -298,6 +303,26 @@ impl MixTrack {
     fn audible(&self, any_solo: bool) -> bool {
         !self.mute && (!any_solo || self.solo)
     }
+}
+
+struct PreparedTrack {
+    textures: Vec<egui::TextureHandle>,
+    timeline: gp_render::timeline::Timeline,
+}
+
+/// One responsive layout revision. Track textures are uploaded as the worker
+/// reports them; the revision becomes visible (and supplies playhead geometry)
+/// as soon as the active track arrives, while the remaining tracks keep
+/// filling in for instant zero-reload switching.
+struct PreparedView {
+    id: u64,
+    key: view::ViewKey,
+    paper_width_pt: f32,
+    total_width_mm: f64,
+    height_mm: f64,
+    rows_count: usize,
+    tracks: Vec<Option<PreparedTrack>>,
+    errors: Vec<Option<String>>,
 }
 
 struct GpStudio {
@@ -344,12 +369,23 @@ struct GpStudio {
     linein_device: usize,
     /// Pure-UI shell state: rail / focused workspace drawer / pending actions.
     shell: ui_shell::ShellState,
+    /// Persisted per-score mixer/view state.
+    prefs: preferences::Preferences,
+    /// Adaptive, vector-at-device-resolution score engraver running off-thread.
+    render: view::RenderService,
+    building: Option<PreparedView>,
+    prepared: Option<PreparedView>,
+    requested_layout: Option<view::ViewKey>,
+    layout_changed_at: Option<Instant>,
+    /// (layout revision, track) whose geometry currently drives the playhead.
+    synced_view: Option<(u64, usize)>,
 }
 
 impl GpStudio {
     fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> Self {
         ui_theme::setup_look(&cc.egui_ctx);
         let audio = audio::AudioEngine::new();
+        let prefs = preferences::load();
         // Populate the cached input-device list once at startup and preselect
         // the host default input.
         let _ = audio.linein_devices();
@@ -376,7 +412,7 @@ impl GpStudio {
             strum_mode: StrumMode::Alternate,
             volume: 0.68,
             subdiv: 1,
-            zoom: 0.0,
+            zoom: 1.0,
             next_note: Vec::new(),
             next_click: 0,
             clicks: Vec::new(),
@@ -390,6 +426,13 @@ impl GpStudio {
             plugins: plugins::PluginPanel::new(),
             linein_device,
             shell: ui_shell::ShellState::default(),
+            prefs,
+            render: view::RenderService::new(),
+            building: None,
+            prepared: None,
+            requested_layout: None,
+            layout_changed_at: None,
+            synced_view: None,
         };
         if let Some(path) = start {
             app.open_path(&cc.egui_ctx, &path);
@@ -409,14 +452,16 @@ impl GpStudio {
 
     fn open_path(&mut self, ctx: &egui::Context, path: &Path) {
         self.pause();
-        match score::load_document(ctx, path, 0, 0, StaffView::Auto) {
+        match score::load_score_for_app(path) {
             Ok(doc) => {
                 self.track = 0;
                 self.voice = 0;
                 self.staff = StaffView::Auto;
+                self.zoom = 1.0;
                 self.error = None;
                 self.shell.tab = None;
                 self.install_doc(ctx, doc);
+                self.restore_score_preferences();
             }
             Err(e) => {
                 self.error = Some(format!("{e:#}"));
@@ -433,6 +478,7 @@ impl GpStudio {
             m.name = names.get(i).cloned().unwrap_or_else(|| format!("轨道 {}", i + 1));
             m
         }).collect();
+        if let Some(first) = self.mix.first_mut() { first.visible = true; }
         assign_bend_channels(&mut self.mix);
         self.current = Some(doc);
         self.playing = false;
@@ -441,11 +487,63 @@ impl GpStudio {
         self.next_click = 0;
         self.last_tick = Instant::now();
         self.follow_key = None;
+        // A new document invalidates every pending/old texture revision.
+        self.render.cancel_current();
+        self.building = None;
+        self.prepared = None;
+        self.requested_layout = None;
+        self.layout_changed_at = None;
+        self.synced_view = None;
         self.restart_audio_epoch();
         self.apply_mix();
         self.rebuild_clicks();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{title} - GP Studio")));
         self.notice = Some((format!("已打开 {title} · {} 条音轨", self.mix.len()), Instant::now()));
+    }
+
+    /// Apply saved mixer levels, timbre, mute/solo, shown tracks and view state
+    /// for the score that was just opened. Unknown programs are ignored so an
+    /// old settings file can never put the MIDI engine in a bad state.
+    fn restore_score_preferences(&mut self) {
+        let Some(path) = self.current.as_ref().map(|d| d.info.path.clone()) else { return; };
+        let key = preferences::score_key(&path);
+        let saved = self.prefs.scores.get(&key).cloned().unwrap_or_default();
+        let names: Vec<String> = self.current.as_ref().map(|d| d.info.tracks.clone()).unwrap_or_default();
+        for (i, track) in self.mix.iter_mut().enumerate() {
+            if let Some(ts) = saved.tracks.get(&i) {
+                if score::is_known_instrument(ts.program) {
+                    track.program = ts.program;
+                    track.instrument = if ts.instrument.trim().is_empty() {
+                        score::instrument_label(ts.program).to_string()
+                    } else {
+                        ts.instrument.clone()
+                    };
+                }
+                track.mute = ts.mute;
+                track.solo = ts.solo;
+                if ts.volume.is_finite() { track.volume = ts.volume.clamp(0.0, 1.0); }
+                if ts.pan.is_finite() { track.pan = ts.pan.clamp(0.0, 1.0); }
+            }
+        }
+        if !self.mix.is_empty() {
+            self.track = saved.active_track.unwrap_or(0).min(self.mix.len() - 1);
+        } else { self.track = 0; }
+        self.voice = saved.voice.unwrap_or(0).min(1);
+        self.staff = StaffView::from_index(saved.staff.unwrap_or(0));
+        if let Some(z) = saved.zoom { if z.is_finite() { self.zoom = z.clamp(view::ZOOM_MIN, view::ZOOM_MAX); } }
+        // Multi-track display is deliberately session-only and OFF by default.
+        // Opening a score always starts in single-track mode: only the active
+        // part is on the score until the user explicitly presses 「谱」.
+        for (i, t) in self.mix.iter_mut().enumerate() { t.visible = i == self.track; }
+        // Names always come from the score file, not from stale preferences.
+        for (i, t) in self.mix.iter_mut().enumerate() {
+            if let Some(n) = names.get(i) { t.name = n.clone(); }
+            if t.drum { t.program = 0; }
+        }
+        assign_bend_channels(&mut self.mix);
+        self.restart_audio_epoch();
+        self.apply_mix();
+        self.reset_note_cursors();
     }
 
     fn info_upsert(&mut self, info: &DocInfo) {
@@ -462,52 +560,6 @@ impl GpStudio {
             (t, k)
         }).collect();
         self.clicks_subdiv = self.subdiv;
-    }
-
-    fn reload_current(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.current.as_ref().map(|d| d.info.path.clone()) else { return; };
-        let was_playing = self.playing;
-        let old_pos = self.pos;
-        let old_mix = std::mem::take(&mut self.mix);
-        // Keep the transport state. Rendering the newly selected track's pages
-        // takes a moment, after which the same playhead continues with the mix.
-        self.restart_audio_epoch();
-        match score::load_document(ctx, &path, self.track, self.voice, self.staff) {
-            Ok(doc) => {
-                let total = doc.timeline.total_sec;
-                self.info_upsert(&doc.info);
-                let title = doc.info.title.clone();
-                let names = doc.info.tracks.clone();
-                self.mix = doc.tracks_audio.iter().enumerate().map(|(i, a)| {
-                    let mut m = MixTrack::from_audio(a, old_mix.get(i));
-                    m.name = names.get(i).cloned().unwrap_or_else(|| format!("轨道 {}", i + 1));
-                    m
-                }).collect();
-                assign_bend_channels(&mut self.mix);
-                self.current = Some(doc);
-                self.pos = old_pos.min(total);
-                self.playing = was_playing;
-                self.next_note = self.mix.iter().map(|t| lower_note(&t.notes, self.pos)).collect();
-                self.last_tick = Instant::now();
-                self.follow_key = None;
-                self.restart_audio_epoch();
-                self.apply_mix();
-                self.rebuild_clicks();
-                self.next_click = self.lower_click(self.pos);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{title} - GP Studio")));
-                ctx.request_repaint();
-            }
-            Err(e) => {
-                self.mix = old_mix;
-                self.error = Some(format!("{e:#}"));
-                self.playing = was_playing;
-                self.last_tick = Instant::now();
-                self.restart_audio_epoch();
-                self.apply_mix();
-                self.reset_note_cursors();
-                self.next_click = self.lower_click(self.pos);
-            }
-        }
     }
 
     fn total(&self) -> f64 {
@@ -844,19 +896,137 @@ impl GpStudio {
         self.open_path(ctx, &path);
     }
 
-    fn zoom_label(&self) -> &'static str {
-        match self.zoom {
-            0.0 => "适应宽度",
-            0.5 => "50%",
-            0.75 => "75%",
-            1.0 => "100%",
-            1.25 => "125%",
-            1.5 => "150%",
-            2.0 => "200%",
-            _ => "自定义",
+    /// Upload completed engraver rows and promote a revision as soon as its
+    /// active track is ready. Remaining tracks keep streaming into the same
+    /// revision so switching between them later is just a texture/timeline
+    /// swap — no SVG parse, no rasterisation, no audio reset.
+    fn poll_render(&mut self, ctx: &egui::Context) {
+        while let Some(msg) = self.render.try_recv() {
+            let view::RenderMessage::Track { id, track, result } = msg;
+            let in_building = self.building.as_ref().map(|v| v.id) == Some(id);
+            let in_prepared = self.prepared.as_ref().map(|v| v.id) == Some(id);
+            if !in_building && !in_prepared { continue; }
+            let target = if in_building { self.building.as_mut() } else { self.prepared.as_mut() };
+            let Some(target) = target else { continue; };
+            if track >= target.tracks.len() { continue; }
+            match result {
+                Ok(rendered) => {
+                    if rendered.rows.len() != target.rows_count {
+                        target.errors[track] = Some(format!("谱面行数不一致：{} / {}", rendered.rows.len(), target.rows_count));
+                        continue;
+                    }
+                    let mut textures = Vec::with_capacity(rendered.rows.len());
+                    for (ri, row) in rendered.rows.into_iter().enumerate() {
+                        let image = egui::ColorImage::from_rgba_unmultiplied([row.width as usize, row.height as usize], &row.pixels);
+                        let texture = ctx.load_texture(format!("gp-score-{id}-{track}-{ri}"), image, egui::TextureOptions::LINEAR);
+                        textures.push(texture);
+                    }
+                    target.tracks[track] = Some(PreparedTrack { textures, timeline: rendered.timeline });
+                    target.errors[track] = None;
+                }
+                Err(e) => target.errors[track] = Some(e),
+            }
+        }
+        let promote = self.building.as_ref().is_some_and(|b| {
+            self.prepared.as_ref().map(|p| p.id) != Some(b.id)
+                && b.tracks.get(self.track).and_then(|t| t.as_ref()).is_some()
+        });
+        if promote {
+            if let Some(building) = self.building.take() {
+                self.prepared = Some(building);
+                self.synced_view = None;
+            }
+        }
+        self.sync_active_timeline();
+    }
+
+    /// Point the playhead at the active track's freshly engraved geometry.
+    /// Musical clocks are identical across tracks; only stop coordinates change.
+    fn sync_active_timeline(&mut self) {
+        let Some(view) = self.prepared.as_ref() else { return; };
+        let Some(track) = view.tracks.get(self.track).and_then(|t| t.as_ref()) else { return; };
+        let signature = (view.id, self.track);
+        if self.synced_view == Some(signature) { return; }
+        let timeline = track.timeline.clone();
+        if let Some(doc) = self.current.as_mut() { doc.timeline = timeline; }
+        self.synced_view = Some(signature);
+        self.follow_key = None;
+        self.rebuild_clicks();
+    }
+
+    /// Normal card click: switch which track's score is displayed. This never
+    /// turns multi-track mode on. If the clicked part is not currently part of
+    /// an explicitly enabled multi-track set, collapse back to single-track
+    /// view for that part; if it is already in the set, only move the focus.
+    fn activate_score_track(&mut self, index: usize) {
+        if index >= self.mix.len() { return; }
+        let shown = self.mix.iter().filter(|t| t.visible).count();
+        if !self.mix[index].visible && shown > 0 {
+            for (i, t) in self.mix.iter_mut().enumerate() { t.visible = i == index; }
+        } else if !self.mix[index].visible {
+            self.mix[index].visible = true;
+        }
+        if self.track != index {
+            self.track = index;
+            self.sync_active_timeline();
         }
     }
 
+    /// The 「谱」 button is the ONLY entry point into multi-track display.
+    /// Pressing it on a hidden track adds that track to the score without
+    /// changing the active track. Pressing it on a visible track removes it;
+    /// if that was the active track, focus transfers to another shown track.
+    /// The final visible track is never removed. Visibility is not persisted,
+    /// so every new session starts with multi-track display off.
+    fn toggle_score_track(&mut self, index: usize) {
+        if index >= self.mix.len() { return; }
+        if !self.mix[index].visible {
+            self.mix[index].visible = true;
+            return;
+        }
+        let shown = self.mix.iter().filter(|t| t.visible).count();
+        if shown <= 1 { return; }
+        self.mix[index].visible = false;
+        if self.track == index {
+            let n = self.mix.len();
+            let next = (index + 1..n).chain((0..index).rev()).find(|&j| self.mix[j].visible)
+                .or_else(|| self.mix.iter().position(|t| t.visible));
+            if let Some(j) = next {
+                self.track = j;
+                self.sync_active_timeline();
+            }
+        }
+    }
+
+    /// Snapshot the current score's mixer/view state and persist it only when
+    /// something actually changed. Called once per frame after all panels have
+    /// reconciled their edits.
+    fn remember_preferences(&mut self) {
+        let Some(doc) = self.current.as_ref() else { return; };
+        let key = preferences::score_key(&doc.info.path);
+        let mut tracks = std::collections::BTreeMap::new();
+        for (i, t) in self.mix.iter().enumerate() {
+            tracks.insert(i, preferences::TrackSettings {
+                program: t.program,
+                instrument: t.instrument.clone(),
+                mute: t.mute,
+                solo: t.solo,
+                volume: t.volume,
+                pan: t.pan,
+            });
+        }
+        let snapshot = preferences::ScoreSettings {
+            tracks,
+            active_track: Some(self.track),
+            zoom: Some(self.zoom),
+            staff: Some(view::staff_index(self.staff) as usize),
+            voice: Some(self.voice),
+        };
+        if self.prefs.scores.get(&key) != Some(&snapshot) {
+            self.prefs.scores.insert(key, snapshot);
+            preferences::save(&self.prefs);
+        }
+    }
 }
 
 impl eframe::App for GpStudio {
@@ -868,7 +1038,10 @@ impl eframe::App for GpStudio {
             self.open_path(&ctx, path);
         }
         self.advance_playback(&ctx);
+        self.poll_render(&ctx);
         self.shell_ui(ui);
+        self.poll_render(&ctx);
+        self.remember_preferences();
     }
 }
 
@@ -933,7 +1106,7 @@ mod bend_tests {
         let make = |name: &str, bend: Option<gp_render::model::BendData>, drum: bool| MixTrack {
             name: name.to_string(),
             notes: vec![TrackNote { start: 0.0, dur: 0.5, pitches: vec![score::TrackPitch { midi: 60, velocity: 1.0, bend, beat_sec: 0.5, dead: false }] }],
-            program: 30, drum, instrument: "Guitar".into(), mute: false, solo: false, volume: 0.8, pan: 0.5, bend_channel: None,
+            program: 30, drum, instrument: "Guitar".into(), mute: false, solo: false, volume: 0.8, pan: 0.5, visible: false, bend_channel: None,
         };
         let mut mix = vec![make("Rhythm", None, false), make("Lead", Some(bend), false), make("Drumkit", None, true)];
         assign_bend_channels(&mut mix);

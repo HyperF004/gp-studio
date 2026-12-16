@@ -221,7 +221,8 @@ impl GpStudio {
         let count = self.mix.len();
         let any_solo = self.mix.iter().any(|t| t.solo);
         let mut select_track: Option<usize> = None;
-        drawer_heading(ui, "混音台", Some(format!("{count} 轨")), "点击轨道名切换谱面；M 静音，S 独奏。");
+        let mut toggle_visible: Option<usize> = None;
+        drawer_heading(ui, "混音台", Some(format!("{count} 轨")), "默认单轨：点卡片只切换谱面；\n点「谱」才会叠加显示多条音轨。");
         ui.add_space(12.0);
         if self.mix.is_empty() {
             empty_card(ui, "尚未打开乐谱", "打开乐谱后，这里会列出每条音轨，", "可分别调节音色、音量与声像。", 160.0);
@@ -235,7 +236,12 @@ impl GpStudio {
                 let color = crate::TRACK_COLORS[i % crate::TRACK_COLORS.len()];
                 let card_fill = if active { Color32::from_rgb(31, 35, 43) } else { SURFACE_2 };
                 let card_stroke = if active { Stroke::new(1.0, ACCENT_LINE) } else { Stroke::new(1.0, LINE) };
-                Frame::NONE.fill(card_fill).stroke(card_stroke).corner_radius(12).inner_margin(Margin::symmetric(11, 10)).show(ui, |ui| {
+                let card = Frame::NONE.fill(card_fill).stroke(card_stroke).corner_radius(12).inner_margin(Margin::symmetric(11, 10)).show(ui, |ui| {
+                    // Sense on the scope sits *below* all child widgets: a click
+                    // on M/S, a slider, or the timbre menu adjusts that control,
+                    // while a click anywhere else on the card switches the
+                    // displayed score. It never enables multi-track by itself.
+                    let inner = ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
                     let track = &mut self.mix[i];
@@ -249,10 +255,7 @@ impl GpStudio {
                         }
                         ui.label(mono(format!("{:02}", i + 1), 10.0, MUTED_2));
                         let name_color = if active { TEXT } else if audible { TEXT_SOFT } else { MUTED_2 };
-                        let name_resp = ui.add(egui::Label::new(bold(track.name.clone(), 13.0, name_color)).truncate().sense(Sense::click())).on_hover_text("点击切换显示这条音轨的谱面");
-                        if name_resp.clicked() {
-                            select_track = Some(i);
-                        }
+                        let _ = ui.add(egui::Label::new(bold(track.name.clone(), 13.0, name_color)).truncate()).on_hover_text("点击卡片：切换谱面显示，不会打开多轨总谱");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             if crate::ui_shell::letter_toggle(ui, "S", track.solo, ACCENT, "独奏：只听带 S 的音轨").clicked() {
@@ -262,6 +265,9 @@ impl GpStudio {
                             if crate::ui_shell::letter_toggle(ui, "M", track.mute, RED, "静音这条音轨").clicked() {
                                 track.mute = !track.mute;
                                 self.shell.reset_mix = true;
+                            }
+                            if crate::ui_shell::letter_toggle(ui, "谱", track.visible, ACCENT, "把这条音轨加入 / 移出多轨总谱；只有点「谱」才会同时显示多条音轨").clicked() {
+                                toggle_visible = Some(i);
                             }
                         });
                     });
@@ -320,10 +326,27 @@ impl GpStudio {
                         }
                         ui.label(mono(pos_text, 10.5, MUTED));
                     });
+                    });
+                    if inner.response.clicked() {
+                        select_track = Some(i);
+                    }
                 });
+                // Subtle pointer-follow highlight: the hovered mixer strip is
+                // lifted by a barely-there warm veil and a brighter hairline,
+                // while the active track keeps its copper selection border.
+                if card.response.hovered() {
+                    let r = card.response.rect;
+                    let veil = if active { 5 } else { 9 };
+                    ui.painter().rect_filled(r, 12.0, Color32::from_rgba_unmultiplied(236, 222, 202, veil));
+                    let edge = if active { with_alpha(ACCENT_HOVER, 120) } else { Color32::from_rgba_unmultiplied(214, 205, 192, 42) };
+                    ui.painter().rect_stroke(r.shrink(0.5), 12.0, Stroke::new(1.0, edge), StrokeKind::Inside);
+                }
                 ui.add_space(8.0);
             }
         });
+        if let Some(i) = toggle_visible {
+            self.toggle_score_track(i);
+        }
         if let Some(i) = select_track {
             self.shell.switch_track = Some(i);
         }

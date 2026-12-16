@@ -8,7 +8,7 @@ use eframe::egui::{self, Align, Align2, Color32, FontFamily, FontId, Frame, Layo
 use crate::score::StaffView;
 use crate::ui_theme::*;
 use crate::ui_widgets::*;
-use crate::{GpStudio, StrumMode};
+use crate::{GpStudio, PreparedView, StrumMode};
 
 pub const RAIL_W: f32 = 68.0;
 pub const DRAWER_W: f32 = 304.0;
@@ -171,16 +171,16 @@ impl GpStudio {
         });
 
         if let Some(index) = self.shell.switch_track.take() {
-            if index < self.mix.len() && index != self.track {
-                self.track = index;
-                self.shell.reload = true;
-            }
+            // Card clicks / track picker only switch the displayed score. They
+            // never add tracks to the multi-track set; that is reserved for 「谱」.
+            self.activate_score_track(index);
         }
         if self.shell.reload {
+            // Staff/voice changes reflow the existing cached audio document;
+            // they never re-read the file or interrupt playback.
             self.shell.reload = false;
             self.shell.reset_mix = false;
             self.shell.live_mix = false;
-            self.reload_current(&ctx);
         } else if self.shell.reset_mix {
             self.shell.reset_mix = false;
             self.shell.live_mix = false;
@@ -199,14 +199,14 @@ impl GpStudio {
             artist: String,
             bars: usize,
             tracks: usize,
-            pages: usize,
+            rows: usize,
         }
         let meta = self.current.as_ref().map(|doc| HeaderDoc {
             title: doc.info.title.clone(),
             artist: doc.info.artist.trim().to_string(),
             bars: doc.info.bars,
             tracks: doc.info.tracks.len(),
-            pages: doc.pages.len(),
+            rows: self.prepared.as_ref().map(|v| v.rows_count).unwrap_or(0),
         });
         let has_doc = meta.is_some();
         let names: Vec<String> = self.mix.iter().map(|t| t.name.clone()).collect();
@@ -246,7 +246,7 @@ impl GpStudio {
                                 }
                                 bits.push(format!("{} 小节", meta.bars));
                                 bits.push(format!("{} 条音轨", meta.tracks));
-                                bits.push(format!("{} 页", meta.pages));
+                                 if meta.rows > 0 { bits.push(format!("{} 行谱面", meta.rows)); }
                                 ui.add(egui::Label::new(RichText::new(bits.join("  ·  ")).size(11.5).color(MUTED)).truncate());
                             });
                         } else {
@@ -413,16 +413,6 @@ impl GpStudio {
                         }
                     });
                     tool_divider(ui);
-                    tool_label(ui, "缩放");
-                    let labels = ["适应宽度", "50%", "75%", "100%", "125%", "150%", "200%"];
-                    let vals = [0.0f32, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
-                    let text = self.zoom_label();
-                    egui::ComboBox::from_id_salt("zoom").width(90.0).selected_text(text).show_ui(ui, |ui| {
-                        for (label, v) in labels.iter().zip(vals.iter()) {
-                            ui.selectable_value(&mut self.zoom, *v, *label);
-                        }
-                    });
-                    tool_divider(ui);
                     tool_label(ui, "视图");
                     egui::ComboBox::from_id_salt("top-staff").width(78.0).selected_text(self.staff.label()).show_ui(ui, |ui| {
                         for i in 0..3 {
@@ -564,86 +554,286 @@ impl GpStudio {
             self.welcome(ui);
             return;
         }
-        let Some(doc) = &self.current else { return; };
-        let pages: Vec<(egui::TextureId, f32, f32)> = doc.pages.iter().map(|p| (p.texture.id(), p.width_mm, p.height_mm)).collect();
-        let timeline = doc.timeline.clone();
-        let total_pages = pages.len();
+        let ctx = ui.ctx().clone();
+        let stage_rect = ui.max_rect();
         let avail_w = ui.available_width();
-        let fit = ((avail_w - 86.0) / (pages.first().map(|p| p.1).unwrap_or(210.0) * crate::PX_PER_MM)).clamp(0.35, 1.9);
-        let zoom = if self.zoom <= 0.0 { fit } else { self.zoom };
-        let current_idx = timeline.index_at(self.pos);
-        let current_stop = timeline.stops.get(current_idx);
-        let follow_key = if self.follow && self.playing { current_stop.map(|s| (s.page, s.system)) } else { None };
-        let scroll_key = if follow_key.is_some() && follow_key != self.follow_key {
-            self.follow_key = follow_key;
-            follow_key
-        } else {
-            None
+        let pointer_over = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| stage_rect.contains(p));
+        if pointer_over {
+            // Ctrl + wheel / trackpad pinch continuously adjusts zoom. The
+            // engraver then reflows bars to the new effective paper width.
+            let dz = ui.input(|i| i.zoom_delta());
+            if dz.is_finite() && dz > 0.0 && (dz - 1.0).abs() > 1e-4 {
+                self.zoom = (self.zoom * dz).clamp(crate::view::ZOOM_MIN, crate::view::ZOOM_MAX);
+            }
+        }
+
+        let mut visible: Vec<usize> = self.mix.iter().enumerate().filter(|(_, t)| t.visible).map(|(i, _)| i).collect();
+        if !visible.contains(&self.track) {
+            if let Some(t) = self.mix.get_mut(self.track) { t.visible = true; }
+            visible.push(self.track);
+        }
+        visible.sort_unstable();
+        let multi = visible.len() > 1;
+        let raw_w = crate::view::target_paper_width(avail_w, multi);
+        let dpr = ctx.pixels_per_point();
+        let plan = {
+            let Some(doc) = self.current.as_ref() else { return; };
+            let focus = if multi { None } else { Some(self.track) };
+            crate::view::plan_layout(&doc.layout, &doc.score_model, self.voice, self.staff, raw_w, self.zoom, dpr, focus)
         };
 
+        // Debounce continuous zoom gestures so the worker coalesces them into
+        // one crisp device-resolution layout instead of rasterising every tick.
+        if self.requested_layout.as_ref() != Some(&plan.key) {
+            // Track-focus changes are discrete clicks: start engraving at once.
+            // Only continuous zoom/resize gestures are debounced.
+            let discrete_focus = self.requested_layout.as_ref().is_some_and(|old| {
+                old.width_px == plan.key.width_px && old.zoom_milli == plan.key.zoom_milli
+                    && old.staff == plan.key.staff && old.voice == plan.key.voice
+            });
+            self.requested_layout = Some(plan.key.clone());
+            self.layout_changed_at = Some(if discrete_focus {
+                std::time::Instant::now() - crate::view::RENDER_DEBOUNCE
+            } else {
+                std::time::Instant::now()
+            });
+            if !discrete_focus { ctx.request_repaint_after(crate::view::RENDER_DEBOUNCE); }
+        }
+        let requested_is_plan = self.requested_layout.as_ref() == Some(&plan.key);
+        let have_revision = self.building.as_ref().is_some_and(|b| b.key == plan.key)
+            || self.prepared.as_ref().is_some_and(|p| p.key == plan.key);
+        let debounce_over = self.layout_changed_at.map(|t| t.elapsed() >= crate::view::RENDER_DEBOUNCE).unwrap_or(true);
+        let empty_workspace = self.building.is_none() && self.prepared.is_none();
+        if requested_is_plan && !have_revision && (debounce_over || empty_workspace) {
+            self.layout_changed_at = None;
+            let Some(doc) = self.current.as_ref() else { return; };
+            let mut priority = Vec::new();
+            for t in std::iter::once(self.track).chain(visible.iter().copied()).chain(0..self.mix.len()) {
+                if !priority.contains(&t) { priority.push(t); }
+            }
+            let req = crate::view::RenderRequest {
+                id: 0,
+                ctx: ctx.clone(),
+                score: doc.layout.clone(),
+                model: doc.score_model.clone(),
+                track_count: self.mix.len(),
+                priority,
+                voice: self.voice,
+                staff: self.staff.choice(),
+                slices: plan.slices.clone(),
+                weights: plan.weights.clone(),
+                width_px: plan.width_px,
+                total_width_mm: plan.total_width_mm,
+            };
+            let id = self.render.submit(req);
+            self.building = Some(PreparedView {
+                id,
+                key: plan.key.clone(),
+                paper_width_pt: plan.paper_width_pt,
+                total_width_mm: plan.total_width_mm,
+                height_mm: plan.height_mm,
+                rows_count: plan.slices.len(),
+                tracks: (0..self.mix.len()).map(|_| None).collect(),
+                errors: vec![None; self.mix.len()],
+            });
+        }
+
+        let active_ready = self.prepared.as_ref().and_then(|v| v.tracks.get(self.track)).is_some_and(|t| t.is_some());
+        if !active_ready {
+            // First layout of a newly opened score. Subsequent zoom/width
+            // changes keep the previous complete view until the new active
+            // track is ready, so there is never a blank flash while typing or
+            // dragging the zoom slider.
+            let error = self.building.as_ref().and_then(|b| b.errors.get(self.track).cloned().flatten());
+            ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                ui.add_space(92.0);
+                ui.spinner();
+                ui.add_space(12.0);
+                ui.label(bold("正在排版曲谱…", 17.0, TEXT));
+                ui.add_space(4.0);
+                let detail = error.unwrap_or_else(|| "按窗口宽度自动换行，并以设备分辨率绘制每一行".to_string());
+                ui.label(RichText::new(detail).size(12.0).color(MUTED));
+            });
+            self.zoom_overlay(ui, stage_rect);
+            return;
+        }
+
         let mut seek_request: Option<f64> = None;
-        egui::ScrollArea::both()
-            .id_salt(("score-stage", self.track, self.voice, self.staff.label()))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                    ui.add_space(20.0);
-                    for (idx, (tex, wmm, hmm)) in pages.iter().enumerate() {
-                        let w = *wmm * crate::PX_PER_MM * zoom;
-                        let h = *hmm * crate::PX_PER_MM * zoom;
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-                        let painter = ui.painter();
-                        painter.rect_filled(rect.translate(Vec2::new(0.0, 6.0)).expand(7.0), 10.0, Color32::from_black_alpha(115));
-                        painter.rect_filled(rect.expand(1.0), 3.0, Color32::from_white_alpha(22));
-                        painter.image(*tex, rect, Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)), Color32::WHITE);
+        let mut switch_request: Option<usize> = None;
+        let mut scroll_to_follow = false;
+        {
+            let Some(view) = self.prepared.as_ref() else { return; };
+            let rows_n = view.rows_count;
+            let paper_w = view.paper_width_pt.min(avail_w - 8.0).max(120.0);
+            let gutter = if multi { crate::view::TRACK_GUTTER_W } else { 0.0 };
+            let block_w = paper_w + gutter;
+            let top_pad = 16.0f32;
+            let strip_h = paper_w * (view.height_mm / view.total_width_mm) as f32;
+            let block_h = strip_h * visible.len() as f32;
+            let total_h = top_pad + rows_n as f32 * block_h + 28.0;
+            let Some(active_view) = view.tracks.get(self.track).and_then(|t| t.as_ref()) else { return; };
+            let timeline = &active_view.timeline;
+            let current_idx = timeline.index_at(self.pos);
+            let current_stop = timeline.stops.get(current_idx);
+            let follow_key_now = if self.follow && self.playing { current_stop.map(|s| (s.page, s.system)) } else { None };
+            if follow_key_now.is_some() && follow_key_now != self.follow_key {
+                self.follow_key = follow_key_now;
+                scroll_to_follow = true;
+            }
+            let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
 
-                        if let Some(stop) = current_stop {
-                            if stop.page == idx {
+            egui::ScrollArea::vertical()
+                .id_salt("score-stage")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let (canvas, _) = ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::hover());
+                    let x0 = canvas.left() + ((avail_w - block_w) * 0.5).max(4.0);
+                    let paper_x = x0 + gutter;
+                    let painter = ui.painter().clone();
+                    let clip = painter.clip_rect();
+                    for row in 0..rows_n {
+                        let block_top = canvas.top() + top_pad + row as f32 * block_h;
+                        let block_rect = Rect::from_min_size(Pos2::new(x0, block_top), Vec2::new(block_w, block_h));
+                        let paper_rect = Rect::from_min_size(Pos2::new(paper_x, block_top), Vec2::new(paper_w, block_h));
+                        if scroll_to_follow && current_stop.is_some_and(|s| s.page == row) {
+                            ui.scroll_to_rect(block_rect.expand2(Vec2::new(0.0, 12.0)), Some(Align::Center));
+                        }
+                        if !block_rect.intersects(clip.expand(40.0)) { continue; }
+
+                        // Soft drop shadow behind the paper/card, then one
+                        // continuous white sheet for all visible staves.
+                        painter.rect_filled(Rect::from_min_size(Pos2::new(paper_x + 1.0, block_top + 5.0), paper_rect.size()).expand(5.0), 10.0, Color32::from_black_alpha(110));
+                        painter.rect_filled(paper_rect, 3.0, Color32::WHITE);
+
+                        for (k, &ti) in visible.iter().enumerate() {
+                            let strip_top = block_top + k as f32 * strip_h;
+                            let strip_rect = Rect::from_min_size(Pos2::new(paper_x, strip_top), Vec2::new(paper_w, strip_h));
+                            let ready = view.tracks.get(ti).and_then(|t| t.as_ref()).is_some();
+                            if let Some(tex) = view.tracks.get(ti).and_then(|t| t.as_ref()).and_then(|t| t.textures.get(row)) {
+                                painter.image(tex.id(), strip_rect, uv, Color32::WHITE);
+                            } else {
+                                painter.rect_filled(strip_rect, 0.0, Color32::from_rgb(248, 247, 244));
+                                painter.text(Pos2::new(paper_x + paper_w * 0.5, strip_top + strip_h * 0.5), Align2::CENTER_CENTER, "正在排版这条音轨…", FontId::new(11.5, FontFamily::Proportional), MUTED_2);
+                            }
+                            if multi {
+                                let color = crate::TRACK_COLORS[ti % crate::TRACK_COLORS.len()];
+                                let cy = strip_top + strip_h * 0.485;
+                                if ti == self.track {
+                                    painter.rect_filled(Rect::from_min_max(Pos2::new(x0, cy - 10.0), Pos2::new(x0 + 3.0, cy + 10.0)), 1.5, color);
+                                }
+                                painter.circle_filled(Pos2::new(x0 + 11.0, cy), 3.8, color);
+                                let name = self.mix.get(ti).map(|t| t.name.as_str()).unwrap_or("");
+                                let label = format!("{:02}  {}", ti + 1, name);
+                                let fg = if ti == self.track { TEXT } else { TEXT_SOFT };
+                                let gal = fit_galley(&painter, &label, FontId::new(11.0, FontFamily::Name(FAMILY_BOLD.into())), fg, gutter - 22.0);
+                                painter.galley(Pos2::new(x0 + 19.0, cy - gal.size().y * 0.5).round(), gal, fg);
+                                if ti == self.track {
+                                    let underline = Rect::from_min_max(Pos2::new(x0 + 19.0, cy + 10.0), Pos2::new(x0 + 19.0 + 22.0, cy + 12.0));
+                                    painter.rect_filled(underline, 1.0, color);
+                                }
+                                let _ = ready;
+                            }
+                        }
+                        // Quiet rules separate stacked staves without breaking
+                        // the single white system card.
+                        for k in 1..visible.len() {
+                            let y = block_top + k as f32 * strip_h;
+                            painter.line_segment([Pos2::new(paper_x, y), Pos2::new(paper_x + paper_w, y)], Stroke::new(1.0, Color32::from_black_alpha(24)));
+                        }
+
+                        if let Some(stop) = current_stop.filter(|s| s.page == row) {
+                            if let Some(k) = visible.iter().position(|&ti| ti == self.track) {
+                                let strip_top = block_top + k as f32 * strip_h;
                                 let sx = if stop.center { (stop.x_mm + stop.x_end_mm) * 0.5 } else { stop.x_mm };
-                                let x = rect.left() + (sx as f32 / *wmm) * w;
-                                let x1 = rect.left() + (stop.x_mm as f32 / *wmm) * w;
-                                let x2 = rect.left() + (stop.x_end_mm as f32 / *wmm) * w;
-                                let y1 = rect.top() + (stop.y_top_mm as f32 / *hmm) * h;
-                                let y2 = rect.top() + (stop.y_bottom_mm as f32 / *hmm) * h;
-                                painter.rect_filled(Rect::from_min_max(Pos2::new(x1, y1), Pos2::new(x2, y2)), 2.0, Color32::from_rgba_unmultiplied(228, 162, 98, 36));
+                                let x = paper_x + (sx as f32 / view.total_width_mm as f32) * paper_w;
+                                let x1 = paper_x + (stop.x_mm as f32 / view.total_width_mm as f32) * paper_w;
+                                let x2 = paper_x + (stop.x_end_mm as f32 / view.total_width_mm as f32) * paper_w;
+                                let y1 = strip_top + (stop.y_top_mm as f32 / view.height_mm as f32) * strip_h;
+                                let y2 = strip_top + (stop.y_bottom_mm as f32 / view.height_mm as f32) * strip_h;
+                                painter.rect_filled(Rect::from_min_max(Pos2::new(x1, y1), Pos2::new(x2.max(x1 + 2.0), y2)), 2.0, Color32::from_rgba_unmultiplied(228, 162, 98, 34));
                                 painter.line_segment([Pos2::new(x, y1), Pos2::new(x, y2)], Stroke::new(2.0, Color32::from_rgb(200, 124, 64)));
-                                painter.circle_filled(Pos2::new(x, y1), 3.4, Color32::from_rgb(200, 124, 64));
-                                if scroll_key == Some((stop.page, stop.system)) {
-                                    ui.scroll_to_rect(Rect::from_min_max(Pos2::new(rect.left(), y1 - 14.0), Pos2::new(rect.right(), y2 + 14.0)), Some(Align::Center));
-                                }
+                                painter.circle_filled(Pos2::new(x, y1), 3.2, Color32::from_rgb(200, 124, 64));
                             }
                         }
-                        // page number sits in a quiet dark pill instead of on the paper
-                        let badge = Rect::from_min_size(rect.left_top() + Vec2::new(10.0, 10.0), Vec2::new(42.0, 20.0));
-                        painter.rect_filled(badge, 6.0, Color32::from_rgba_unmultiplied(20, 23, 28, 190));
-                        painter.text(badge.center(), Align2::CENTER_CENTER, format!("{} / {}", idx + 1, total_pages), FontId::new(10.0, FontFamily::Monospace), Color32::from_rgb(224, 226, 230));
 
+                        // Seek or activate a track by clicking its row/gutter.
+                        let resp = ui.interact(block_rect, ui.scope_id().with(("score-row", view.id, row)), Sense::click());
                         if resp.clicked() {
-                            if let Some(pointer) = resp.interact_pointer_pos() {
-                                let mm_x = ((pointer.x - rect.left()) / w) as f64 * *wmm as f64;
-                                let mm_y = ((pointer.y - rect.top()) / h) as f64 * *hmm as f64;
-                                let mut best: Option<(f64, f64)> = None;
-                                for s in &timeline.stops {
-                                    if s.page != idx { continue; }
-                                    let dx = s.x_mm - mm_x;
-                                    let dy = (s.y_top_mm + s.y_bottom_mm) * 0.5 - mm_y;
-                                    let d = dx * dx + dy * dy * 4.0;
-                                    if best.map(|(bd, _)| d < bd).unwrap_or(true) {
-                                        best = Some((d, s.t_sec));
+                            if let Some(ptr) = resp.interact_pointer_pos() {
+                                if multi && ptr.x < paper_x {
+                                    let k = ((ptr.y - block_top) / strip_h).floor().clamp(0.0, (visible.len() - 1) as f32) as usize;
+                                    switch_request = Some(visible[k]);
+                                } else {
+                                    let k = ((ptr.y - block_top) / strip_h).floor().clamp(0.0, (visible.len() - 1) as f32) as usize;
+                                    let ti = visible[k];
+                                    let local_top = block_top + k as f32 * strip_h;
+                                    let mm_x = ((ptr.x - paper_x) / paper_w).clamp(0.0, 1.0) as f64 * view.total_width_mm;
+                                    let mm_y = ((ptr.y - local_top) / strip_h).clamp(0.0, 1.0) as f64 * view.height_mm;
+                                    let clicked_tl = view.tracks.get(ti).and_then(|t| t.as_ref()).map(|t| &t.timeline).unwrap_or(timeline);
+                                    let mut best: Option<(f64, f64)> = None;
+                                    for s in &clicked_tl.stops {
+                                        if s.page != row { continue; }
+                                        let sx = if s.center { (s.x_mm + s.x_end_mm) * 0.5 } else { s.x_mm };
+                                        let dx = sx - mm_x;
+                                        let dy = (s.y_top_mm + s.y_bottom_mm) * 0.5 - mm_y;
+                                        let d = dx * dx + dy * dy * 4.0;
+                                        if best.map(|(bd, _)| d < bd).unwrap_or(true) { best = Some((d, s.t_sec)); }
                                     }
-                                }
-                                if let Some((_, t)) = best {
-                                    seek_request = Some(t);
+                                    if let Some((_, t)) = best { seek_request = Some(t); }
                                 }
                             }
                         }
-                        ui.add_space(24.0);
                     }
                 });
-            });
-        if let Some(t) = seek_request {
-            self.seek_to(t);
         }
+        if let Some(t) = seek_request { self.seek_to(t); }
+        if let Some(ti) = switch_request {
+            if ti != self.track {
+                self.track = ti;
+                if let Some(t) = self.mix.get_mut(ti) { t.visible = true; }
+                self.sync_active_timeline();
+            }
+        }
+        self.zoom_overlay(ui, stage_rect);
+    }
+
+    /// Compact floating zoom controls in the lower-right of the score stage,
+    /// mirroring Guitar Pro's zoom widget. The percentage label resets to 100%.
+    fn zoom_overlay(&mut self, ui: &mut egui::Ui, stage_rect: Rect) {
+        let ctx = ui.ctx().clone();
+        let pos = Pos2::new((stage_rect.right() - 286.0).max(stage_rect.left() + 12.0), stage_rect.bottom() - 56.0);
+        egui::Area::new(egui::Id::unique("gp-zoom-overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(&ctx, |ui| {
+                Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(21, 24, 29, 242))
+                    .stroke(Stroke::new(1.0, LINE_STRONG))
+                    .corner_radius(12)
+                    .inner_margin(Margin::symmetric(9, 7))
+                    .shadow(egui::epaint::Shadow { offset: [0, 5], blur: 16, spread: 0, color: Color32::from_black_alpha(110) })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            if letter_toggle(ui, "−", false, SURFACE_4, "缩小曲谱（Ctrl + 滚轮向下）").clicked() {
+                                self.zoom = (self.zoom / 1.1).clamp(crate::view::ZOOM_MIN, crate::view::ZOOM_MAX);
+                            }
+                            let span = crate::view::ZOOM_MAX - crate::view::ZOOM_MIN;
+                            let mut norm = ((self.zoom - crate::view::ZOOM_MIN) / span).clamp(0.0, 1.0);
+                            let slider = flat_slider(ui, &mut norm, 104.0, 24.0, true, false);
+                            if slider.changed() {
+                                self.zoom = (crate::view::ZOOM_MIN + norm * span).clamp(crate::view::ZOOM_MIN, crate::view::ZOOM_MAX);
+                            }
+                            let _ = slider.on_hover_text("拖动自由缩放：50% – 400%，小节会自动重排并始终配合窗口宽度");
+                            if letter_toggle(ui, "+", false, SURFACE_4, "放大曲谱（Ctrl + 滚轮向上）").clicked() {
+                                self.zoom = (self.zoom * 1.1).clamp(crate::view::ZOOM_MIN, crate::view::ZOOM_MAX);
+                            }
+                            let label = format!("{:.0}%", self.zoom * 100.0);
+                            let reset = ui.add(egui::Label::new(mono(label, 11.5, TEXT)).sense(Sense::click())).on_hover_text("点击恢复 100%");
+                            if reset.clicked() { self.zoom = 1.0; }
+                        });
+                    });
+            });
     }
 
     // ------------------------------------------------------------- welcome

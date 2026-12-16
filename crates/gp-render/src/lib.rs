@@ -27,7 +27,8 @@ use anyhow::{Context, Result};
 use gp_layout::PageStyle;
 
 pub use layout::{
-    render_page, BarGeom, Item, NoteAnchor, Page, RenderOptions, StaffChoice, SystemGeom, PX_PER_MM,
+    render_grand_page, render_page, staff_slots_of_track, BarGeom, Item, NoteAnchor, Page, RenderOptions,
+    StaffChoice, SystemGeom, GRAND_STAFF_SHIFT_MM, PX_PER_MM,
 };
 pub use timeline::{PlayStep, Playback};
 pub use model::{BeatModel, NoteModel, ScoreModel, TrackModel};
