@@ -28,7 +28,7 @@ use gp_layout::PageStyle;
 
 pub use layout::{
     render_grand_page, render_page, staff_slots_of_track, BarGeom, Item, NoteAnchor, Page, RenderOptions,
-    StaffChoice, SystemGeom, GRAND_STAFF_SHIFT_MM, PX_PER_MM,
+    StaffChoice, SystemGeom, BARLINE_W_MM, GRAND_STAFF_SHIFT_MM, PX_PER_MM,
 };
 pub use timeline::{PlayStep, Playback};
 pub use model::{BeatModel, NoteModel, ScoreModel, TrackModel};
@@ -369,4 +369,3 @@ fn player_usage() {
     eprintln!("       [--no-bar-numbers]");
     eprintln!("       单文件播放器：内联 SVG + 走针，双击即可打开，不联网、不出声。");
 }
-

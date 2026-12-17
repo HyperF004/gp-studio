@@ -2,6 +2,7 @@
 //! stage, welcome screen, status bar and floating dialogs.
 
 use eframe::egui::{self, Align, Align2, Color32, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, Vec2};
+use gp_render::timeline::{Stop, Timeline};
 
 use crate::score::StaffView;
 use crate::ui_theme::*;
@@ -114,6 +115,72 @@ fn play_button(ui: &mut egui::Ui, playing: bool, enabled: bool) -> Response {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+/// The stop a particular track has reached at transport time `pos`. Every
+/// visible track keeps its own clock stops, so simultaneous parts may sit at
+/// different x positions when their rhythms differ.
+fn stop_at_time(timeline: &Timeline, pos: f64) -> Option<&Stop> {
+    timeline.stops.get(timeline.index_at(pos))
+}
+
+/// Vertical extent of a track's actual ink on each system row. A row contains
+/// the top line of the first staff through the bottom line of the last staff,
+/// so the space between separately rendered tracks is not included. One pass
+/// over the stops keeps this cheap enough to refresh every frame.
+fn staff_spans_by_row(timeline: &Timeline, rows_n: usize) -> Vec<Option<(f64, f64)>> {
+    let mut spans: Vec<Option<(f64, f64)>> = vec![None; rows_n];
+    for stop in &timeline.stops {
+        let Some(span) = spans.get_mut(stop.page) else { continue; };
+        *span = Some(match *span {
+            Some((top, bottom)) => (top.min(stop.y_top_mm), bottom.max(stop.y_bottom_mm)),
+            None => (stop.y_top_mm, stop.y_bottom_mm),
+        });
+    }
+    spans
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StackedSpan {
+    top_strip: usize,
+    top_mm: f64,
+    bottom_strip: usize,
+    bottom_mm: f64,
+}
+
+/// Ink extent of an entire stacked card on one row: first shown track's top
+/// line through last shown track's bottom line. `spans` is indexed by track;
+/// strip positions are offsets into `visible`, since only shown tracks stack.
+fn stacked_staff_span(visible: &[usize], spans: &[Vec<Option<(f64, f64)>>], row: usize) -> Option<StackedSpan> {
+    let span_at = |ti: usize| spans.get(ti).and_then(|rows| rows.get(row)).copied().flatten();
+    let (top_strip, top_mm) = visible.iter().enumerate().find_map(|(k, &ti)| span_at(ti).map(|(top, _)| (k, top)))?;
+    let (bottom_strip, bottom_mm) = visible.iter().enumerate().rev().find_map(|(k, &ti)| span_at(ti).map(|(_, bottom)| (k, bottom)))?;
+    Some(StackedSpan { top_strip, top_mm, bottom_strip, bottom_mm })
+}
+
+/// Paint the copper playhead on its own track strip. `stop` already carries
+/// the staff's vertical extent in paper millimetres.
+fn paint_playhead(painter: &egui::Painter, stop: &Stop, strip_top: f32, paper_x: f32, paper_w: f32, total_width_mm: f64, height_mm: f64, strip_h: f32) {
+    let sx = if stop.center { (stop.x_mm + stop.x_end_mm) * 0.5 } else { stop.x_mm };
+    let x = paper_x + (sx as f32 / total_width_mm as f32) * paper_w;
+    let x1 = paper_x + (stop.x_mm as f32 / total_width_mm as f32) * paper_w;
+    let x2 = paper_x + (stop.x_end_mm as f32 / total_width_mm as f32) * paper_w;
+    let y1 = strip_top + (stop.y_top_mm as f32 / height_mm as f32) * strip_h;
+    let y2 = strip_top + (stop.y_bottom_mm as f32 / height_mm as f32) * strip_h;
+    painter.rect_filled(Rect::from_min_max(Pos2::new(x1, y1), Pos2::new(x2.max(x1 + 2.0), y2)), 2.0, Color32::from_rgba_unmultiplied(228, 162, 98, 34));
+    painter.line_segment([Pos2::new(x, y1), Pos2::new(x, y2)], Stroke::new(2.0, Color32::from_rgb(200, 124, 64)));
+    painter.circle_filled(Pos2::new(x, y1), 3.2, Color32::from_rgb(200, 124, 64));
+}
+
+/// In a stacked multi-track card, one closing barline runs down the left of
+/// the whole group. Individual rows already end at their own staff lines; this
+/// bridge fills the spaces between them so the system reads as one closed block.
+fn paint_group_spine(painter: &egui::Painter, span: StackedSpan, block_top: f32, strip_h: f32, paper_x: f32, paper_w: f32, total_width_mm: f64, height_mm: f64) {
+    let x1 = paper_x + (crate::view::MARGIN_X_MM as f32 / total_width_mm as f32) * paper_w;
+    let x2 = paper_x + ((crate::view::MARGIN_X_MM + gp_render::BARLINE_W_MM) as f32 / total_width_mm as f32) * paper_w;
+    let y1 = block_top + span.top_strip as f32 * strip_h + (span.top_mm as f32 / height_mm as f32) * strip_h;
+    let y2 = block_top + span.bottom_strip as f32 * strip_h + (span.bottom_mm as f32 / height_mm as f32) * strip_h;
+    painter.rect_filled(Rect::from_min_max(Pos2::new(x1, y1), Pos2::new(x2, y2)), 0.0, Color32::BLACK);
 }
 
 /// Custom seek bar: thin rail, copper elapsed segment and a bright thumb.
@@ -668,6 +735,16 @@ impl GpStudio {
             let timeline = &active_view.timeline;
             let current_idx = timeline.index_at(self.pos);
             let current_stop = timeline.stops.get(current_idx);
+            // Each visible part follows the shared transport on its own
+            // timeline, so its cursor lands on its own engraved beats.
+            let playheads: Vec<Option<&Stop>> = view.tracks.iter().map(|track| {
+                track.as_ref().and_then(|track| stop_at_time(&track.timeline, self.pos))
+            }).collect();
+            // Per-track staff extents per row are reused for the group's left
+            // closing barline. Only actual staff lines count, not paper margins.
+            let staff_spans: Vec<Vec<Option<(f64, f64)>>> = view.tracks.iter().map(|track| {
+                track.as_ref().map(|track| staff_spans_by_row(&track.timeline, rows_n)).unwrap_or_else(|| vec![None; rows_n])
+            }).collect();
             let follow_key_now = if self.follow && self.playing { current_stop.map(|s| (s.page, s.system)) } else { None };
             if follow_key_now.is_some() && follow_key_now != self.follow_key {
                 self.follow_key = follow_key_now;
@@ -734,19 +811,18 @@ impl GpStudio {
                             painter.line_segment([Pos2::new(paper_x, y), Pos2::new(paper_x + paper_w, y)], Stroke::new(1.0, Color32::from_black_alpha(24)));
                         }
 
-                        if let Some(stop) = current_stop.filter(|s| s.page == row) {
-                            if let Some(k) = visible.iter().position(|&ti| ti == self.track) {
-                                let strip_top = block_top + k as f32 * strip_h;
-                                let sx = if stop.center { (stop.x_mm + stop.x_end_mm) * 0.5 } else { stop.x_mm };
-                                let x = paper_x + (sx as f32 / view.total_width_mm as f32) * paper_w;
-                                let x1 = paper_x + (stop.x_mm as f32 / view.total_width_mm as f32) * paper_w;
-                                let x2 = paper_x + (stop.x_end_mm as f32 / view.total_width_mm as f32) * paper_w;
-                                let y1 = strip_top + (stop.y_top_mm as f32 / view.height_mm as f32) * strip_h;
-                                let y2 = strip_top + (stop.y_bottom_mm as f32 / view.height_mm as f32) * strip_h;
-                                painter.rect_filled(Rect::from_min_max(Pos2::new(x1, y1), Pos2::new(x2.max(x1 + 2.0), y2)), 2.0, Color32::from_rgba_unmultiplied(228, 162, 98, 34));
-                                painter.line_segment([Pos2::new(x, y1), Pos2::new(x, y2)], Stroke::new(2.0, Color32::from_rgb(200, 124, 64)));
-                                painter.circle_filled(Pos2::new(x, y1), 3.2, Color32::from_rgb(200, 124, 64));
+                        if multi {
+                            if let Some(span) = stacked_staff_span(&visible, &staff_spans, row) {
+                                paint_group_spine(&painter, span, block_top, strip_h, paper_x, paper_w, view.total_width_mm, view.height_mm);
                             }
+                        }
+
+                        // Every visible track gets its own copper cursor and
+                        // current-beat highlight on its own strip.
+                        for (k, &ti) in visible.iter().enumerate() {
+                            let Some(stop) = playheads.get(ti).and_then(|stop| *stop).filter(|stop| stop.page == row) else { continue; };
+                            let strip_top = block_top + k as f32 * strip_h;
+                            paint_playhead(&painter, stop, strip_top, paper_x, paper_w, view.total_width_mm, view.height_mm, strip_h);
                         }
 
                         // Seek or activate a track by clicking its row/gutter.
@@ -1038,4 +1114,92 @@ fn recent_row(ui: &mut egui::Ui, width: f32, title: &str, artist: &str, bars: us
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stop(t: f64, page: usize, x: f64, x_end: f64, top: f64, bottom: f64) -> Stop {
+        Stop {
+            t_sec: t,
+            dur_sec: 0.5,
+            mb: page + 1,
+            beat: 0,
+            pass: 1,
+            page,
+            system: page,
+            x_mm: x,
+            x_end_mm: x_end,
+            center: false,
+            y_top_mm: top,
+            y_bottom_mm: bottom,
+            rest: false,
+            pitches: Vec::new(),
+        }
+    }
+
+    fn timeline(stops: Vec<Stop>) -> Timeline {
+        Timeline {
+            tempo: Vec::new(),
+            bpm_base: 120.0,
+            stops,
+            bars: Vec::new(),
+            order: Vec::new(),
+            master_bars: 2,
+            playback: gp_render::Playback::default(),
+            total_sec: 2.0,
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn simultaneous_tracks_each_keep_their_own_cursor_position() {
+        let lead = timeline(vec![
+            stop(0.0, 0, 30.0, 34.0, 9.6, 20.85),
+            stop(1.0, 1, 12.0, 15.0, 9.6, 20.85),
+        ]);
+        let rhythm = timeline(vec![
+            stop(0.0, 0, 32.0, 36.0, 9.6, 20.85),
+            stop(0.5, 0, 58.0, 62.0, 9.6, 20.85),
+            stop(1.0, 0, 82.0, 86.0, 9.6, 20.85),
+        ]);
+
+        let a = stop_at_time(&lead, 0.6).expect("lead cursor");
+        let b = stop_at_time(&rhythm, 0.6).expect("rhythm cursor");
+        assert_eq!((a.page, a.x_mm), (0, 30.0));
+        assert_eq!((b.page, b.x_mm), (0, 58.0));
+        assert_ne!(a.x_mm, b.x_mm, "different rhythms must show different playhead x positions");
+
+        // On the next row only rhythm has reached its next engraved system.
+        assert_eq!(stop_at_time(&lead, 1.1).unwrap().page, 1);
+        assert_eq!(stop_at_time(&rhythm, 1.1).unwrap().page, 0);
+    }
+
+    #[test]
+    fn stacked_group_line_bridges_first_top_line_to_last_bottom_line() {
+        let acoustic = timeline(vec![
+            stop(0.0, 0, 30.0, 34.0, 9.6, 20.85),
+            stop(1.0, 1, 30.0, 34.0, 9.6, 20.85),
+        ]);
+        let piano = timeline(vec![
+            // Treble + bass grand staff: its cursor spans both staves.
+            stop(0.0, 0, 40.0, 44.0, 9.6, 43.1),
+            stop(1.0, 1, 40.0, 44.0, 9.6, 43.1),
+        ]);
+        let bass = timeline(vec![
+            // Four-string TAB: fewer lines, so its real ink ends higher.
+            stop(0.0, 0, 50.0, 54.0, 9.6, 16.35),
+            stop(1.0, 1, 50.0, 54.0, 9.6, 16.35),
+        ]);
+        let spans: Vec<Vec<Option<(f64, f64)>>> = [&acoustic, &piano, &bass].iter().map(|tl| staff_spans_by_row(tl, 2)).collect();
+
+        assert_eq!(stacked_staff_span(&[0, 2], &spans, 0), Some(StackedSpan { top_strip: 0, top_mm: 9.6, bottom_strip: 1, bottom_mm: 16.35 }));
+        assert_eq!(spans[1][0], Some((9.6, 43.1)));
+
+        // Changing which parts are stacked changes both ends of the group line.
+        assert_eq!(stacked_staff_span(&[2, 1], &spans, 0), Some(StackedSpan { top_strip: 0, top_mm: 9.6, bottom_strip: 1, bottom_mm: 43.1 }));
+        assert_eq!(stacked_staff_span(&[0, 1], &spans, 1), Some(StackedSpan { top_strip: 0, top_mm: 9.6, bottom_strip: 1, bottom_mm: 43.1 }));
+        assert_eq!(stacked_staff_span(&[0, 2], &spans, 2), None);
+    }
 }

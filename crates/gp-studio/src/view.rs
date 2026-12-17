@@ -28,7 +28,8 @@ pub const ZOOM_MAX: f32 = 4.0;
 pub const STAGE_SIDE_PAD: f32 = 24.0;
 pub const TRACK_GUTTER_W: f32 = 86.0;
 
-const MARGIN_X_MM: f64 = 7.0;
+/// Left paper margin of the responsive score; the system-start barline begins here.
+pub const MARGIN_X_MM: f64 = 7.0;
 const STRIP_TOP_MM: f64 = 9.6;
 const TAB_SPACE_MM: f64 = 2.25;
 const TAB_LINES: usize = 6;

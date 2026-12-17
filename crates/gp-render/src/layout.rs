@@ -314,7 +314,9 @@ pub struct Side {
     pub space_mm: f64,
 }
 
-const BARLINE_W_MM: f64 = 0.24;
+/// Width of an ordinary (non-final) engraved barline, shared with studio
+/// overlays that join the stacked staves of a multi-track view.
+pub const BARLINE_W_MM: f64 = 0.24;
 const END_BARLINE_W_MM: f64 = 0.50;
 const STAFF_LINE_W_MM: f64 = 0.08;
 
