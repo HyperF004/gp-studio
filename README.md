@@ -1,136 +1,135 @@
 # GP Studio
 
-A native, local-first Guitar Pro score reader and multi-track practice player written in Rust.
+**把乐谱读清，把音乐听见。**
 
-GP Studio opens GP8 containers, lays out and rasterises every page, then plays
-all tracks together through a sampled General MIDI SoundFont. The whole application
-is one native desktop process: **no HTTP server, no port, no browser iframe, no
-WebView, no WebAudio**.
+GP Studio 是一个在 Windows 上本地运行的 Guitar Pro 乐谱阅读与多轨练习播放器。它用 Rust 写成，界面和谱面都由原生代码绘制：打开 `.gp`、`.gpx` 或 `.gpif`，就可以看谱、听整支乐队演奏，或者把速度慢下来，跟着某一条音轨练。
 
-![GP Studio](docs/screenshot.png)
+没有浏览器套壳，没有本地服务器，也不需要联网下载音色。安装包自带完整的 GeneralUser GS SoundFont，双击就能用。
 
-## Features
+![GP Studio 钢琴大谱表回放](docs/screenshot.png)
 
-- **Native desktop window** - eframe / egui, custom-drawn dark interface.
-- **Open real GP files** - GP8 `.gp` (ZIP + GPIF), `.gpx` (BCFZ/BCFS + GPIF), bare `.gpif`; button, Ctrl+O or drag-and-drop.
-- **Responsive score view** - continuous 50%–400% zoom; rows reflow by paper width and rhythm density, then rasterise at the physical display resolution for crisp HiDPI engraving. Switch between TAB and five-line notation; multi-staff piano tracks render as a grand staff with treble and bass clefs, shared barlines and a brace.
-- **Guitar Pro-style track system** - every track is played at once with its own instrument, mute, solo, volume and pan. The score opens in single-track view: clicking a mixer card only switches the displayed part, while pressing **譜** is the sole way to add or remove tracks from the stacked multi-track score. Mixer and view settings persist between sessions.
-- **Sampled instruments** - RustySynth + GeneralUser GS SoundFont with **62 grouped General MIDI instruments**: guitars, basses, keys and organ, strings and voices, brass and winds, synth and world. Every track has its own instrument dropdown; the score's declared GM program is used when known and drums are mapped to GM channel 10.
-- **Pluggable sound source interface** - MIDI playback is decoupled from the instrument through the public [gp-sound](crates/gp-sound/src/lib.rs) crate: a real-time, sample-accurate event-and-audio-block contract modelled after CLAP / VST 3 host boundaries. The built-in GeneralUser GS SoundFont is the reference implementation; see [docs/sound-source-interface.md](docs/sound-source-interface.md) for the standard-format survey and a developer guide.
-- **LINE-IN input** - the **LINE-IN 输入** sidebar section enumerates cpal input devices, captures the microphone/interface as mono, applies input gain, a dB noise gate and a 0.95 block limiter, shows input/output envelope meters, and can monitor into the speakers (off by default, with a Larsen feedback warning).
-- **Tuplets** - real GP8 `<PrimaryTuplet num="3" den="2"/>` / `<SecondaryTuplet num="…" den="…"/>` ratios (plus the legacy `<Tuplet><Num>/<Den>` form) scale each beat by `den/num` for layout spacing, the transport clock and audio scheduling. A `3` (or the tuplet's own number) is drawn once per group, and rests, noteheads, stems and flags follow the written nominal value rather than the shortened performed length. Tuplet bars therefore sum to their real length and stay aligned across tracks, so hammer-on/pull-off runs inside triplets keep their proper triplet spacing.
-- **Technique-aware playback** - tied notes merge into one sustaining note across beats, bars and repeats; Let Ring sustains until the next same-string note or bar end. Bend shapes are streamed as MIDI pitch-bend messages on isolated auxiliary channels (±12 semitone range, supporting ¼/½/full/1½ bends and release curves), so accompaniment notes on the primary channel are not detuned. Hammer-on/pull-off destinations use a softer legato attack, taps a softer attack, and palm-muted notes a damped, softer and shortened articulation. The toolbar’s automatic-strum switch brushes guitar chords low-to-high/high-to-low (alternating or fixed direction, 8–25 ms per string, with a gentle velocity taper), without rewriting the score. The MIDI engine allows up to 256 voices and receives events in one batch per frame so dense strumming does not drop notes.
-- **Guitar Pro-style technique notation** - hammer-on/pull-off slurs with `H`/`P` above the arc, tapping `T`, ties with parenthesised destination frets, bend curves with `¼`/`½`/`full` labels and arrowheads, plus `P.M.` dashed palm-mute lines that span runs across barlines. Works on both TAB and standard notation.
-- **Independent metronome** - GM wood-block clicks with accent, subdivisions and master volume; separate from the track mix.
-- **Practice tools** - speed 0.5-2x, loop, follow-scroll, click the score to seek, keyboard Space / arrows / Home / End.
-- **File library** - recent projects with title, format and bar count, persisted locally under `%LOCALAPPDATA%\GPStudio`.
-- **Private by construction** - no network code in the app; no telemetry; no uploads.
+<p align="center"><sub>钢琴大谱表：右手旋律与左手伴奏同屏，播放指针贯穿上下两行。</sub></p>
 
-## Run
+## 下载
 
-Requirements: Windows 10/11 and a current stable Rust toolchain. The 32 MB
-GeneralUser GS SoundFont is embedded into the executable, so the release binary is
-self-contained (about 50 MB).
+到 [Releases](https://github.com/HyperF004/gp-studio/releases/latest) 下载最新版：
 
-~~~powershell
+- **安装版** `GPStudio-0.1.0-win64-setup.exe`：推荐。按当前用户安装，可以创建快捷方式，也可以关联 Guitar Pro 谱面文件。
+- **便携版** `GPStudio-0.1.0-win64-portable.zip`：解压后运行 `GPStudio.exe`。最近打开的谱子和混音设置仍保存在本机用户目录。
+
+需要 Windows 10 / 11 x64。安装包没有购买商业代码签名证书，首次运行时 Windows 可能提示“未知发布者”；文件校验值见对应的 Release 说明。
+
+## 你能用它做什么
+
+### 读谱：给每一行谱子足够的空间
+
+乐谱是这里的主角。视图可以在五线谱和 TAB 之间切换，缩放范围是 50%–400%。改变窗口大小或缩放比例时，小节和谱行会按可用宽度重新安排：密集的乐句得到更多位置，空小节收紧，不会只是把整页生硬地放大。
+
+页面按实际显示像素重新光栅化，高倍缩放和高分屏上依然清楚。默认的自动视图会根据当前谱面选择合适的谱式，也可以自己指定 TAB 或五线谱。
+
+钢琴声部会用完整的**大谱表**显示：右手在高音谱表，左手在低音谱表，两边有各自的谱号、调号与拍号，小节的纵线上下贯通，左侧用花括号连在一起。左手不是装饰，它和右手一样参与回放。
+
+吉他六线谱和贝斯四线谱则保留演奏者熟悉的阅读方式：弦线左边竖排 `T / A / B`，击弦、勾弦、点弦的 `H / P / T` 标在谱上方，推弦有 `¼ / ½ / full` 的幅度和箭头，掌根闷音用 `P.M.` 虚线贯穿整段。五线谱中的时值、休止符、附点、连音线与临时升降号使用 Bravura 字形排印。
+
+### 回放：听见技巧，也听见低音
+
+内置 GeneralUser GS 音源，并把常用音色整理成 62 个 General MIDI 乐器组：吉他、贝斯、键盘、管弦、铜管、合成器等等。每条音轨可以选择自己的音色；谱面声明的音色已知时会直接采用，鼓轨按 GM 打击乐通道播放。
+
+回放不只数拍子。连音线会合成一个持续的音；推弦通过独立的弯音通道送出曲线，不把同轨的伴奏音一起拉跑；击勾弦和点弦的落点更轻，掌根闷音更短更闷；还可以打开自动扫弦，让和弦按设定的方向和 8–25 ms 的弦间间隔依次响起。三连音等连音组按真实比例计时。
+
+### 对照与混音：一支乐队，也可以只留一条声部
+
+每一条音轨都有自己的音色、音量、声像、静音和独奏。想听清主音吉他的揉弦，就独奏它；想跟着整首编曲练习，就把全部声部放回来。设置会随乐谱保存在本机，下次打开还是熟悉的混音。
+
+需要对照指法时，可以把几个声部叠加成多轨总谱。各行共享同一套小节和小节线位置，主轨有单独的播放定位，所以上下对照时不会各走各的。
+
+### 练习：慢一点，再来一遍
+
+播放速度可以在 0.5× 到 2× 之间调整；遇到难句就圈出几个小节循环，或者打开跟随滚动，让谱面自己追着播放指针走。点击谱面任意位置可以直接定位，键盘上的空格、方向键、Home、End 也都能控制播放。
+
+内置节拍器使用木鱼声，重音、细分和音量独立可调，不占音轨。LINE-IN 页还能接麦克风或乐器接口，带输入增益、噪声门、限幅、输入/输出电平表和监听；监听默认关闭，接音箱练习时不怕啸叫。
+
+### 本地优先，也留了扩展的门
+
+- **只读你的谱子，不上传任何东西。** 应用没有网络请求，没有遥测，也不会把乐谱传到云端。
+- **全部格式在本机解析。** 支持 GP8 `.gp`（ZIP 容器内的 GPIF）、`.gpx`（BCFZ/BCFS）和裸 `.gpif`；旧版 GP3–GP5 二进制格式尚未完整支持，打开时会明确提示。
+- **插件可以写，但不能改谱。** 插件是带 `plugin.json` 的本地 DLL，只能读取乐谱的只读投影，结果会显示成报告。仓库内附有计数和练习计划两个示例。
+- **音源可以换。** 公开的 `gp-sound::SoundSource` 把 MIDI 回放和具体音源隔开，内置 SoundFont 音源只是它的一个实现。
+
+## 再看几张实际界面
+
+| 吉他 TAB | 多轨总谱与混音台 |
+| :---: | :---: |
+| ![主音吉他的 TAB 谱面](docs/screenshots/lead-guitar-tab.png) | ![主音与节奏吉他叠放，左侧为混音台](docs/screenshots/multi-track-mixer.png) |
+| 推弦幅度、上行箭头、连音与保持时值直接排在六线谱上；播放时高亮跟着当前音符走。 | 主音吉他与节奏吉他同屏对照，左边逐轨调节音色、音量与声像。 |
+
+<p align="center"><img src="docs/screenshots/home.png" alt="GP Studio 首页" width="88%"></p>
+
+<p align="center"><sub>首页：打开新乐谱、继续最近练过的曲子，或者去混音台和 LINE-IN。</sub></p>
+
+## 从源码运行
+
+需要 Windows 10 / 11 和稳定版 Rust 工具链。
+
+```powershell
 cargo build --release
-.\target\release\gp-studio.exe "D:\scores\song.gpx"
-~~~
+.\target\release\gp-studio.exe "D:\scores\song.gp"
+```
 
-Double-click the executable to start with an empty library, or pass a score to
-open it immediately. `gp-studio.exe --help` prints usage.
+直接双击程序会回到首页；也可以把谱面路径作为参数传入，或者用 `gp-studio.exe --help` 查看用法。Release 构建会把音源嵌入可执行文件，所以程序本体约 50 MB，不依赖外部 SoundFont。
 
-> GNU toolchain note: on Windows the `x86_64-pc-windows-gnu` target needs the
-> MinGW `dlltool.exe` and `as.exe` on `PATH` for the `windows-*` dependencies.
-> MSVC is the default and needs no extra setup beyond Rust + MSVC build tools.
+> 使用 GNU 工具链（`x86_64-pc-windows-gnu`）时，需要把 MinGW 的 `dlltool.exe` 和 `as.exe` 放进 `PATH`。使用默认的 MSVC 工具链只需安装 Rust 与 MSVC Build Tools。
 
-## Format support
+## 格式支持
 
-| Format | Read | Render | Play | Notes |
-|---|---|---|---|---|
-| GP8 `.gp` | yes | yes | yes | ZIP container with GPIF XML |
-| `.gpx` | yes | yes | yes | BCFZ compressed BCFS container |
-| bare `.gpif` | yes | yes | yes | XML score document |
-| GP3/GP4/GP5 binary | partial | no | no | first-party header/partial decoders only; no full score model yet |
+| 格式 | 打开 | 排版 | 回放 | 说明 |
+| --- | :---: | :---: | :---: | --- |
+| GP8 `.gp` | 是 | 是 | 是 | ZIP 容器 + GPIF XML |
+| `.gpx` | 是 | 是 | 是 | BCFZ 压缩的 BCFS 容器 |
+| 裸 `.gpif` | 是 | 是 | 是 | 未压缩的 GPIF 文档 |
+| GP3 / GP4 / GP5 二进制 | 部分 | 否 | 否 | 只有文件头与部分字段解析，完整模型尚未完成 |
 
-Legacy binary files are rejected with a clear message. GP Studio does not use
-PyGuitarPro or any third-party GP parser.
+乐谱解析全部由仓库自己的 crate 完成，没有使用 PyGuitarPro 或其他第三方 GP 解析器。
 
-## Architecture
+## 工程结构
 
-~~~text
+```text
 crates/
-  gp-container/   .gp ZIP and .gpx BCFZ/BCFS container readers
-  gp-gpif/        GPIF XML model and score metadata
-  gp-layout/      horizontal/vertical page layout
-  gp-render/      note engraving, SVG, timeline, pitch extraction and shared bar clock
-  gp-sound/       public SoundSource trait: MIDI events + stereo audio blocks, no GP-specific dependencies
-  gp-studio/      native desktop application
-    src/main.rs   eframe/egui window, file library, track mixer, transport, playhead
-    src/score.rs  GPIF load, SVG pages, resvg rasterisation, GPX pitch fallback (Midi / tuning+fret / Tone+Octave) and drum element mapping
-    src/audio.rs  SoundSource host: scheduled MIDI events, master gain, cpal output, LINE-IN mix
-    src/soundfont.rs  built-in SoundFontSource adapter powered by RustySynth and GeneralUser GS
-    src/linein.rs LINE-IN capture, envelope followers, noise gate, block limiter, ring buffer and monitor mix
+  gp-container/   .gp ZIP 与 .gpx BCFZ/BCFS 容器读取
+  gp-gpif/        GPIF XML 模型与乐谱元数据
+  gp-layout/      横向 / 纵向页面布局
+  gp-render/      音符排印、SVG、时间轴、音高提取与共享小节时钟
+  gp-sound/       公开的 SoundSource 契约：MIDI 事件与立体声块，不依赖 GP
+  gp-studio/      原生桌面应用
+    src/main.rs        eframe/egui 窗口、文件库、混音台、走带与播放指针
+    src/score.rs       GPIF 载入、SVG 页面、resvg 光栅化、GPX 音高兜底与鼓件映射
+    src/audio.rs       SoundSource 宿主：事件调度、主增益、cpal 输出与 LINE-IN 混音
+    src/soundfont.rs   基于 RustySynth 与 GeneralUser GS 的内置音源适配器
+    src/linein.rs      输入采集、包络、噪声门、限幅、环形缓冲与监听
 assets/
-  GeneralUser-GS.sf2          embedded GM/GS SoundFont (2.0.3)
-  GeneralUser-GS-LICENSE.txt  upstream soundfont license
-~~~
+  GeneralUser-GS.sf2          内嵌的 GM/GS SoundFont（2.0.3）
+  GeneralUser-GS-LICENSE.txt  上游音源许可
+```
 
-### Track system
+应用窗口、控件和文字全部由 eframe/egui 自绘；谱面由 resvg 与 tiny-skia 直接光栅化成纹理；声音由 RustySynth、GeneralUser GS 与 cpal 产生。整个程序是一个原生进程，不开监听端口，也不启动浏览器进程。
 
-Each GP track becomes one mixer strip and one MIDI channel. All tracks share a
-single bar clock (the longest grid across staffs for each master bar), so switching
-the viewed track or voice never changes the timeline. Repeats are unrolled identically
-for every track. Mute/solo and instrument changes resynchronise at the current
-playhead; volume and pan update the MIDI engine live.
+所有音轨共用一条小节时钟（取每个主小节里最长的节奏网格），所以切换正在看的音轨或声部不会改变时间轴。反复记号对所有声部按同样方式展开；静音、独奏或更换音色会在当前播放位置重新同步，音量和声像则实时生效。
 
-### Why no port?
+## 插件与音源开发
 
-The first prototype used a Rust HTTP server plus a browser app window. That was a
-scaffold, not the final architecture. The current app uses:
+- 第三方分析插件的目录约定、`plugin.json` 字段、C ABI 以及 Rust / C / C++ / Python 示例见 [插件系统](docs/plugins.md)。仓库里的两个示例可以用 `scripts/build_plugins.ps1` 构建并安装到根目录 `plugins/`；`build.ps1` 打包时会一并带上。
+- 自定义音源需要实现的 trait、实时线程约束、标准格式对照与最小示例见 [音源接口与 LINE-IN](docs/sound-source-interface.md)。
 
-- **eframe/egui** for the window and all controls;
-- **resvg + tiny-skia** to rasterise the Rust SVG pages straight to textures;
-- **RustySynth + GeneralUser GS + cpal** for the multi-track sampled output;
-- **rfd** for the native file picker.
+## 测试
 
-There is no listener and no browser process: check with Task Manager or
-`Get-NetTCPConnection -OwningProcess <pid>`.
-
-## 插件系统
-
-第三方分析插件以动态库形式加载：每个插件是一个目录，内含 `plugin.json` 与一个导出 C ABI 的 DLL，宿主在进程内调用并把结果渲染成报告；插件只能读取乐谱的只读投影，不能修改乐谱。
-完整契约、目录约定、`plugin.json` 字段表，以及 Rust / C / C++ / Python 上手示例见 [docs/plugins.md](docs/plugins.md)。
-示例插件（`examples/plugins/note-counter`、`examples/plugins/practice-plan`）由 `scripts/build_plugins.ps1` 构建并安装到仓库根 `plugins/`；`build.ps1` 打包时会把 `plugins/` 复制到 `dist/GPStudio/plugins`，本指南复制为 `plugins.md`。
-
-## 音源接口与 LINE-IN
-
-播放使用标准 MIDI 消息驱动音源；内置音源是开源 GeneralUser GS SoundFont。
-第三方开发者可以实现 `gp-sound::SoundSource` 接入其他音源，契约、标准对照和示例见
-[docs/sound-source-interface.md](docs/sound-source-interface.md)。
-
-LINE-IN 输入做设备采集、增益、噪声门、限幅、电平表与监听（默认关闭）。
-
-## Third-party audio
-
-- **RustySynth 1.3.8** - pure-Rust SoundFont synthesizer by Sinshu, MIT license:
-  https://github.com/sinshu/rustysynth
-- **GeneralUser GS 2.0.3** - SoundFont by S. Christian Collins, free to use and
-  redistribute in software projects under its author license:
-  https://github.com/mrbumpy409/GeneralUser-GS
-  The license text is included at `assets/GeneralUser-GS-LICENSE.txt`.
-
-## Tests
-
-~~~powershell
+```powershell
 cargo test --workspace
-~~~
+```
 
-The suite covers the engine crates, GP8/GPX smoke loading, embedded SoundFont
-parsing and guitar preset presence, the queued MIDI-to-PCM render path,
-delayed MIDI message ordering, and H/P/T/Let Ring parsing with direction
-resolution.
+测试覆盖各引擎 crate、GP8/GPX 实际文件载入、内嵌 SoundFont 解析与吉他音色存在性、MIDI 到 PCM 的渲染链路、延迟消息排序，以及击勾弦、点弦、Let Ring、连音与钢琴双谱表回放等行为。
 
-## License
+## 第三方与许可
 
-MIT. See `LICENSE`.
+- **RustySynth 1.3.8**：Sinshu 的纯 Rust SoundFont 合成器，MIT 许可。上游：<https://github.com/sinshu/rustysynth>
+- **GeneralUser GS 2.0.3**：S. Christian Collins 制作的 SoundFont，可按作者许可随软件分发。上游：<https://github.com/mrbumpy409/GeneralUser-GS>；许可原文在 `assets/GeneralUser-GS-LICENSE.txt`。
+- 软件以 MIT 许可发布，见 [LICENSE](LICENSE)。
