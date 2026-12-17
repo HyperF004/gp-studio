@@ -1,8 +1,6 @@
 //! Application chrome: song header, transport dock, navigation rail, score
 //! stage, welcome screen, status bar and floating dialogs.
 
-use std::time::Duration;
-
 use eframe::egui::{self, Align, Align2, Color32, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, Vec2};
 
 use crate::score::StaffView;
@@ -70,7 +68,7 @@ fn tool_divider(ui: &mut egui::Ui) {
     ui.add_space(3.0);
 }
 
-pub(crate) fn letter_toggle(ui: &mut egui::Ui, label: &str, on: bool, active_fill: Color32, tooltip: &str) -> Response {
+pub(crate) fn letter_toggle(ui: &mut egui::Ui, label: &str, on: bool, active_fill: Color32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
     let hovered = resp.hovered();
     let (fill, stroke, fg) = if on {
@@ -89,7 +87,7 @@ pub(crate) fn letter_toggle(ui: &mut egui::Ui, label: &str, on: bool, active_fil
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.on_hover_text(tooltip)
+    resp
 }
 
 fn play_button(ui: &mut egui::Ui, playing: bool, enabled: bool) -> Response {
@@ -115,7 +113,7 @@ fn play_button(ui: &mut egui::Ui, playing: bool, enabled: bool) -> Response {
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.on_hover_text(if playing { "暂停（空格）" } else { "播放（空格）" })
+    resp
 }
 
 /// Custom seek bar: thin rail, copper elapsed segment and a bright thumb.
@@ -148,8 +146,6 @@ fn timeline_bar(ui: &mut egui::Ui, pos: f64, total: f64, width: f32) -> Option<f
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let tip = format!("{} / {}", crate::fmt_time(pos), crate::fmt_time(total));
-    let _ = resp.on_hover_text(tip);
     seek
 }
 
@@ -249,8 +245,6 @@ impl GpStudio {
                                  if meta.rows > 0 { bits.push(format!("{} 行谱面", meta.rows)); }
                                 ui.add(egui::Label::new(RichText::new(bits.join("  ·  ")).size(11.5).color(MUTED)).truncate());
                             });
-                        } else {
-                            ui.label(RichText::new("本地多轨练习台").size(12.0).color(MUTED_2));
                         }
                     });
                     if has_doc && n_tracks > 0 {
@@ -275,15 +269,14 @@ impl GpStudio {
                                                         ui.selectable_value(&mut track_sel, i, format!("{}  {}", i + 1, name));
                                                     }
                                                 });
-                                            if letter_toggle(ui, "M", track_mute, RED, "静音当前音轨").clicked() {
+                                            if letter_toggle(ui, "M", track_mute, RED).clicked() {
                                                 mute_toggled = true;
                                             }
-                                            if letter_toggle(ui, "S", track_solo, ACCENT, "独奏当前音轨").clicked() {
+                                            if letter_toggle(ui, "S", track_solo, ACCENT).clicked() {
                                                 solo_toggled = true;
                                             }
                                             let vr = flat_slider(ui, &mut self.volume, 64.0, 24.0, true, false);
                                             let vchanged = vr.changed();
-                                            let _ = vr.on_hover_text(format!("总音量 {:.0}%", self.volume * 100.0));
                                             if vchanged {
                                                 vol_changed = true;
                                             }
@@ -338,16 +331,16 @@ impl GpStudio {
                 // ---- main row: playback · timecode · seek bar
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.0;
-                    if icon_button(ui, Icon::SkipStart, 34.0, has_doc, false, "回到开头（Home）").clicked() {
+                    if icon_button(ui, Icon::SkipStart, 34.0, has_doc, false).clicked() {
                         restart = true;
                     }
-                    if icon_button(ui, Icon::ChevronLeft, 32.0, has_doc, false, "上一小节（←）").clicked() {
+                    if icon_button(ui, Icon::ChevronLeft, 32.0, has_doc, false).clicked() {
                         step_bar = -1;
                     }
                     if play_button(ui, self.playing, has_doc).clicked() {
                         toggle_play = true;
                     }
-                    if icon_button(ui, Icon::ChevronRight, 32.0, has_doc, false, "下一小节（→）").clicked() {
+                    if icon_button(ui, Icon::ChevronRight, 32.0, has_doc, false).clicked() {
                         step_bar = 1;
                     }
                     ui.add_space(5.0);
@@ -375,11 +368,11 @@ impl GpStudio {
                         }
                     });
                     ui.add_space(4.0);
-                    toggle_chip(ui, "循环", &mut self.loop_on, true, "播放到结尾后从头循环");
-                    toggle_chip(ui, "跟随", &mut self.follow, true, "播放时自动滚动到当前小节");
-                    toggle_chip(ui, "节拍器", &mut self.metro, true, "播放节拍器提示音");
-                    toggle_chip(ui, "音轨声音", &mut self.sound, true, "播放各音轨的声音（关闭后只保留节拍器）");
-                    toggle_chip(ui, "自动扫弦", &mut self.strum, true, "吉他和弦按弦序错开几毫秒依次拨响；可调方向和间隔");
+                    toggle_chip(ui, "循环", &mut self.loop_on, true);
+                    toggle_chip(ui, "跟随", &mut self.follow, true);
+                    toggle_chip(ui, "节拍器", &mut self.metro, true);
+                    toggle_chip(ui, "音轨声音", &mut self.sound, true);
+                    toggle_chip(ui, "自动扫弦", &mut self.strum, true);
                     if self.strum {
                         egui::ComboBox::from_id_salt("strum-mode").width(54.0)
                             .selected_text(self.strum_mode.label())
@@ -400,7 +393,6 @@ impl GpStudio {
                     tool_label(ui, "总音量");
                     let vr = flat_slider(ui, &mut self.volume, 68.0, 24.0, true, false);
                     let vchanged = vr.changed();
-                    let _ = vr.on_hover_text(format!("总音量 {:.0}%", self.volume * 100.0));
                     if vchanged {
                         self.apply_mix();
                     }
@@ -496,20 +488,20 @@ impl GpStudio {
                 ui.with_layout(Layout::top_down(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     let items = [
-                        (WorkspaceTab::Library, Icon::Library, "乐谱", "乐谱库：打开与最近乐谱"),
-                        (WorkspaceTab::Mixer, Icon::Mixer, "混音", "混音台：音轨、音色、音量与声像"),
-                        (WorkspaceTab::Input, Icon::Input, "输入", "输入与插件：LINE-IN 与本地插件"),
+                        (WorkspaceTab::Library, Icon::Library, "乐谱"),
+                        (WorkspaceTab::Mixer, Icon::Mixer, "混音"),
+                        (WorkspaceTab::Input, Icon::Input, "输入"),
                     ];
-                    for (tab, icon, label, tip) in items {
+                    for (tab, icon, label) in items {
                         let active = self.shell.tab == Some(tab);
-                        let clicked = self.rail_item(ui, icon, label, active, tip);
+                        let clicked = self.rail_item(ui, icon, label, active);
                         if clicked {
                             self.shell.tab = if active { None } else { Some(tab) };
                         }
                     }
                 });
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                    if self.rail_item(ui, Icon::Info, "关于", self.about, "关于 GP Studio") {
+                    if self.rail_item(ui, Icon::Info, "关于", self.about) {
                         about = true;
                     }
                 });
@@ -519,7 +511,7 @@ impl GpStudio {
         }
     }
 
-    fn rail_item(&mut self, ui: &mut egui::Ui, icon: Icon, label: &str, active: bool, tip: &str) -> bool {
+    fn rail_item(&mut self, ui: &mut egui::Ui, icon: Icon, label: &str, active: bool) -> bool {
         let w = RAIL_W - 14.0;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 57.0), Sense::click());
         let hovered = resp.hovered();
@@ -545,7 +537,7 @@ impl GpStudio {
         if hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        resp.on_hover_text(tip).clicked()
+        resp.clicked()
     }
 
     // ------------------------------------------------------------- stage
@@ -649,10 +641,11 @@ impl GpStudio {
                 ui.add_space(92.0);
                 ui.spinner();
                 ui.add_space(12.0);
-                ui.label(bold("正在排版曲谱…", 17.0, TEXT));
-                ui.add_space(4.0);
-                let detail = error.unwrap_or_else(|| "按窗口宽度自动换行，并以设备分辨率绘制每一行".to_string());
-                ui.label(RichText::new(detail).size(12.0).color(MUTED));
+                ui.label(bold(if error.is_some() { "排版失败" } else { "正在排版" }, 17.0, TEXT));
+                if let Some(error) = error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(error).size(12.0).color(RED));
+                }
             });
             self.zoom_overlay(ui, stage_rect);
             return;
@@ -713,7 +706,7 @@ impl GpStudio {
                                 painter.image(tex.id(), strip_rect, uv, Color32::WHITE);
                             } else {
                                 painter.rect_filled(strip_rect, 0.0, Color32::from_rgb(248, 247, 244));
-                                painter.text(Pos2::new(paper_x + paper_w * 0.5, strip_top + strip_h * 0.5), Align2::CENTER_CENTER, "正在排版这条音轨…", FontId::new(11.5, FontFamily::Proportional), MUTED_2);
+                                painter.text(Pos2::new(paper_x + paper_w * 0.5, strip_top + strip_h * 0.5), Align2::CENTER_CENTER, "正在排版", FontId::new(11.5, FontFamily::Proportional), MUTED_2);
                             }
                             if multi {
                                 let color = crate::TRACK_COLORS[ti % crate::TRACK_COLORS.len()];
@@ -815,7 +808,7 @@ impl GpStudio {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
-                            if letter_toggle(ui, "−", false, SURFACE_4, "缩小曲谱（Ctrl + 滚轮向下）").clicked() {
+                            if letter_toggle(ui, "−", false, SURFACE_4).clicked() {
                                 self.zoom = (self.zoom / 1.1).clamp(crate::view::ZOOM_MIN, crate::view::ZOOM_MAX);
                             }
                             let span = crate::view::ZOOM_MAX - crate::view::ZOOM_MIN;
@@ -824,12 +817,11 @@ impl GpStudio {
                             if slider.changed() {
                                 self.zoom = (crate::view::ZOOM_MIN + norm * span).clamp(crate::view::ZOOM_MIN, crate::view::ZOOM_MAX);
                             }
-                            let _ = slider.on_hover_text("拖动自由缩放：50% – 400%，小节会自动重排并始终配合窗口宽度");
-                            if letter_toggle(ui, "+", false, SURFACE_4, "放大曲谱（Ctrl + 滚轮向上）").clicked() {
+                            if letter_toggle(ui, "+", false, SURFACE_4).clicked() {
                                 self.zoom = (self.zoom * 1.1).clamp(crate::view::ZOOM_MIN, crate::view::ZOOM_MAX);
                             }
                             let label = format!("{:.0}%", self.zoom * 100.0);
-                            let reset = ui.add(egui::Label::new(mono(label, 11.5, TEXT)).sense(Sense::click())).on_hover_text("点击恢复 100%");
+                            let reset = ui.add(egui::Label::new(mono(label, 11.5, TEXT)).sense(Sense::click()));
                             if reset.clicked() { self.zoom = 1.0; }
                         });
                     });
@@ -848,37 +840,29 @@ impl GpStudio {
             ui.with_layout(Layout::top_down(Align::Center), |ui| {
                 let avail = ui.available_width();
                 let w = (avail - 56.0).clamp(360.0, 720.0);
-                ui.add_space(((ui.available_height() - 520.0) * 0.28).clamp(14.0, 46.0));
+                ui.add_space(((ui.available_height() - 470.0) * 0.26).clamp(20.0, 68.0));
                 ui.allocate_ui_with_layout(Vec2::new(w, 10.0), Layout::top_down(Align::Center), |ui| {
                     // emblem
                     let (badge, _) = ui.allocate_exact_size(Vec2::new(52.0, 52.0), Sense::hover());
                     ui.painter().circle_filled(badge.center(), 28.0, with_alpha(ACCENT, 22));
                     ui.painter().circle_filled(badge.center(), 23.0, ACCENT);
                     paint_icon(ui.painter(), badge.center(), 26.0, Icon::Tone, ACCENT_DARK, 2.2);
-                    ui.add_space(12.0);
-                    ui.label(eyebrow("本地多轨练习台", ACCENT));
-                    ui.add_space(6.0);
-                    ui.label(bold("把乐队放进同一个播放器。", 30.0, TEXT));
-                    ui.add_space(5.0);
-                    ui.label(RichText::new("打开 Guitar Pro 乐谱，逐轨练习。每条音轨拥有独立的音色、静音、独奏与音量。").size(13.0).color(MUTED));
-                    ui.add_space(20.0);
+                    ui.add_space(14.0);
+                    ui.label(bold("GP Studio", 24.0, TEXT));
+                    ui.add_space(24.0);
                     if accent_button(ui, "打开乐谱", Vec2::new(212.0, 50.0), 15.0, true).clicked() {
                         open_clicked = true;
                     }
-                    ui.add_space(9.0);
-                    ui.label(RichText::new("或将  .gp  /  .gpx  /  .gpif  文件拖到窗口任意位置").size(11.5).color(MUTED_2));
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("Ctrl + O 快速打开").size(10.5).color(FAINT));
-                    ui.add_space(22.0);
+                    ui.add_space(24.0);
 
-                    // three capability cards
+                    // Feature names only.
                     let gap = 10.0;
                     let cw = ((w - gap * 2.0) / 3.0).floor();
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        welcome_feature(ui, cw, Icon::Mixer, "逐轨混音", "独立调节每条音轨的音色、音量与声像");
-                        welcome_feature(ui, cw, Icon::Tone, "标准 MIDI 音源", "内置 SoundFont 与鼓组音色，接口可扩展");
-                        welcome_feature(ui, cw, Icon::Input, "LINE-IN 输入", "接入麦克风或吉他，控制增益、噪声门与监听");
+                        welcome_feature(ui, cw, Icon::Mixer, "逐轨混音");
+                        welcome_feature(ui, cw, Icon::Tone, "标准 MIDI 音源");
+                        welcome_feature(ui, cw, Icon::Input, "LINE-IN 输入");
                     });
 
                     if !recent.is_empty() {
@@ -923,21 +907,11 @@ impl GpStudio {
                     } else {
                         ui.painter().circle_stroke(dot.center(), 3.0, Stroke::new(1.3, MUTED_2));
                     }
-                    if let Some(doc) = &self.current {
-                        let solo = self.mix.iter().filter(|t| t.solo).count();
-                        let muted = self.mix.iter().filter(|t| t.mute).count();
-                        let mut extra = String::new();
-                        if solo > 0 {
-                            extra.push_str(&format!("  ·  {solo} 独奏"));
-                        } else if muted > 0 {
-                            extra.push_str(&format!("  ·  {muted} 静音"));
-                        }
+                    if self.current.is_some() {
                         let view_track = self.mix.get(self.track).map(|t| t.name.clone()).unwrap_or_default();
-                        ui.label(RichText::new(format!("{}  ·  {} 小节  ·  {} 轨  ·  {} 拍位{}", doc.info.format, doc.info.bars, doc.info.tracks.len(), doc.timeline.stops.len(), extra)).size(10.5).color(MUTED_2));
-                        ui.label(RichText::new("·").size(10.5).color(FAINT));
-                        ui.label(RichText::new(format!("谱面：{}. {}", self.track + 1, view_track)).size(10.5).color(MUTED));
+                        ui.label(RichText::new(view_track).size(10.5).color(MUTED));
                     } else {
-                        ui.label(RichText::new("就绪  ·  所有乐谱与音频都在本机处理").size(10.5).color(MUTED_2));
+                        ui.label(RichText::new("就绪").size(10.5).color(MUTED_2));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (adot, _) = ui.allocate_exact_size(Vec2::new(10.0, 16.0), Sense::hover());
@@ -962,15 +936,11 @@ impl GpStudio {
                 ui.painter().galley((mark.center() - g.size() * 0.5).round(), g, ACCENT_DARK);
                 ui.add_space(4.0);
                 ui.label(bold("GP Studio", 19.0, TEXT));
-                ui.label(RichText::new("本地优先的 Guitar Pro 多轨乐谱阅读与跟弹工具。").size(12.5).color(MUTED));
-                ui.add_space(10.0);
-                ui.label(RichText::new("乐谱由 Rust GPIF 解析、布局与 SVG 渲染；音频由 RustySynth、GeneralUser GS 2.0.3 与 cpal 驱动。每条音轨可独立设置音色、静音、独奏、音量与声像。").size(12.0).color(TEXT_SOFT));
+                ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(12.0).color(MUTED));
+                ui.add_space(12.0);
+                ui.label(RichText::new("Rust · eframe/egui · RustySynth · GeneralUser GS · cpal").size(12.0).color(TEXT_SOFT));
                 ui.add_space(8.0);
-                ui.label(RichText::new("支持 .gp（ZIP + GPIF）、.gpx 与裸 .gpif。旧版 .gp3 / .gp4 / .gp5 二进制格式尚未接入。").size(11.5).color(MUTED));
-                ui.add_space(8.0);
-                ui.label(RichText::new("GeneralUser GS 许可证见 assets/GeneralUser-GS-LICENSE.txt。").size(11.0).color(MUTED_2));
-                ui.add_space(4.0);
-                ui.label(RichText::new("MIT License · 2026 HyperF004").size(11.0).color(MUTED_2));
+                ui.label(RichText::new("MIT License · © 2026 HyperF004").size(11.0).color(MUTED_2));
             });
             if !open {
                 self.about = false;
@@ -1015,43 +985,24 @@ impl GpStudio {
                 self.plugins.report_open = false;
             }
         }
-        if let Some((text, at)) = &self.notice {
-            if at.elapsed() < Duration::from_secs(3) {
-                egui::Area::new(egui::Id::unique("gpstudio-toast")).anchor(Align2::CENTER_BOTTOM, [0.0, -42.0]).show(ctx, |ui| {
-                    Frame::NONE
-                        .fill(SURFACE_3)
-                        .stroke(Stroke::new(1.0, LINE_STRONG))
-                        .corner_radius(10)
-                        .inner_margin(Margin::symmetric(16, 9))
-                        .shadow(egui::epaint::Shadow { offset: [0, 5], blur: 16, spread: 0, color: Color32::from_black_alpha(110) })
-                        .show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(TEXT)).wrap_mode(egui::TextWrapMode::Extend));
-                        });
-                });
-                ctx.request_repaint_after(Duration::from_millis(100));
-            }
-        }
     }
 }
 
-fn welcome_feature(ui: &mut egui::Ui, width: f32, icon: Icon, title: &str, description: &str) {
+fn welcome_feature(ui: &mut egui::Ui, width: f32, icon: Icon, title: &str) {
     Frame::NONE
         .fill(SURFACE_1)
         .stroke(Stroke::new(1.0, LINE))
         .corner_radius(12)
-        .inner_margin(Margin::symmetric(14, 12))
+        .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.set_width(width - 30.0);
-            ui.set_min_height(82.0);
+            ui.set_width(width - 24.0);
             ui.vertical(|ui| {
-                ui.set_width(width - 30.0);
-                let (tile, _) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::hover());
-                ui.painter().rect_filled(tile, 8.0, ACCENT_SOFT);
-                paint_icon(ui.painter(), tile.center(), 17.0, icon, ACCENT, 1.7);
-                ui.add_space(7.0);
+                ui.set_width(width - 24.0);
+                let (tile, _) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::hover());
+                ui.painter().rect_filled(tile, 7.0, ACCENT_SOFT);
+                paint_icon(ui.painter(), tile.center(), 16.0, icon, ACCENT, 1.7);
+                ui.add_space(6.0);
                 ui.label(bold(title, 13.5, TEXT));
-                ui.add_space(2.0);
-                ui.add(egui::Label::new(RichText::new(description).size(11.0).color(MUTED)).wrap());
             });
         });
 }

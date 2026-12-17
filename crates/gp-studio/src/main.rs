@@ -362,7 +362,6 @@ struct GpStudio {
     error: Option<String>,
     about: bool,
     follow_key: Option<(usize, usize)>,
-    notice: Option<(String, Instant)>,
     /// Plugin discovery, commands and the report window state.
     plugins: plugins::PluginPanel,
     /// Selected LINE-IN device.
@@ -422,7 +421,6 @@ impl GpStudio {
             error: None,
             about: false,
             follow_key: None,
-            notice: None,
             plugins: plugins::PluginPanel::new(),
             linein_device,
             shell: ui_shell::ShellState::default(),
@@ -498,7 +496,6 @@ impl GpStudio {
         self.apply_mix();
         self.rebuild_clicks();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{title} - GP Studio")));
-        self.notice = Some((format!("已打开 {title} · {} 条音轨", self.mix.len()), Instant::now()));
     }
 
     /// Apply saved mixer levels, timbre, mute/solo, shown tracks and view state
@@ -882,15 +879,10 @@ impl GpStudio {
         self.audio.midi_batch(&batch);
     }
 
-    fn toast(&mut self, text: impl Into<String>) {
-        self.notice = Some((text.into(), Instant::now()));
-    }
-
     // ------------------------------------------------------------------ UI
 
     fn open_dialog_path(&mut self, ctx: &egui::Context, path: PathBuf) {
         if self.current.as_ref().map(|d| &d.info.path) == Some(&path) {
-            self.toast("这份乐谱已经打开");
             return;
         }
         self.open_path(ctx, &path);

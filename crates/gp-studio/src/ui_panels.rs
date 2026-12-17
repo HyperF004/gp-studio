@@ -16,7 +16,7 @@ fn font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
-fn drawer_heading(ui: &mut Ui, title: &str, badge: Option<String>, subtitle: &str) {
+fn drawer_heading(ui: &mut Ui, title: &str, badge: Option<String>) {
     ui.horizontal(|ui| {
         ui.label(bold(title, 18.0, TEXT));
         if let Some(badge) = badge {
@@ -25,20 +25,16 @@ fn drawer_heading(ui: &mut Ui, title: &str, badge: Option<String>, subtitle: &st
             });
         }
     });
-    ui.add_space(2.0);
-    ui.label(RichText::new(subtitle).size(11.5).color(MUTED_2));
 }
 
-fn empty_card(ui: &mut Ui, title: &str, line1: &str, line2: &str, min_h: f32) {
+fn empty_card(ui: &mut Ui, title: &str, min_h: f32) {
     Frame::NONE.fill(SURFACE_2).stroke(Stroke::new(1.0, LINE)).corner_radius(12).inner_margin(Margin::symmetric(16, 22)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.set_min_height(min_h);
         ui.vertical_centered(|ui| {
-            ui.add_space((min_h * 0.22).max(8.0));
+            ui.add_space((min_h * 0.3).max(16.0));
             ui.label(bold(title, 13.5, TEXT_SOFT));
-            ui.add_space(4.0);
-            ui.label(RichText::new(line1).size(11.5).color(MUTED));
-            ui.label(RichText::new(line2).size(11.5).color(MUTED_2));
+            ui.add_space((min_h * 0.3).max(16.0));
         });
     });
 }
@@ -81,7 +77,6 @@ fn library_card(ui: &mut Ui, index: usize, item: &DocInfo, active: bool) -> (boo
     if remove_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let _ = remove_resp.clone().on_hover_text("从乐谱库移除");
     if resp.hovered() && !remove_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -174,10 +169,10 @@ impl GpStudio {
     // ============================================================ library
     fn library_panel(&mut self, ui: &mut Ui) {
         let count = self.library.len();
-        drawer_heading(ui, "乐谱库", Some(format!("{count} 份")), "打开最近练习的乐谱，或从本机选择新文件。");
+        drawer_heading(ui, "乐谱库", Some(format!("{count} 份")));
         ui.add_space(12.0);
         let w = ui.available_width();
-        let opened = accent_button(ui, "+  打开乐谱", Vec2::new(w, 38.0), 13.0, true).on_hover_text("打开 Guitar Pro 乐谱（Ctrl + O）").clicked();
+        let opened = accent_button(ui, "+  打开乐谱", Vec2::new(w, 38.0), 13.0, true).clicked();
         ui.add_space(12.0);
         let mut pick: Option<std::path::PathBuf> = None;
         let mut remove: Option<std::path::PathBuf> = None;
@@ -185,7 +180,7 @@ impl GpStudio {
         egui::ScrollArea::vertical().id_salt("gp-library-scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if self.library.is_empty() {
-                empty_card(ui, "还没有最近乐谱", "点击上方「打开乐谱」，", "或把 .gp / .gpx / .gpif 拖进窗口。", 150.0);
+                empty_card(ui, "还没有最近乐谱", 150.0);
             } else {
                 for (index, item) in self.library.iter().enumerate() {
                     let active = current_path.as_deref() == Some(item.path.as_path());
@@ -222,10 +217,10 @@ impl GpStudio {
         let any_solo = self.mix.iter().any(|t| t.solo);
         let mut select_track: Option<usize> = None;
         let mut toggle_visible: Option<usize> = None;
-        drawer_heading(ui, "混音台", Some(format!("{count} 轨")), "默认单轨：点卡片只切换谱面；\n点「谱」才会叠加显示多条音轨。");
+        drawer_heading(ui, "混音台", Some(format!("{count} 轨")));
         ui.add_space(12.0);
         if self.mix.is_empty() {
-            empty_card(ui, "尚未打开乐谱", "打开乐谱后，这里会列出每条音轨，", "可分别调节音色、音量与声像。", 160.0);
+            empty_card(ui, "尚未打开乐谱", 160.0);
             return;
         }
         egui::ScrollArea::vertical().id_salt("gp-mixer-scroll").auto_shrink([false, false]).show(ui, |ui| {
@@ -255,27 +250,24 @@ impl GpStudio {
                         }
                         ui.label(mono(format!("{:02}", i + 1), 10.0, MUTED_2));
                         let name_color = if active { TEXT } else if audible { TEXT_SOFT } else { MUTED_2 };
-                        let _ = ui.add(egui::Label::new(bold(track.name.clone(), 13.0, name_color)).truncate()).on_hover_text("点击卡片：切换谱面显示，不会打开多轨总谱");
+                        let _ = ui.add(egui::Label::new(bold(track.name.clone(), 13.0, name_color)).truncate());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if crate::ui_shell::letter_toggle(ui, "S", track.solo, ACCENT, "独奏：只听带 S 的音轨").clicked() {
+                            if crate::ui_shell::letter_toggle(ui, "S", track.solo, ACCENT).clicked() {
                                 track.solo = !track.solo;
                                 self.shell.reset_mix = true;
                             }
-                            if crate::ui_shell::letter_toggle(ui, "M", track.mute, RED, "静音这条音轨").clicked() {
+                            if crate::ui_shell::letter_toggle(ui, "M", track.mute, RED).clicked() {
                                 track.mute = !track.mute;
                                 self.shell.reset_mix = true;
                             }
-                            if crate::ui_shell::letter_toggle(ui, "谱", track.visible, ACCENT, "把这条音轨加入 / 移出多轨总谱；只有点「谱」才会同时显示多条音轨").clicked() {
+                            if crate::ui_shell::letter_toggle(ui, "谱", track.visible, ACCENT).clicked() {
                                 toggle_visible = Some(i);
                             }
                         });
                     });
                     if track.drum {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("鼓组").size(11.0).color(MUTED));
-                            ui.label(RichText::new("·  通用 MIDI 打击乐").size(10.5).color(MUTED_2));
-                        });
+                        ui.label(RichText::new("鼓组").size(11.0).color(MUTED));
                     } else {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -304,7 +296,6 @@ impl GpStudio {
                         let sw = (ui.available_width() - 42.0).max(60.0);
                         let vr = flat_slider(ui, &mut track.volume, sw, 20.0, true, false);
                         let changed = vr.changed();
-                        let _ = vr.on_hover_text(format!("音量 {:.0}%", track.volume * 100.0));
                         if changed {
                             self.shell.live_mix = true;
                         }
@@ -320,7 +311,6 @@ impl GpStudio {
                         let pr = flat_slider(ui, &mut track.pan, sw, 20.0, true, false);
                         let changed = pr.changed();
                         let pos_text = if track.pan < 0.49 { format!("L{:.0}", (0.5 - track.pan) * 200.0) } else if track.pan > 0.51 { format!("R{:.0}", (track.pan - 0.5) * 200.0) } else { "居中".to_owned() };
-                        let _ = pr.on_hover_text(format!("声像：{pos_text}"));
                         if changed {
                             self.shell.live_mix = true;
                         }
@@ -353,7 +343,7 @@ impl GpStudio {
     }
 
     fn input_panel(&mut self, ui: &mut Ui) {
-        drawer_heading(ui, "输入与插件", None, "实时乐器输入与本地扩展命令。");
+        drawer_heading(ui, "输入与插件", None);
         ui.add_space(11.0);
         let avail = ui.available_width();
         let seg_w = ((avail - 6.0) / 2.0).floor();
@@ -396,7 +386,7 @@ impl GpStudio {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("未发现输入设备").size(11.5).color(MUTED));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon_button(ui, Icon::Reset, 26.0, true, false, "重新枚举输入设备").clicked() {
+                            if icon_button(ui, Icon::Reset, 26.0, true, false).clicked() {
                                 refresh = true;
                             }
                         });
@@ -421,7 +411,7 @@ impl GpStudio {
                                     ui.selectable_value(&mut selected, idx, label);
                                 }
                             });
-                        if icon_button(ui, Icon::Reset, 28.0, true, false, "重新枚举输入设备").clicked() {
+                        if icon_button(ui, Icon::Reset, 28.0, true, false).clicked() {
                             refresh = true;
                         }
                     });
@@ -445,8 +435,7 @@ impl GpStudio {
                 } else {
                     accent_button(ui, label, Vec2::new(bw, 36.0), 12.5, enabled)
                 };
-                let hint = if running { "停止采集并释放输入设备" } else if devices.is_empty() { "没有可用的输入设备" } else { "打开所选输入设备开始采集（监听默认关闭）" };
-                if resp.on_hover_text(hint).clicked() {
+                if resp.clicked() {
                     toggle = true;
                 }
             });
@@ -473,12 +462,12 @@ impl GpStudio {
                     ui.set_width(ui.available_width());
                     ui.label(bold("监听与增益", 13.5, TEXT_SOFT));
                     ui.add_space(7.0);
-                    toggle_chip(ui, "监听输出", &mut params.monitor_enabled, true, "将输入信号输出到扬声器或耳机");
+                    toggle_chip(ui, "监听输出", &mut params.monitor_enabled, true);
                     if params.monitor_enabled {
                         ui.add_space(4.0);
                         Frame::NONE.fill(AMBER_SOFT).corner_radius(7).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(RichText::new("监听可能产生啸叫（回授），建议使用耳机或降低增益。").size(10.5).color(Color32::from_rgb(232, 196, 148)));
+                            ui.label(RichText::new("可能啸叫").size(10.5).color(Color32::from_rgb(232, 196, 148)));
                         });
                     }
                     ui.add_space(8.0);
@@ -502,8 +491,8 @@ impl GpStudio {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        toggle_chip(ui, "噪声门", &mut params.gate_enabled, true, "低于门限的输入会被静音，减少底噪");
-                        toggle_chip(ui, "限幅器", &mut params.limiter_enabled, true, "限制监听输出峰值（仅监听时生效）");
+                        toggle_chip(ui, "噪声门", &mut params.gate_enabled, true);
+                        toggle_chip(ui, "限幅器", &mut params.limiter_enabled, true);
                     });
                     ui.add_space(2.0);
                     let gate_active = params.gate_enabled;
@@ -565,7 +554,7 @@ impl GpStudio {
                 ui.label(bold("本地插件", 13.5, TEXT_SOFT));
                 ui.label(RichText::new(format!("{} 个", self.plugins.entries.len())).size(10.5).color(MUTED_2));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if soft_button(ui, "重新扫描", Vec2::new(76.0, 27.0), 11.0, true).on_hover_text("重新扫描 plugins/ 目录").clicked() {
+                    if soft_button(ui, "重新扫描", Vec2::new(76.0, 27.0), 11.0, true).clicked() {
                         reload = true;
                     }
                 });
@@ -575,8 +564,6 @@ impl GpStudio {
                 Frame::NONE.fill(SURFACE_2).stroke(Stroke::new(1.0, LINE)).corner_radius(12).inner_margin(Margin::symmetric(14, 14)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(bold("尚未安装插件", 13.0, TEXT_SOFT));
-                    ui.add_space(3.0);
-                    ui.label(RichText::new("把插件放进 plugins/ 目录，然后点击「重新扫描」。").size(11.5).color(MUTED));
                 });
             } else {
                 for index in 0..self.plugins.entries.len() {
@@ -591,15 +578,12 @@ impl GpStudio {
                         });
                         ui.add_space(3.0);
                         let state_color = if entry.ready { GREEN } else { MUTED_2 };
-                        let state_resp = ui.horizontal(|ui| {
+                        ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             let (d, _) = ui.allocate_exact_size(Vec2::new(9.0, 16.0), Sense::hover());
                             ui.painter().circle_filled(d.center(), 3.0, state_color);
                             ui.label(RichText::new(&entry.state).size(11.0).color(state_color));
-                        }).response;
-                        if !entry.detail.is_empty() {
-                            let _ = state_resp.on_hover_text(&entry.detail);
-                        }
+                        });
                         if entry.ready && !entry.commands.is_empty() {
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
@@ -607,16 +591,11 @@ impl GpStudio {
                                 for command in &entry.commands {
                                     let label = crate::plugins::command_label(command);
                                     let resp = soft_button(ui, label, Vec2::new(64.0, 28.0), 11.5, has_doc);
-                                    let resp = if has_doc { resp.on_hover_text(format!("运行 {}", entry.name)) } else { resp.on_hover_text("先打开一个乐谱文件") };
                                     if resp.clicked() {
                                         pending = Some((index, command.clone()));
                                     }
                                 }
                             });
-                            if !has_doc {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new("打开乐谱后即可运行插件命令。").size(10.5).color(MUTED_2));
-                            }
                         }
                     });
                     ui.add_space(8.0);

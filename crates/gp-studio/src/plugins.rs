@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use gp_plugin_api::{DocumentInfo, Report, TrackInfo};
-use gp_plugin_host::{PluginHost, PluginState};
+use gp_plugin_host::PluginHost;
 
 use crate::score::{LoadedDoc, TrackAudio};
 
@@ -22,8 +22,6 @@ pub struct PluginEntry {
     pub state: String,
     pub ready: bool,
     pub commands: Vec<String>,
-    /// Why a plugin is not ready; shown as hover text.
-    pub detail: String,
 }
 
 /// A report captured from a plugin, kept until the user closes the window.
@@ -131,10 +129,6 @@ impl PluginPanel {
                     continue;
                 }
                 seen.push(id.clone());
-                let detail = match &plugin.state {
-                    PluginState::Invalid(reason) | PluginState::Faulted(reason) => reason.clone(),
-                    PluginState::Ready => String::new(),
-                };
                 self.entries.push(PluginEntry {
                     host: host_index,
                     id,
@@ -143,7 +137,6 @@ impl PluginPanel {
                     state: plugin.state.label().to_string(),
                     ready: plugin.state.is_ready(),
                     commands: plugin.manifest.commands.clone(),
-                    detail,
                 });
             }
         }
@@ -276,7 +269,6 @@ mod tests {
         // instead of being called.
         assert!(panel.entries.iter().all(|e| !e.ready));
         assert_eq!(panel.entries[0].state, "不可用");
-        assert!(panel.entries[0].detail.contains("missing.dll"));
         assert_eq!(panel.entries[0].version, "1.2.3");
         assert_eq!(panel.entries[0].commands, vec!["analyze".to_string()]);
         let err = panel.invoke(0, "analyze", None).unwrap_err();

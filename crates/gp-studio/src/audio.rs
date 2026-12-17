@@ -61,7 +61,7 @@ impl AudioEngine {
                 _stream: Some(stream),
                 linein,
                 linein_input: Mutex::new(LineInInput::new()),
-                status: "GeneralUser GS · MIDI 音源已就绪".to_string(),
+                status: "GeneralUser GS".to_string(),
                 running: true,
             },
             Err(e) => {

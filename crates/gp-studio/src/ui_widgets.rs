@@ -117,7 +117,7 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, 
 }
 
 /// Square icon button with hover/active feedback. 'active' paints a copper tile.
-pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, enabled: bool, active: bool, tooltip: &str) -> Response {
+pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, enabled: bool, active: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), if enabled { Sense::click() } else { Sense::hover() });
     let hovered = enabled && resp.hovered();
     let pressed = enabled && resp.is_pointer_button_down_on();
@@ -146,7 +146,7 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, enabled: bool, active: bo
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.on_hover_text(tooltip)
+    resp
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,8 +155,8 @@ pub enum ButtonTone {
     Soft,
 }
 
-/// Fully painted text button. Returns the egui Response so callers can attach
-/// tooltips or inspect .clicked() / .changed().
+/// Fully painted text button. Returns the egui Response so callers can inspect
+/// .clicked() / .changed().
 pub fn text_button(ui: &mut Ui, label: &str, size: Vec2, font_size: f32, tone: ButtonTone, enabled: bool) -> Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
@@ -212,7 +212,7 @@ pub fn soft_button(ui: &mut Ui, label: &str, size: Vec2, font_size: f32, enabled
 }
 
 /// Checkable pill used for transport / practice toggles. Copper fill + dot when on.
-pub fn toggle_chip(ui: &mut Ui, label: &str, on: &mut bool, enabled: bool, tooltip: &str) -> bool {
+pub fn toggle_chip(ui: &mut Ui, label: &str, on: &mut bool, enabled: bool) -> bool {
     let font = FontId::new(12.0, FontFamily::Proportional);
     let color = if !enabled { FAINT } else if *on { ACCENT } else { TEXT_SOFT };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
@@ -246,7 +246,6 @@ pub fn toggle_chip(ui: &mut Ui, label: &str, on: &mut bool, enabled: bool, toolt
     if changed {
         *on = !*on;
     }
-    let _ = resp.on_hover_text(tooltip);
     changed
 }
 
@@ -321,4 +320,3 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
         s
     }
 }
-
