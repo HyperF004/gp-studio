@@ -1,13 +1,14 @@
 //! Application chrome: song header, transport dock, navigation rail, score
 //! stage, welcome screen, status bar and floating dialogs.
 
-use eframe::egui::{self, Align, Align2, Color32, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, Vec2};
+use eframe::egui::{self, Align, Align2, Color32, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect, Response, RichText, Sense, Stroke, Vec2};
 use gp_render::timeline::{Stop, Timeline};
 
 use crate::score::StaffView;
+mod fx;
 use crate::ui_theme::*;
 use crate::ui_widgets::*;
-use crate::{GpStudio, PreparedView, StrumMode};
+use crate::{db_to_linear, GpStudio, PreparedView, StrumMode};
 
 pub const RAIL_W: f32 = 68.0;
 pub const DRAWER_W: f32 = 304.0;
@@ -72,17 +73,16 @@ fn tool_divider(ui: &mut egui::Ui) {
 pub(crate) fn letter_toggle(ui: &mut egui::Ui, label: &str, on: bool, active_fill: Color32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
     let hovered = resp.hovered();
-    let (fill, stroke, fg) = if on {
-        (active_fill, active_fill, Color32::from_rgb(26, 19, 14))
+    // Flat: filled square, no outline. `active_fill` paints solid with white
+    // glyph when on (blue for solo, red for mute); off is neutral fill.
+    let (fill, fg) = if on {
+        (active_fill, Color32::WHITE)
     } else if hovered {
-        (SURFACE_4, LINE_STRONG, TEXT)
+        (SURFACE_4, TEXT)
     } else {
-        (SURFACE_2, LINE_STRONG, MUTED)
+        (SURFACE_2, MUTED)
     };
-    ui.painter().rect_filled(rect, 7.0, fill);
-    if !on {
-        ui.painter().rect_stroke(rect.shrink(0.5), 7.0, Stroke::new(1.0, stroke), StrokeKind::Inside);
-    }
+    ui.painter().rect_filled(rect, 8.0, fill);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), bold_font(11.0), fg);
     ui.painter().galley((rect.center() - galley.size() * 0.5).round(), galley, fg);
     if hovered {
@@ -92,25 +92,23 @@ pub(crate) fn letter_toggle(ui: &mut egui::Ui, label: &str, on: bool, active_fil
 }
 
 fn play_button(ui: &mut egui::Ui, playing: bool, enabled: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(46.0, 46.0), if enabled { Sense::click() } else { Sense::hover() });
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(44.0, 44.0), if enabled { Sense::click() } else { Sense::hover() });
     let hovered = enabled && resp.hovered();
     let pressed = enabled && resp.is_pointer_button_down_on();
     let center = rect.center();
-    let r = 23.0;
+    let r = 22.0;
     let (fill, fg) = if !enabled {
         (SURFACE_2, MUTED_2)
     } else if pressed {
-        (ACCENT_PRESSED, ACCENT_DARK)
+        (ACCENT_PRESSED, Color32::WHITE)
     } else if hovered {
-        (ACCENT_HOVER, ACCENT_DARK)
+        (ACCENT_HOVER, Color32::WHITE)
     } else {
-        (ACCENT, ACCENT_DARK)
+        (ACCENT, Color32::WHITE)
     };
-    if enabled {
-        ui.painter().circle_filled(center, r + 3.0, with_alpha(ACCENT, if playing { 42 } else if hovered { 32 } else { 18 }));
-    }
+    // Flat circular tint button — no halo ring.
     ui.painter().circle_filled(center, r, fill);
-    paint_icon(ui.painter(), center, 22.0, if playing { Icon::Pause } else { Icon::Play }, fg, 2.0);
+    paint_icon(ui.painter(), center, 21.0, if playing { Icon::Pause } else { Icon::Play }, fg, 2.0);
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -128,7 +126,9 @@ fn stop_at_time(timeline: &Timeline, pos: f64) -> Option<&Stop> {
 /// the top line of the first staff through the bottom line of the last staff,
 /// so the space between separately rendered tracks is not included. One pass
 /// over the stops keeps this cheap enough to refresh every frame.
-fn staff_spans_by_row(timeline: &Timeline, rows_n: usize) -> Vec<Option<(f64, f64)>> {
+/// Per-row staff extents from a timeline's stops. Computed once when a
+/// rendered track lands in `main::PreparedTrack`; the paint loop only reads.
+pub(crate) fn staff_spans_by_row(timeline: &Timeline, rows_n: usize) -> Vec<Option<(f64, f64)>> {
     let mut spans: Vec<Option<(f64, f64)>> = vec![None; rows_n];
     for stop in &timeline.stops {
         let Some(span) = spans.get_mut(stop.page) else { continue; };
@@ -151,14 +151,14 @@ struct StackedSpan {
 /// Ink extent of an entire stacked card on one row: first shown track's top
 /// line through last shown track's bottom line. `spans` is indexed by track;
 /// strip positions are offsets into `visible`, since only shown tracks stack.
-fn stacked_staff_span(visible: &[usize], spans: &[Vec<Option<(f64, f64)>>], row: usize) -> Option<StackedSpan> {
-    let span_at = |ti: usize| spans.get(ti).and_then(|rows| rows.get(row)).copied().flatten();
+fn stacked_staff_span(visible: &[usize], spans: &[&Vec<Option<(f64, f64)>>], row: usize) -> Option<StackedSpan> {
+    let span_at = |ti: usize| spans.get(ti).and_then(|rows| rows.get(row).copied()).flatten();
     let (top_strip, top_mm) = visible.iter().enumerate().find_map(|(k, &ti)| span_at(ti).map(|(top, _)| (k, top)))?;
     let (bottom_strip, bottom_mm) = visible.iter().enumerate().rev().find_map(|(k, &ti)| span_at(ti).map(|(_, bottom)| (k, bottom)))?;
     Some(StackedSpan { top_strip, top_mm, bottom_strip, bottom_mm })
 }
 
-/// Paint the copper playhead on its own track strip. `stop` already carries
+/// Paint the playhead on its own track strip. `stop` already carries
 /// the staff's vertical extent in paper millimetres.
 fn paint_playhead(painter: &egui::Painter, stop: &Stop, strip_top: f32, paper_x: f32, paper_w: f32, total_width_mm: f64, height_mm: f64, strip_h: f32) {
     let sx = if stop.center { (stop.x_mm + stop.x_end_mm) * 0.5 } else { stop.x_mm };
@@ -167,9 +167,9 @@ fn paint_playhead(painter: &egui::Painter, stop: &Stop, strip_top: f32, paper_x:
     let x2 = paper_x + (stop.x_end_mm as f32 / total_width_mm as f32) * paper_w;
     let y1 = strip_top + (stop.y_top_mm as f32 / height_mm as f32) * strip_h;
     let y2 = strip_top + (stop.y_bottom_mm as f32 / height_mm as f32) * strip_h;
-    painter.rect_filled(Rect::from_min_max(Pos2::new(x1, y1), Pos2::new(x2.max(x1 + 2.0), y2)), 2.0, Color32::from_rgba_unmultiplied(228, 162, 98, 34));
-    painter.line_segment([Pos2::new(x, y1), Pos2::new(x, y2)], Stroke::new(2.0, Color32::from_rgb(200, 124, 64)));
-    painter.circle_filled(Pos2::new(x, y1), 3.2, Color32::from_rgb(200, 124, 64));
+    painter.rect_filled(Rect::from_min_max(Pos2::new(x1, y1), Pos2::new(x2.max(x1 + 2.0), y2)), 2.0, Color32::from_rgba_unmultiplied(10, 132, 255, 36));
+    painter.line_segment([Pos2::new(x, y1), Pos2::new(x, y2)], Stroke::new(2.0, ACCENT));
+    painter.circle_filled(Pos2::new(x, y1), 3.2, ACCENT);
 }
 
 /// In a stacked multi-track card, one closing barline runs down the left of
@@ -200,16 +200,16 @@ fn timeline_bar(ui: &mut egui::Ui, pos: f64, total: f64, width: f32) -> Option<f
         }
     }
     let shown_ratio = if let Some(t) = seek { if total > 0.0 { (t / total) as f32 } else { 0.0 } } else { ratio };
-    ui.painter().rect_filled(track, 3.0, SURFACE_3);
+    ui.painter().rect_filled(track, 2.5, SURFACE_3);
     if shown_ratio > 0.0 {
         let fill = Rect::from_min_max(track.min, Pos2::new(track.left() + track.width() * shown_ratio, track.max.y));
-        ui.painter().rect_filled(fill, 3.0, ACCENT);
+        ui.painter().rect_filled(fill, 2.5, ACCENT);
     }
     let hx = track.left() + track.width() * shown_ratio;
     let center = Pos2::new(hx, rect.center().y);
-    ui.painter().circle_filled(center, if hovered || resp.dragged() { 7.0 } else { 6.0 }, with_alpha(ACCENT, if hovered || resp.dragged() { 56 } else { 30 }));
-    ui.painter().circle_filled(center, if hovered || resp.dragged() { 5.2 } else { 4.6 }, if hovered || resp.dragged() { ACCENT_HOVER } else { ACCENT });
-    ui.painter().circle_filled(center, 1.8, ACCENT_DARK);
+    let r = if hovered || resp.dragged() { 6.5 } else { 5.5 };
+    ui.painter().circle_filled(center + Vec2::new(0.0, 0.8), r, Color32::from_black_alpha(70));
+    ui.painter().circle_filled(center, r, Color32::WHITE);
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -318,9 +318,8 @@ impl GpStudio {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.allocate_ui_with_layout(Vec2::new(right_w, 38.0), Layout::left_to_right(Align::Center), |ui| {
                                 Frame::NONE
-                                    .fill(SURFACE_1)
-                                    .stroke(Stroke::new(1.0, LINE))
-                                    .corner_radius(11)
+                                    .fill(SURFACE_2)
+                                    .corner_radius(10)
                                     .inner_margin(Margin::symmetric(8, 4))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
@@ -411,7 +410,7 @@ impl GpStudio {
                         step_bar = 1;
                     }
                     ui.add_space(5.0);
-                    let time_color = if self.playing { ACCENT } else { TEXT };
+                    let time_color = TEXT;
                     ui.label(RichText::new(crate::fmt_time(self.pos)).font(FontId::new(16.0, FontFamily::Monospace)).color(time_color));
                     ui.label(RichText::new(format!("/ {}", crate::fmt_time(total))).font(FontId::new(11.5, FontFamily::Monospace)).color(MUTED_2));
                     ui.add_space(8.0);
@@ -547,6 +546,7 @@ impl GpStudio {
     // ------------------------------------------------------------- nav rail
     fn rail_panel(&mut self, ui: &mut egui::Ui) {
         let mut about = false;
+        let mut settings = false;
         egui::Panel::left("gp-rail")
             .exact_size(RAIL_W)
             .resizable(false)
@@ -571,10 +571,16 @@ impl GpStudio {
                     if self.rail_item(ui, Icon::Info, "关于", self.about) {
                         about = true;
                     }
+                    if self.rail_item(ui, Icon::Gear, "设置", self.settings_open) {
+                        settings = true;
+                    }
                 });
             });
         if about {
             self.about = true;
+        }
+        if settings {
+            self.settings_open = true;
         }
     }
 
@@ -582,20 +588,17 @@ impl GpStudio {
         let w = RAIL_W - 14.0;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 57.0), Sense::click());
         let hovered = resp.hovered();
-        let (fill, border) = if active {
-            (ACCENT_SOFT, ACCENT_LINE)
+        // Flat sidebar selection: a neutral raised fill + tinted glyph.
+        // No side bar, no outline — state reads from fill and icon colour.
+        let fill = if active {
+            SURFACE_3
         } else if hovered {
-            (SURFACE_2, LINE_STRONG)
+            SURFACE_2
         } else {
-            (Color32::TRANSPARENT, Color32::TRANSPARENT)
+            Color32::TRANSPARENT
         };
         if fill != Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, 12.0, fill);
-            ui.painter().rect_stroke(rect.shrink(0.5), 12.0, Stroke::new(1.0, border), StrokeKind::Inside);
-        }
-        if active {
-            let bar = Rect::from_min_max(Pos2::new(rect.left() - 7.0, rect.top() + 13.0), Pos2::new(rect.left() - 4.0, rect.bottom() - 13.0));
-            ui.painter().rect_filled(bar, 1.5, ACCENT);
+            ui.painter().rect_filled(rect, 10.0, fill);
         }
         let fg = if active { ACCENT } else if hovered { TEXT } else { MUTED };
         paint_icon(ui.painter(), Pos2::new(rect.center().x, rect.top() + 21.0), 22.0, icon, fg, 1.75);
@@ -610,7 +613,16 @@ impl GpStudio {
     // ------------------------------------------------------------- stage
     fn stage(&mut self, ui: &mut egui::Ui) {
         if self.current.is_none() {
-            self.welcome(ui);
+            if self.opening.is_some() {
+                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    ui.add_space(92.0);
+                    ui.spinner();
+                    ui.add_space(12.0);
+                    ui.label(bold("正在打开乐谱…", 17.0, TEXT));
+                });
+            } else {
+                self.welcome(ui);
+            }
             return;
         }
         let ctx = ui.ctx().clone();
@@ -638,7 +650,32 @@ impl GpStudio {
         let plan = {
             let Some(doc) = self.current.as_ref() else { return; };
             let focus = if multi { None } else { Some(self.track) };
-            crate::view::plan_layout(&doc.layout, &doc.score_model, self.voice, self.staff, raw_w, self.zoom, dpr, focus)
+            // Steady-state playback repaints at 60 fps with identical inputs;
+            // `plan_layout` recomputes per-bar rhythm weights + line-break
+            // slices on every call. Cache keyed by (score identity, exact
+            // input bits) so only a real parameter change replans.
+            let cache_key = (
+                std::sync::Arc::as_ptr(&doc.layout) as usize,
+                self.voice,
+                crate::view::staff_index(self.staff) as usize,
+                focus,
+                raw_w.to_bits(),
+                self.zoom.to_bits(),
+                dpr.to_bits(),
+            );
+            let hit = self
+                .plan_cache
+                .as_ref()
+                .filter(|(k, _)| *k == cache_key)
+                .map(|(_, p)| p.clone());
+            match hit {
+                Some(cached) => cached,
+                None => {
+                    let fresh = crate::view::plan_layout(&doc.layout, &doc.score_model, self.voice, self.staff, raw_w, self.zoom, dpr, focus);
+                    self.plan_cache = Some((cache_key, fresh.clone()));
+                    fresh
+                }
+            }
         };
 
         // Debounce continuous zoom gestures so the worker coalesces them into
@@ -694,6 +731,7 @@ impl GpStudio {
                 rows_count: plan.slices.len(),
                 tracks: (0..self.mix.len()).map(|_| None).collect(),
                 errors: vec![None; self.mix.len()],
+                pending_rows: std::collections::VecDeque::new(),
             });
         }
 
@@ -740,10 +778,13 @@ impl GpStudio {
             let playheads: Vec<Option<&Stop>> = view.tracks.iter().map(|track| {
                 track.as_ref().and_then(|track| stop_at_time(&track.timeline, self.pos))
             }).collect();
-            // Per-track staff extents per row are reused for the group's left
-            // closing barline. Only actual staff lines count, not paper margins.
-            let staff_spans: Vec<Vec<Option<(f64, f64)>>> = view.tracks.iter().map(|track| {
-                track.as_ref().map(|track| staff_spans_by_row(&track.timeline, rows_n)).unwrap_or_else(|| vec![None; rows_n])
+            // Per-track staff extents per row are precomputed on the track
+            // (see `PreparedTrack::staff_spans`) and reused for the group's
+            // left closing barline. Only actual staff lines count, not paper
+            // margins. Absent tracks contribute an all-None row set.
+            let empty_spans: Vec<Option<(f64, f64)>> = vec![None; rows_n];
+            let staff_spans: Vec<&Vec<Option<(f64, f64)>>> = view.tracks.iter().map(|track| {
+                track.as_ref().map(|t| &t.staff_spans).unwrap_or(&empty_spans)
             }).collect();
             let follow_key_now = if self.follow && self.playing { current_stop.map(|s| (s.page, s.system)) } else { None };
             if follow_key_now.is_some() && follow_key_now != self.follow_key {
@@ -770,16 +811,15 @@ impl GpStudio {
                         }
                         if !block_rect.intersects(clip.expand(40.0)) { continue; }
 
-                        // Soft drop shadow behind the paper/card, then one
-                        // continuous white sheet for all visible staves.
-                        painter.rect_filled(Rect::from_min_size(Pos2::new(paper_x + 1.0, block_top + 5.0), paper_rect.size()).expand(5.0), 10.0, Color32::from_black_alpha(110));
-                        painter.rect_filled(paper_rect, 3.0, Color32::WHITE);
+                        // One soft shadow under the white sheet (flat card).
+                        painter.rect_filled(Rect::from_min_size(Pos2::new(paper_x, block_top + 4.0), paper_rect.size()).expand(4.0), 8.0, Color32::from_black_alpha(90));
+                        painter.rect_filled(paper_rect, 4.0, Color32::WHITE);
 
                         for (k, &ti) in visible.iter().enumerate() {
                             let strip_top = block_top + k as f32 * strip_h;
                             let strip_rect = Rect::from_min_size(Pos2::new(paper_x, strip_top), Vec2::new(paper_w, strip_h));
                             let ready = view.tracks.get(ti).and_then(|t| t.as_ref()).is_some();
-                            if let Some(tex) = view.tracks.get(ti).and_then(|t| t.as_ref()).and_then(|t| t.textures.get(row)) {
+                            if let Some(Some(tex)) = view.tracks.get(ti).and_then(|t| t.as_ref()).and_then(|t| t.textures.get(row)) {
                                 painter.image(tex.id(), strip_rect, uv, Color32::WHITE);
                             } else {
                                 painter.rect_filled(strip_rect, 0.0, Color32::from_rgb(248, 247, 244));
@@ -876,9 +916,8 @@ impl GpStudio {
             .fixed_pos(pos)
             .show(&ctx, |ui| {
                 Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(21, 24, 29, 242))
-                    .stroke(Stroke::new(1.0, LINE_STRONG))
-                    .corner_radius(12)
+                    .fill(Color32::from_rgba_unmultiplied(28, 28, 30, 245))
+                    .corner_radius(14)
                     .inner_margin(Margin::symmetric(9, 7))
                     .shadow(egui::epaint::Shadow { offset: [0, 5], blur: 16, spread: 0, color: Color32::from_black_alpha(110) })
                     .show(ui, |ui| {
@@ -920,8 +959,7 @@ impl GpStudio {
                 ui.allocate_ui_with_layout(Vec2::new(w, 10.0), Layout::top_down(Align::Center), |ui| {
                     // emblem
                     let (badge, _) = ui.allocate_exact_size(Vec2::new(52.0, 52.0), Sense::hover());
-                    ui.painter().circle_filled(badge.center(), 28.0, with_alpha(ACCENT, 22));
-                    ui.painter().circle_filled(badge.center(), 23.0, ACCENT);
+                    ui.painter().circle_filled(badge.center(), 24.0, ACCENT);
                     paint_icon(ui.painter(), badge.center(), 26.0, Icon::Tone, ACCENT_DARK, 2.2);
                     ui.add_space(14.0);
                     ui.label(bold("GP Studio", 24.0, TEXT));
@@ -999,11 +1037,91 @@ impl GpStudio {
             });
     }
 
+    // ------------------------------------------------------------- settings + fx editor
+    /// Settings window: the Facet physical-modeling switch lives here.
+    /// Toggling it re-routes electric guitars between Facet+pedals and the
+    /// SoundFont, and the mixer cards swap their timbre picker accordingly.
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = true;
+        let frame = Frame::NONE.fill(SURFACE_1).corner_radius(16).inner_margin(Margin::symmetric(18, 16));
+        egui::Window::new("设置").open(&mut open).collapsible(false).resizable(false).frame(frame).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(bold("拟真音源", 14.0, TEXT));
+            ui.add_space(2.0);
+            ui.label(RichText::new("SONFORM: Facet 物理建模六弦吉他 + WT-Duskboard 效果链。关闭后所有轨道（含电吉他）回到 MIDI SoundFont。").size(11.5).color(MUTED));
+            ui.add_space(10.0);
+            let mut changed = false;
+            let mut on = self.prefs.app.facet_enabled;
+            if toggle_chip(ui, "拟真音源（Facet）", &mut on, true) {
+                self.prefs.app.facet_enabled = on;
+                self.audio.set_facet_enabled(on);
+                changed = true;
+            }
+            ui.add_space(10.0);
+            // `flat_slider` is a 0..1 normalized control: map the real dB
+            // and ms ranges to/from it (feeding raw dB/ms straight in was
+            // the bug that dragged these settings to 0.0 dB and 1 ms).
+            const GAIN_LO: f32 = -12.0;
+            const GAIN_HI: f32 = 12.0;
+            let mut gain_norm = ((self.prefs.app.facet_gain_db - GAIN_LO) / (GAIN_HI - GAIN_LO)).clamp(0.0, 1.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("Facet 增益").size(11.5).color(TEXT_SOFT));
+                let sw = (ui.available_width() - 52.0).max(80.0);
+                let resp = flat_slider(ui, &mut gain_norm, sw, 20.0, on, false);
+                if resp.changed() {
+                    let gain_db = (GAIN_LO + gain_norm * (GAIN_HI - GAIN_LO)).clamp(GAIN_LO, GAIN_HI);
+                    self.prefs.app.facet_gain_db = gain_db;
+                    self.audio.set_facet_params(db_to_linear(gain_db), self.prefs.app.facet_release_ms);
+                    changed = true;
+                }
+                ui.label(mono(format!("{:+.1} dB", self.prefs.app.facet_gain_db), 10.5, MUTED));
+            });
+            ui.add_space(6.0);
+            const RELEASE_MAX_MS: f32 = 400.0;
+            let mut release_norm = (self.prefs.app.facet_release_ms / RELEASE_MAX_MS).clamp(0.0, 1.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("延音跟随").size(11.5).color(TEXT_SOFT));
+                let sw = (ui.available_width() - 64.0).max(80.0);
+                let resp = flat_slider(ui, &mut release_norm, sw, 20.0, on, false);
+                if resp.changed() {
+                    let release = (release_norm * RELEASE_MAX_MS).clamp(0.0, RELEASE_MAX_MS);
+                    self.prefs.app.facet_release_ms = release;
+                    self.audio.set_facet_params(db_to_linear(self.prefs.app.facet_gain_db), release);
+                    changed = true;
+                }
+                ui.label(mono(format!("{:.0} ms", self.prefs.app.facet_release_ms), 10.5, MUTED));
+            });
+            ui.label(RichText::new("增益是进入效果链前的输入电平（推高会让过载更饱和）；音量请用混音卡片推子。").size(11.0).color(MUTED_2));
+            ui.label(RichText::new("延音跟随 = 音符松开后 Facet 总线的淡出时长；0 = 引擎自然衰减。").size(11.0).color(MUTED_2));
+            ui.add_space(8.0);
+            if soft_button(ui, "恢复默认（+6 dB / 90 ms）", Vec2::new(196.0, 26.0), 11.5, true).clicked() {
+                self.prefs.app.facet_gain_db = 6.0;
+                self.prefs.app.facet_release_ms = 90.0;
+                self.audio.set_facet_params(db_to_linear(6.0), 90.0);
+                changed = true;
+            }
+            if changed {
+                self.prefs_dirty_at = Some(std::time::Instant::now());
+            }
+        });
+        if !open {
+            self.settings_open = false;
+        }
+    }
+
+
     // ------------------------------------------------------------- floating dialogs
     pub(crate) fn popup(&mut self, ctx: &egui::Context) {
+        self.settings_window(ctx);
+        self.fx_editor_window(ctx);
         if self.about {
             let mut open = true;
-            let frame = Frame::NONE.fill(SURFACE_1).stroke(Stroke::new(1.0, LINE_STRONG)).corner_radius(12).inner_margin(Margin::symmetric(18, 16));
+            let frame = Frame::NONE.fill(SURFACE_1).corner_radius(16).inner_margin(Margin::symmetric(18, 16));
             egui::Window::new("关于 GP Studio").open(&mut open).collapsible(false).resizable(false).frame(frame).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 ui.set_width(430.0);
                 let (mark, _) = ui.allocate_exact_size(Vec2::new(38.0, 38.0), Sense::hover());
@@ -1024,7 +1142,7 @@ impl GpStudio {
         }
         if let Some(err) = self.error.clone() {
             let mut open = true;
-            let frame = Frame::NONE.fill(SURFACE_1).stroke(Stroke::new(1.0, LINE_STRONG)).corner_radius(12).inner_margin(Margin::symmetric(18, 16));
+            let frame = Frame::NONE.fill(SURFACE_1).corner_radius(16).inner_margin(Margin::symmetric(18, 16));
             egui::Window::new("打不开这份乐谱").open(&mut open).collapsible(false).resizable(false).frame(frame).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 ui.set_width(430.0);
                 ui.label(RichText::new(err).size(12.0).color(TEXT_SOFT));
@@ -1040,7 +1158,7 @@ impl GpStudio {
         if self.plugins.report_open {
             let mut open = true;
             if let Some(report) = &self.plugins.report {
-                let frame = Frame::NONE.fill(SURFACE_1).stroke(Stroke::new(1.0, LINE_STRONG)).corner_radius(12).inner_margin(Margin::symmetric(18, 16));
+                let frame = Frame::NONE.fill(SURFACE_1).corner_radius(16).inner_margin(Margin::symmetric(18, 16));
                 egui::Window::new(report.title.as_str()).open(&mut open).collapsible(false).resizable(true).frame(frame).default_width(460.0).show(ctx, |ui| {
                     ui.label(RichText::new(&report.subtitle).size(11.5).color(MUTED));
                     ui.add_space(6.0);
@@ -1067,8 +1185,7 @@ impl GpStudio {
 fn welcome_feature(ui: &mut egui::Ui, width: f32, icon: Icon, title: &str) {
     Frame::NONE
         .fill(SURFACE_1)
-        .stroke(Stroke::new(1.0, LINE))
-        .corner_radius(12)
+        .corner_radius(14)
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(width - 24.0);
@@ -1086,10 +1203,8 @@ fn welcome_feature(ui: &mut egui::Ui, width: f32, icon: Icon, title: &str) {
 fn recent_row(ui: &mut egui::Ui, width: f32, title: &str, artist: &str, bars: usize, format: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 50.0), Sense::click());
     let hovered = resp.hovered();
-    let fill = if hovered { SURFACE_3 } else { SURFACE_2 };
-    let border = if hovered { LINE_STRONG } else { LINE };
-    ui.painter().rect_filled(rect, 10.0, fill);
-    ui.painter().rect_stroke(rect.shrink(0.5), 10.0, Stroke::new(1.0, border), StrokeKind::Inside);
+    let fill = if hovered { SURFACE_3 } else { SURFACE_1 };
+    ui.painter().rect_filled(rect, 12.0, fill);
     let badge = Rect::from_center_size(Pos2::new(rect.left() + 35.0, rect.center().y), Vec2::new(46.0, 24.0));
     ui.painter().rect_filled(badge, 6.0, ACCENT_SOFT);
     let bg = ui.painter().layout_no_wrap(format.to_uppercase(), bold_font(9.5), ACCENT);
@@ -1192,10 +1307,11 @@ mod tests {
             stop(0.0, 0, 50.0, 54.0, 9.6, 16.35),
             stop(1.0, 1, 50.0, 54.0, 9.6, 16.35),
         ]);
-        let spans: Vec<Vec<Option<(f64, f64)>>> = [&acoustic, &piano, &bass].iter().map(|tl| staff_spans_by_row(tl, 2)).collect();
+        let owned: Vec<Vec<Option<(f64, f64)>>> = [&acoustic, &piano, &bass].iter().map(|tl| staff_spans_by_row(tl, 2)).collect();
+        let spans: Vec<&Vec<Option<(f64, f64)>>> = owned.iter().collect();
 
         assert_eq!(stacked_staff_span(&[0, 2], &spans, 0), Some(StackedSpan { top_strip: 0, top_mm: 9.6, bottom_strip: 1, bottom_mm: 16.35 }));
-        assert_eq!(spans[1][0], Some((9.6, 43.1)));
+        assert_eq!(owned[1][0], Some((9.6, 43.1)));
 
         // Changing which parts are stacked changes both ends of the group line.
         assert_eq!(stacked_staff_span(&[2, 1], &spans, 0), Some(StackedSpan { top_strip: 0, top_mm: 9.6, bottom_strip: 1, bottom_mm: 43.1 }));

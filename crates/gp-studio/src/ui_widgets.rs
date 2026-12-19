@@ -2,7 +2,7 @@
 //! All custom widgets paint themselves so the interface does not fall back to
 //! the default egui look, while still using egui's interaction/response system.
 
-use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
+use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Response, Sense, Stroke, Ui, Vec2};
 use std::f32::consts::PI;
 
 use crate::ui_theme::*;
@@ -22,6 +22,7 @@ pub enum Icon {
     Close,
     Trash,
     Reset,
+    Gear,
 }
 
 fn bold_font(size: f32) -> FontId {
@@ -113,10 +114,21 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, 
             }
             painter.add(egui::Shape::line(pts, stroke));
         }
+        Icon::Gear => {
+            // ring + eight teeth + hub
+            painter.circle_stroke(center, 6.4 * s, stroke);
+            for i in 0..8 {
+                let a = i as f32 * PI / 4.0 + PI / 8.0;
+                let dir = Vec2::new(a.cos(), a.sin());
+                painter.line_segment([center + dir * 6.4 * s, center + dir * 9.6 * s], stroke);
+            }
+            painter.circle_filled(center, 2.2 * s, color);
+        }
     }
 }
 
-/// Square icon button with hover/active feedback. 'active' paints a copper tile.
+/// Flat icon button: no tile at rest, a soft fill appears on hover, a
+/// tinted fill when active. The icon itself carries the state.
 pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, enabled: bool, active: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), if enabled { Sense::click() } else { Sense::hover() });
     let hovered = enabled && resp.hovered();
@@ -124,7 +136,7 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, enabled: bool, active: bo
     let (fill, fg) = if !enabled {
         (Color32::TRANSPARENT, FAINT)
     } else if pressed {
-        (SURFACE_4, ACCENT)
+        (SURFACE_4, TEXT)
     } else if active {
         (ACCENT_SOFT, ACCENT)
     } else if hovered && icon == Icon::Trash {
@@ -132,15 +144,11 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, enabled: bool, active: bo
     } else if hovered {
         (SURFACE_3, TEXT)
     } else {
-        (SURFACE_2, MUTED)
+        (Color32::TRANSPARENT, MUTED)
     };
-    let radius = (size * 0.28).clamp(5.0, 10.0);
     if fill != Color32::TRANSPARENT {
-        let r = egui::Rect::from_center_size(rect.center(), Vec2::splat((size - 4.0).max(10.0)));
-        ui.painter().rect_filled(r, radius, fill);
-        if active {
-            ui.painter().rect_stroke(r, radius, Stroke::new(1.0, ACCENT_LINE), StrokeKind::Inside);
-        }
+        let r = egui::Rect::from_center_size(rect.center(), Vec2::splat(size.max(22.0)));
+        ui.painter().rect_filled(r, 8.0, fill);
     }
     paint_icon(ui.painter(), rect.center(), size * 0.58, icon, fg, 1.75);
     if hovered {
@@ -163,36 +171,35 @@ pub fn text_button(ui: &mut Ui, label: &str, size: Vec2, font_size: f32, tone: B
     let hovered = enabled && resp.hovered();
     let pressed = enabled && resp.is_pointer_button_down_on();
     let bf = bold_font(font_size);
-    let (fill, stroke_color, text_color) = match tone {
+    // Flat: fill only, no outline. The accent button is a solid tinted pill
+    // with white text; the soft button is a neutral filled pill.
+    let (fill, text_color) = match tone {
         ButtonTone::Accent => {
             if !enabled {
-                (SURFACE_2, LINE, MUTED_2)
+                (SURFACE_2, MUTED_2)
             } else if pressed {
-                (ACCENT_PRESSED, ACCENT_PRESSED, ACCENT_DARK)
+                (ACCENT_PRESSED, Color32::WHITE)
             } else if hovered {
-                (ACCENT_HOVER, ACCENT_HOVER, ACCENT_DARK)
+                (ACCENT_HOVER, Color32::WHITE)
             } else {
-                (ACCENT, ACCENT, ACCENT_DARK)
+                (ACCENT, Color32::WHITE)
             }
         }
         ButtonTone::Soft => {
             if !enabled {
-                (SURFACE_1, LINE, FAINT)
+                (SURFACE_1, FAINT)
             } else if pressed {
-                (SURFACE_4, LINE_STRONG, TEXT)
+                (SURFACE_4, TEXT)
             } else if hovered {
-                (SURFACE_3, LINE_STRONG, TEXT)
+                (SURFACE_3, TEXT)
             } else {
-                (SURFACE_2, LINE_STRONG, TEXT_SOFT)
+                (SURFACE_2, TEXT_SOFT)
             }
         }
     };
-    let radius = 9.0;
+    let radius = 10.0;
     if fill != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, radius, fill);
-    }
-    if stroke_color != Color32::TRANSPARENT {
-        ui.painter().rect_stroke(rect.shrink(0.5), radius, Stroke::new(1.0, stroke_color), StrokeKind::Inside);
     }
     let galley = ui.painter().layout_no_wrap(label.to_owned(), bf, text_color);
     let pos = rect.center() - galley.size() * 0.5;
@@ -211,50 +218,58 @@ pub fn soft_button(ui: &mut Ui, label: &str, size: Vec2, font_size: f32, enabled
     text_button(ui, label, size, font_size, ButtonTone::Soft, enabled)
 }
 
-/// Checkable pill used for transport / practice toggles. Copper fill + dot when on.
+/// Switch used for transport / practice toggles: a capsule track with a
+/// sliding knob, tinted blue when on — the modern system switch, not a chip.
 pub fn toggle_chip(ui: &mut Ui, label: &str, on: &mut bool, enabled: bool) -> bool {
     let font = FontId::new(12.0, FontFamily::Proportional);
-    let color = if !enabled { FAINT } else if *on { ACCENT } else { TEXT_SOFT };
+    let color = if !enabled { FAINT } else if *on { TEXT } else { TEXT_SOFT };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
-    let w = galley.size().x + 34.0;
-    let size = Vec2::new(w, 28.0);
+    // label + 8 gap + 36-wide switch, 26 tall hit area
+    let w = galley.size().x + 8.0 + 36.0;
+    let size = Vec2::new(w, 26.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
     let hovered = enabled && resp.hovered();
-    let (fill, border) = if !enabled {
-        (SURFACE_1, LINE)
-    } else if *on {
-        (if hovered { ACCENT_SOFT_HOVER } else { ACCENT_SOFT }, ACCENT_LINE)
-    } else if hovered {
-        (SURFACE_3, LINE_STRONG)
-    } else {
-        (SURFACE_2, LINE)
-    };
-    ui.painter().rect_filled(rect, 8.0, fill);
-    ui.painter().rect_stroke(rect.shrink(0.5), 8.0, Stroke::new(1.0, border), StrokeKind::Inside);
-    let dot = Pos2::new(rect.left() + 12.0, rect.center().y);
-    if *on && enabled {
-        ui.painter().circle_filled(dot, 3.2, ACCENT);
-    } else {
-        ui.painter().circle_stroke(dot, 2.7, Stroke::new(1.2, if enabled { MUTED_2 } else { FAINT }));
-    }
-    ui.painter().galley(Pos2::new(rect.left() + 21.0, rect.center().y - galley.size().y * 0.5), galley, color);
-    if hovered && enabled {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
     let changed = resp.clicked() && enabled;
     if changed {
         *on = !*on;
     }
+    // Label on the left, switch on the right (iOS settings-row idiom). The
+    // knob position is stateless (snaps to the state), matching egui's
+    // immediate-mode repaint; the fill colour carries the state.
+    ui.painter().galley(Pos2::new(rect.left(), rect.center().y - galley.size().y * 0.5), galley, color);
+    let track = egui::Rect::from_min_max(
+        Pos2::new(rect.right() - 36.0, rect.center().y - 10.0),
+        Pos2::new(rect.right(), rect.center().y + 10.0),
+    );
+    let (track_fill, knob_fill) = if !enabled {
+        (SURFACE_2, SURFACE_4)
+    } else if *on {
+        (ACCENT, Color32::WHITE)
+    } else if hovered {
+        (SURFACE_4, Color32::WHITE)
+    } else {
+        (SURFACE_3, Color32::WHITE)
+    };
+    ui.painter().rect_filled(track, 10.0, track_fill);
+    let knob_cx = if *on {
+        track.right() - 11.0
+    } else {
+        track.left() + 11.0
+    };
+    ui.painter().circle_filled(Pos2::new(knob_cx, track.center().y), 8.0, knob_fill);
+    if hovered && enabled {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     changed
 }
 
-/// Compact horizontal slider with a copper fill and circular thumb. The value
-/// is written directly to 'value' while dragging or clicking on the track.
+/// Compact horizontal slider: thin neutral track, tinted fill, plain white
+/// circular thumb (no halo). Value is written while dragging/clicking.
 pub fn flat_slider(ui: &mut Ui, value: &mut f32, width: f32, height: f32, enabled: bool, dim: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height.max(16.0)), if enabled { Sense::click_and_drag() } else { Sense::hover() });
     let mut resp = resp;
-    let pad = 6.0;
+    let pad = 7.0;
     let track = egui::Rect::from_min_max(Pos2::new(rect.left() + pad, rect.center().y - 2.0), Pos2::new(rect.right() - pad, rect.center().y + 2.0));
     if enabled {
         if let Some(pos) = resp.interact_pointer_pos() {
@@ -269,19 +284,18 @@ pub fn flat_slider(ui: &mut Ui, value: &mut f32, width: f32, height: f32, enable
     }
     let v = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
     let base = if dim { SURFACE_3 } else { SURFACE_4 };
-    ui.painter().rect_filled(track, 3.0, base);
+    ui.painter().rect_filled(track, 2.0, base);
     if v > 0.0 {
         let fill = egui::Rect::from_min_max(track.min, Pos2::new(track.left() + track.width() * v, track.max.y));
-        ui.painter().rect_filled(fill, 3.0, if enabled { if dim { ACCENT_PRESSED } else { ACCENT } } else { LINE_STRONG });
+        ui.painter().rect_filled(fill, 2.0, if enabled { if dim { ACCENT_PRESSED } else { ACCENT } } else { LINE_STRONG });
     }
     let hx = track.left() + track.width() * v;
     let hovered = enabled && resp.hovered();
-    let r = if hovered || resp.dragged() { 6.2 } else { 5.2 };
+    let r = if hovered || resp.dragged() { 7.0 } else { 6.0 };
     let center = Pos2::new(hx, rect.center().y);
-    if enabled {
-        ui.painter().circle_filled(center, r + 1.5, with_alpha(ACCENT, 40));
-    }
-    ui.painter().circle_filled(center, r, if enabled { if dim { TEXT_SOFT } else { TEXT } } else { MUTED_2 });
+    // White thumb with a soft shadow edge only (flat, no tinted halo).
+    ui.painter().circle_filled(center + Vec2::new(0.0, 0.8), r, Color32::from_black_alpha(70));
+    ui.painter().circle_filled(center, r, if enabled { Color32::WHITE } else { MUTED_2 });
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -290,24 +304,43 @@ pub fn flat_slider(ui: &mut Ui, value: &mut f32, width: f32, height: f32, enable
 
 /// Lay out text on one line, trimming with an ellipsis when wider than max_w.
 pub fn fit_galley(painter: &egui::Painter, text: &str, font: FontId, color: Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
+    // Width is monotonically non-decreasing in the kept-prefix length, so a
+    // binary search finds the widest fitting prefix in O(log n) layouts
+    // instead of the old O(n) decrement loop — per visible row × track per
+    // frame, that loop was O(n²) text shaping at 60 fps during playback.
     let total = text.chars().count();
-    let mut keep = total;
-    loop {
-        let candidate = if keep >= total {
-            text.to_owned()
+    let build = |keep: usize| -> (String, bool) {
+        if keep >= total {
+            (text.to_owned(), true)
         } else if keep == 0 {
-            "…".to_owned()
+            ("…".to_owned(), false)
         } else {
             let mut s: String = text.chars().take(keep).collect();
             s.push('…');
-            s
-        };
-        let g = painter.layout_no_wrap(candidate, font.clone(), color);
-        if g.size().x <= max_w || keep == 0 {
-            return g;
+            (s, false)
         }
-        keep = keep.saturating_sub(1);
+    };
+    let fits = |keep: usize| -> bool {
+        let (candidate, _) = build(keep);
+        painter.layout_no_wrap(candidate, font.clone(), color).size().x <= max_w
+    };
+    if fits(total) {
+        let (candidate, _) = build(total);
+        return painter.layout_no_wrap(candidate, font, color);
     }
+    // Largest keep in [0, total) that fits; `fits(0)` (bare ellipsis) may
+    // itself exceed max_w, in which case 0 is the answer by definition.
+    let (mut lo, mut hi) = (0usize, total);
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let (candidate, _) = build(lo);
+    painter.layout_no_wrap(candidate, font, color)
 }
 
 /// Shorten a string for combo boxes and compact labels.

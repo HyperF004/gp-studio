@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use eframe::egui::{self, Align, Color32, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
+use eframe::egui::{self, Align, Color32, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use crate::linein;
 use crate::score::DocInfo;
@@ -28,7 +28,7 @@ fn drawer_heading(ui: &mut Ui, title: &str, badge: Option<String>) {
 }
 
 fn empty_card(ui: &mut Ui, title: &str, min_h: f32) {
-    Frame::NONE.fill(SURFACE_2).stroke(Stroke::new(1.0, LINE)).corner_radius(12).inner_margin(Margin::symmetric(16, 22)).show(ui, |ui| {
+    Frame::NONE.fill(SURFACE_2).corner_radius(14).inner_margin(Margin::symmetric(16, 22)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.set_min_height(min_h);
         ui.vertical_centered(|ui| {
@@ -46,13 +46,7 @@ fn library_card(ui: &mut Ui, index: usize, item: &DocInfo, active: bool) -> (boo
     let remove_resp = ui.interact(remove_rect, ui.scope_id().with(("gp-library-remove", index)), Sense::click());
     let hovered = resp.hovered() && !remove_resp.hovered();
     let fill = if active { SURFACE_3 } else if hovered { SURFACE_3 } else { SURFACE_2 };
-    let border = if active { ACCENT_LINE } else if hovered { LINE_STRONG } else { LINE };
-    ui.painter().rect_filled(rect, 11.0, fill);
-    ui.painter().rect_stroke(rect.shrink(0.5), 11.0, Stroke::new(1.0, border), StrokeKind::Inside);
-    if active {
-        let bar = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 13.0), Pos2::new(rect.left() + 3.0, rect.bottom() - 13.0));
-        ui.painter().rect_filled(bar, 1.5, ACCENT);
-    }
+    ui.painter().rect_filled(rect, 12.0, fill);
     let title_color = if active { TEXT } else { TEXT_SOFT };
     let tg = fit_galley(ui.painter(), &item.title, FontId::new(13.5, FontFamily::Name(FAMILY_BOLD.into())), title_color, rect.width() - 64.0);
     ui.painter().galley(Pos2::new(rect.left() + 15.0, rect.top() + 9.0), tg, title_color);
@@ -136,15 +130,14 @@ fn meter_row(ui: &mut Ui, label: &str, level: f32, width: f32) {
 fn seg_button(ui: &mut Ui, label: &str, selected: bool, size: Vec2) -> bool {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = resp.hovered();
-    let (fill, border, fg) = if selected {
-        (ACCENT_SOFT, ACCENT_LINE, ACCENT)
+    let (fill, fg) = if selected {
+        (SURFACE_4, TEXT)
     } else if hovered {
-        (SURFACE_3, LINE_STRONG, TEXT)
+        (SURFACE_3, TEXT)
     } else {
-        (SURFACE_2, LINE, MUTED)
+        (SURFACE_2, MUTED)
     };
     ui.painter().rect_filled(rect, 8.0, fill);
-    ui.painter().rect_stroke(rect.shrink(0.5), 8.0, Stroke::new(1.0, border), StrokeKind::Inside);
     let g = ui.painter().layout_no_wrap(label.to_owned(), FontId::new(12.0, FontFamily::Name(FAMILY_BOLD.into())), fg);
     ui.painter().galley((rect.center() - g.size() * 0.5).round(), g, fg);
     if hovered {
@@ -229,9 +222,8 @@ impl GpStudio {
                 let active = i == self.track;
                 let audible = self.mix[i].audible(any_solo);
                 let color = crate::TRACK_COLORS[i % crate::TRACK_COLORS.len()];
-                let card_fill = if active { Color32::from_rgb(31, 35, 43) } else { SURFACE_2 };
-                let card_stroke = if active { Stroke::new(1.0, ACCENT_LINE) } else { Stroke::new(1.0, LINE) };
-                let card = Frame::NONE.fill(card_fill).stroke(card_stroke).corner_radius(12).inner_margin(Margin::symmetric(11, 10)).show(ui, |ui| {
+                let card_fill = if active { SURFACE_3 } else { SURFACE_2 };
+                let card = Frame::NONE.fill(card_fill).corner_radius(14).inner_margin(Margin::symmetric(12, 11)).show(ui, |ui| {
                     // Sense on the scope sits *below* all child widgets: a click
                     // on M/S, a slider, or the timbre menu adjusts that control,
                     // while a click anywhere else on the card switches the
@@ -268,6 +260,17 @@ impl GpStudio {
                     });
                     if track.drum {
                         ui.label(RichText::new("鼓组").size(11.0).color(MUTED));
+                    } else if self.prefs.app.facet_enabled && crate::facet::is_electric_guitar_program(track.program) {
+                        // Facet is sounding this track: the MIDI timbre picker
+                        // is replaced by the pedal-chain editor entry point.
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("音源").size(11.0).color(MUTED));
+                            let cw = (ui.available_width() - 4.0).max(110.0);
+                            if soft_button(ui, &format!("效果器 · {}", track.instrument), Vec2::new(cw, 28.0), 11.5, true).clicked() {
+                                self.fx_track = Some(i);
+                            }
+                        });
                     } else {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -321,15 +324,10 @@ impl GpStudio {
                         select_track = Some(i);
                     }
                 });
-                // Subtle pointer-follow highlight: the hovered mixer strip is
-                // lifted by a barely-there warm veil and a brighter hairline,
-                // while the active track keeps its copper selection border.
-                if card.response.hovered() {
+                // Hover lift: one flat veil step, no outline.
+                if card.response.hovered() && !active {
                     let r = card.response.rect;
-                    let veil = if active { 5 } else { 9 };
-                    ui.painter().rect_filled(r, 12.0, Color32::from_rgba_unmultiplied(236, 222, 202, veil));
-                    let edge = if active { with_alpha(ACCENT_HOVER, 120) } else { Color32::from_rgba_unmultiplied(214, 205, 192, 42) };
-                    ui.painter().rect_stroke(r.shrink(0.5), 12.0, Stroke::new(1.0, edge), StrokeKind::Inside);
+                    ui.painter().rect_filled(r, 14.0, Color32::from_rgba_unmultiplied(255, 255, 255, 10));
                 }
                 ui.add_space(8.0);
             }
@@ -373,7 +371,7 @@ impl GpStudio {
             let mut refresh = false;
             let mut toggle = false;
 
-            Frame::NONE.fill(SURFACE_2).stroke(Stroke::new(1.0, LINE)).corner_radius(12).inner_margin(Margin::symmetric(12, 11)).show(ui, |ui| {
+            Frame::NONE.fill(SURFACE_2).corner_radius(14).inner_margin(Margin::symmetric(12, 11)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(bold("输入设备", 13.5, TEXT_SOFT));
@@ -458,14 +456,14 @@ impl GpStudio {
             let mut params = before;
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                Frame::NONE.fill(SURFACE_2).stroke(Stroke::new(1.0, LINE)).corner_radius(12).inner_margin(Margin::symmetric(12, 11)).show(ui, |ui| {
+                Frame::NONE.fill(SURFACE_2).corner_radius(14).inner_margin(Margin::symmetric(12, 11)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(bold("监听与增益", 13.5, TEXT_SOFT));
                     ui.add_space(7.0);
                     toggle_chip(ui, "监听输出", &mut params.monitor_enabled, true);
                     if params.monitor_enabled {
                         ui.add_space(4.0);
-                        Frame::NONE.fill(AMBER_SOFT).corner_radius(7).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
+                        Frame::NONE.fill(AMBER_SOFT).corner_radius(8).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(RichText::new("可能啸叫").size(10.5).color(Color32::from_rgb(232, 196, 148)));
                         });
@@ -527,7 +525,7 @@ impl GpStudio {
                 }
 
                 ui.add_space(10.0);
-                Frame::NONE.fill(SURFACE_2).stroke(Stroke::new(1.0, LINE)).corner_radius(12).inner_margin(Margin::symmetric(12, 11)).show(ui, |ui| {
+                Frame::NONE.fill(SURFACE_2).corner_radius(14).inner_margin(Margin::symmetric(12, 11)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(bold("输入 / 输出电平", 13.5, TEXT_SOFT));
                     ui.add_space(8.0);
@@ -554,21 +552,24 @@ impl GpStudio {
                 ui.label(bold("本地插件", 13.5, TEXT_SOFT));
                 ui.label(RichText::new(format!("{} 个", self.plugins.entries.len())).size(10.5).color(MUTED_2));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if soft_button(ui, "重新扫描", Vec2::new(76.0, 27.0), 11.0, true).clicked() {
+                    // The scan runs on a worker now (a hung plugin handshake
+                    // used to freeze this button); disable while in flight.
+                    let busy = self.plugins.is_scanning();
+                    if soft_button(ui, if busy { "扫描中…" } else { "重新扫描" }, Vec2::new(76.0, 27.0), 11.0, !busy).clicked() {
                         reload = true;
                     }
                 });
             });
             ui.add_space(8.0);
             if self.plugins.entries.is_empty() {
-                Frame::NONE.fill(SURFACE_2).stroke(Stroke::new(1.0, LINE)).corner_radius(12).inner_margin(Margin::symmetric(14, 14)).show(ui, |ui| {
+                Frame::NONE.fill(SURFACE_2).corner_radius(14).inner_margin(Margin::symmetric(14, 14)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(bold("尚未安装插件", 13.0, TEXT_SOFT));
                 });
             } else {
                 for index in 0..self.plugins.entries.len() {
                     let entry = &self.plugins.entries[index];
-                    Frame::NONE.fill(SURFACE_2).stroke(Stroke::new(1.0, LINE)).corner_radius(12).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                    Frame::NONE.fill(SURFACE_2).corner_radius(14).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(bold(entry.name.clone(), 13.5, TEXT_SOFT));
