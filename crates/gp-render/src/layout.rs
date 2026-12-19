@@ -1179,6 +1179,22 @@ fn tab_block_metrics(beat: &BeatModel, x: f64, x_end: f64, space: f64, line_ys: 
     // The text is drawn with text-anchor=middle, so this IS the glyph centre.
     (x + slot * 0.5, widest, anchor_y)
 }
+/// How far a rhythmic-slash notehead reaches from its centre: lower-left to
+/// upper-right, in staff spaces.
+const SLASH_TIP_X_SPACES: f64 = 0.38;
+const SLASH_TIP_Y_SPACES: f64 = 0.58;
+const SLASH_STEM_LENGTH_SPACES: f64 = 3.5;
+
+/// Point where a rhythmic slash meets its stem. A down-stem (also every TAB
+/// slash stem) grows from the lower-left tip; an up-stem leaves the upper-right
+/// tip. The notehead and stem share this exact point, so round line caps close
+/// the junction instead of leaving white space between them.
+fn slash_stem_tip(slash_x: f64, slash_y: f64, space: f64, upper_right: bool) -> (f64, f64) {
+    let sx = if upper_right { 1.0 } else { -1.0 };
+    let sy = if upper_right { -1.0 } else { 1.0 };
+    (slash_x + sx * SLASH_TIP_X_SPACES * space, slash_y + sy * SLASH_TIP_Y_SPACES * space)
+}
+
 /// Standalone technique letter next to a note. Hammer-on/pull-off letters are
 /// drawn above their connecting slur by draw_hopo_arcs instead.
 fn technique_label(n: &NoteModel) -> Option<&'static str> {
@@ -1233,6 +1249,14 @@ fn slide_paint_data(pos: &SlidePos, kind: &str, to: Option<&SlidePos>) -> Vec<(&
     data
 }
 
+/// Fine engraving weight for slide slashes and scrapes. They are directional
+/// annotations beside the fret numbers, not melody noteheads: a heavy stroke
+/// visually competes with the digits and chord stacks, so keep them much finer
+/// than the fret ink while remaining crisp at normal zoom.
+fn slide_stroke_width(space: f64) -> f64 {
+    (space * 0.085).max(0.16)
+}
+
 fn push_slide_stroke(
     items: &mut Vec<Item>,
     points: Vec<(f64, f64)>,
@@ -1255,7 +1279,7 @@ fn push_slide_entry(items: &mut Vec<Item>, pos: &SlidePos, up_right: bool, kind:
     } else {
         vec![(x0, pos.y - dy), (x1, pos.y + dy)]
     };
-    push_slide_stroke(items, points, (space * 0.15).max(0.26), "slide-in", slide_paint_data(pos, kind, None));
+    push_slide_stroke(items, points, slide_stroke_width(space), "slide-in", slide_paint_data(pos, kind, None));
 }
 
 /// A diagonal tail to the right of a note: rising for a slide out upwards,
@@ -1270,7 +1294,7 @@ fn push_slide_exit(items: &mut Vec<Item>, pos: &SlidePos, up_right: bool, kind: 
     } else {
         vec![(x0, pos.y - dy), (x1, pos.y + dy)]
     };
-    push_slide_stroke(items, points, (space * 0.15).max(0.26), "slide-out", slide_paint_data(pos, kind, None));
+    push_slide_stroke(items, points, slide_stroke_width(space), "slide-out", slide_paint_data(pos, kind, None));
 }
 
 /// Pick scrape: a jagged diagonal streak leaving the note to the right.
@@ -1290,7 +1314,7 @@ fn push_pick_scrape(items: &mut Vec<Item>, pos: &SlidePos, up_right: bool, kind:
         let off = if i == 0 || i == teeth { 0.0 } else if i % 2 == 1 { amp } else { -amp };
         points.push((x0 + dx * t + nx * off, y0 + dy * t + ny * off));
     }
-    push_slide_stroke(items, points, (space * 0.13).max(0.24), "slide-out", slide_paint_data(pos, kind, None));
+    push_slide_stroke(items, points, slide_stroke_width(space), "slide-out", slide_paint_data(pos, kind, None));
 }
 
 /// Finish the slide layer once every note position is known.
@@ -1355,14 +1379,14 @@ fn draw_slides(items: &mut Vec<Item>, notes: &[SlidePos], space: f64) {
             } else {
                 vec![(left, pos.y - dy), (right, pos.y + dy)]
             };
-            push_slide_stroke(items, points, (space * 0.15).max(0.26), "slide-line", data.clone());
+            push_slide_stroke(items, points, slide_stroke_width(space), "slide-line", data.clone());
         } else if target.x > pos.x + space * 0.20 {
             // Standard notation: the stroke joins the opposing edges of the
             // two noteheads, so its slope already shows the interval.
             let x0 = pos.x + pos.half_w * 0.75;
             let x1 = target.x - target.half_w * 0.75;
             let points = vec![(x0, pos.y), (x1, target.y)];
-            push_slide_stroke(items, points, (space * 0.12).max(0.24), "slide-line", data.clone());
+            push_slide_stroke(items, points, slide_stroke_width(space), "slide-line", data.clone());
         }
         if slide.legato && !pos.tab && target.x > pos.x + space * 0.20 {
             // A small slur above the pair marks the connected (non re-picked)
@@ -1381,7 +1405,7 @@ fn draw_slides(items: &mut Vec<Item>, notes: &[SlidePos], space: f64) {
                 let y = u * u * base_y + 2.0 * u * t * (base_y - 2.0 * bulge) + t * t * base_y;
                 points.push((x, y));
             }
-            push_slide_stroke(items, points, (space * 0.10).max(0.20), "slide-slur", data);
+            push_slide_stroke(items, points, slide_stroke_width(space), "slide-slur", data);
         }
     }
 }
@@ -1748,8 +1772,8 @@ fn draw_beat(
         ];
         items.push(Item::Polyline {
             points: vec![
-                (slash_x - 0.38 * space, slash_y + 0.58 * space),
-                (slash_x + 0.38 * space, slash_y - 0.58 * space),
+                (slash_x - SLASH_TIP_X_SPACES * space, slash_y + SLASH_TIP_Y_SPACES * space),
+                (slash_x + SLASH_TIP_X_SPACES * space, slash_y - SLASH_TIP_Y_SPACES * space),
             ],
             width_mm: space * 0.18,
             class: "slash-notehead",
@@ -1783,20 +1807,21 @@ fn draw_beat(
         }
         let mut stem_span = None;
         if nominal < 4.0 - 1e-9 {
-            let (stem_x, start_y, end_y, direction) = if staff.tab {
+            // The slash is the notehead, so the stem has to grow out of its
+            // actual corner. Down stems hang from the lower-left tip; up stems
+            // rise from the upper-right tip. Starting at a fixed offset beside
+            // or below the slash left a visible white gap, making the rhythm
+            // symbol look detached from its stem, beam and flag.
+            let direction = if staff.tab { stems::StemDirection::Down } else { notation_dir.unwrap_or(stems::StemDirection::Down) };
+            let upper_right = !staff.tab && direction == stems::StemDirection::Up;
+            let (stem_x, start_y) = slash_stem_tip(slash_x, slash_y, space, upper_right);
+            let end_y = if staff.tab {
                 let bottom = line_ys.last().copied().unwrap_or(slash_y);
-                let baseline = bottom + 2.5 * space;
-                (slash_x, slash_y + 0.46 * space, baseline, stems::StemDirection::Down)
+                bottom + 2.5 * space
+            } else if upper_right {
+                start_y - SLASH_STEM_LENGTH_SPACES * space
             } else {
-                let direction = notation_dir.unwrap_or(stems::StemDirection::Down);
-                match direction {
-                    stems::StemDirection::Up => {
-                        (slash_x + 0.46 * space, slash_y + 0.52 * space, slash_y - 3.5 * space, direction)
-                    }
-                    stems::StemDirection::Down => {
-                        (slash_x - 0.46 * space, slash_y - 0.52 * space, slash_y + 3.5 * space, direction)
-                    }
-                }
+                start_y + SLASH_STEM_LENGTH_SPACES * space
             };
             items.push(Item::Line {
                 x1: stem_x,
@@ -3949,5 +3974,72 @@ mod tests {
         // An arc on the next lower string peaks a full space lower: keep the standard lane.
         let lower = tab_technique_lane(top, arc_base + space, bulge, space);
         assert!((lower - (top - space * 1.42)).abs() < 1e-9);
+    }
+    #[test]
+    fn slide_marks_use_fine_balanced_stroke_weight() {
+        let space = 2.25;
+        let expected = slide_stroke_width(space);
+        assert!((expected - 0.19).abs() < 0.01, "TAB slide strokes are about 0.19 mm at the normal staff space: {expected}");
+        assert!(expected < 0.23, "slides stay lighter than the connector arcs and fret ink");
+        let variants = [
+            SlideData { legato: true, ..SlideData::default() },
+            SlideData { shift: true, ..SlideData::default() },
+            SlideData { out_upwards: true, ..SlideData::default() },
+            SlideData { out_downwards: true, ..SlideData::default() },
+            SlideData { into_from_below: true, ..SlideData::default() },
+            SlideData { into_from_above: true, ..SlideData::default() },
+            SlideData { out_upwards_scrape: true, ..SlideData::default() },
+            SlideData { out_downwards_scrape: true, ..SlideData::default() },
+        ];
+        for flags in variants {
+            let mut notes = vec![slide_pos(0, 0, 0, 4, 100.0, 60, 0.85, Some(flags))];
+            if flags.connects_next() {
+                notes.push(slide_pos(0, 0, 1, 4, 104.0, 64, 0.85, None));
+            }
+            let mut items = Vec::new();
+            draw_slides(&mut items, &notes, space);
+            let widths: Vec<f64> = items.iter().filter_map(|item| match item {
+                Item::Polyline { class, width_mm, .. } if class.starts_with("slide-") => Some(*width_mm),
+                _ => None,
+            }).collect();
+            assert!(!widths.is_empty(), "a visible mark is produced for {flags:?}");
+            assert!(widths.iter().all(|w| (*w - expected).abs() < 1e-12), "every slide kind uses the same fine weight");
+        }
+    }
+
+    #[test]
+    fn rhythmic_slash_heads_share_the_exact_corner_of_their_stems() {
+        let space = 2.25;
+        let (center_x, center_y) = (120.0, 40.0);
+        let lower_left = (center_x - SLASH_TIP_X_SPACES * space, center_y + SLASH_TIP_Y_SPACES * space);
+        let upper_right = (center_x + SLASH_TIP_X_SPACES * space, center_y - SLASH_TIP_Y_SPACES * space);
+        assert_eq!(slash_stem_tip(center_x, center_y, space, false), lower_left, "down stems grow from the lower-left tip");
+        assert_eq!(slash_stem_tip(center_x, center_y, space, true), upper_right, "up stems leave from the upper-right tip");
+        // With a round-capped notehead and stem, equality of these centres
+        // closes the junction completely in both stem directions.
+        assert!(lower_left.1 > center_y && upper_right.1 < center_y);
+    }
+
+    #[test]
+    fn reported_score_rhythmic_slashes_are_closed_with_their_stems() {
+        let path = std::path::Path::new(r"F:\guitar tab\Guitar Pro File\砂寸奏.gp");
+        if !path.exists() { return; }
+        let opts = RenderOptions { staff: StaffChoice::Tab, track: 2, all_pages: true, ..RenderOptions::default() };
+        let (page, _) = crate::render(path, &opts).expect("render Guitar 2-1 TAB");
+        let mut checked = 0usize;
+        for item in &page.items {
+            let Item::Polyline { class: "slash-notehead", points, data, .. } = item else { continue; };
+            let (mb, beat) = (data.iter().find(|(k, _)| *k == "mb").unwrap().1.as_str(), data.iter().find(|(k, _)| *k == "beat").unwrap().1.as_str());
+            let attached = page.items.iter().any(|other| match other {
+                Item::Line { class: "stem", x1, y1, data: stem_data, .. } => {
+                    stem_data.iter().any(|(k, v)| *k == "mb" && v == mb) && stem_data.iter().any(|(k, v)| *k == "beat" && v == beat)
+                        && (*x1 - points[0].0).abs() < 1e-9 && (*y1 - points[0].1).abs() < 1e-9
+                }
+                _ => false,
+            });
+            assert!(attached, "slash notehead in mbar {mb} beat {beat} must share its lower-left corner with the timing stem");
+            checked += 1;
+        }
+        assert!(checked > 20, "the reported score contains many beamed rhythmic slashes to verify, got {checked}");
     }
 }
