@@ -1132,9 +1132,9 @@ impl GpStudio {
                 ui.label(bold("GP Studio", 19.0, TEXT));
                 ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(12.0).color(MUTED));
                 ui.add_space(12.0);
-                ui.label(RichText::new("Rust · eframe/egui · RustySynth · GeneralUser GS · cpal").size(12.0).color(TEXT_SOFT));
+                ui.label(RichText::new("Rust · eframe/egui · SONFORM Facet · WT-Duskboard Pedal Pack · RustySynth · GeneralUser GS · cpal").size(12.0).color(TEXT_SOFT));
                 ui.add_space(8.0);
-                ui.label(RichText::new("MIT License · © 2026 HyperF004").size(11.0).color(MUTED_2));
+                ui.label(RichText::new("GNU AGPL-3.0-only · © 2026 HyperF004").size(11.0).color(MUTED_2));
             });
             if !open {
                 self.about = false;

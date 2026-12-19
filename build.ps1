@@ -1,4 +1,4 @@
-﻿param(
+param(
   [switch]$NoZip,
   [string]$Configuration = "release"
 )
@@ -34,6 +34,7 @@ if ($cxx) {
 }
 Copy-Item (Join-Path $Root "README.md") $dist -Force
 Copy-Item (Join-Path $Root "LICENSE") $dist -Force
+Copy-Item (Join-Path $Root "NOTICE") $dist -Force
 $assets = Join-Path $dist "assets"
 New-Item -ItemType Directory -Path $assets -Force | Out-Null
 Copy-Item (Join-Path $Root "assets\GeneralUser-GS-LICENSE.txt") $assets -Force

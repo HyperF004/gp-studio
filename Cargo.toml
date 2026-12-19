@@ -18,7 +18,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
-license = "MIT"
+license = "AGPL-3.0-only"
 description = "GP Studio: a local Guitar Pro score reader and practice player"
 
 [workspace.dependencies]

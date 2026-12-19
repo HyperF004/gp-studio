@@ -1,0 +1,66 @@
+GP Studio
+Copyright (C) 2026 HyperF004
+
+GP Studio is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the Free
+Software Foundation, version 3 of the License only (AGPL-3.0-only).
+
+GP Studio is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+details.
+
+The complete license text is in LICENSE. This NOTICE records the project's
+copyright and the upstream attribution that must travel with the work. It
+does not replace or modify any third-party license.
+
+
+Upstream projects incorporated into the linked desktop application
+==================================================================
+
+SONFORM: Facet
+---------------
+Upstream: https://github.com/WTdusk/sonform-facet
+Copyright (C) 2026 WTdusk and contributors.
+License: GNU Affero General Public License v3.0 only (AGPL-3.0-only).
+
+The Facet physical-modeling guitar engine is vendored under
+crates/gp-studio/cxx/facet/ together with its unmodified upstream license.
+The C ABI shim and Rust integration under crates/gp-studio/cxx/ and
+crates/gp-studio/src/facet.rs compile that engine into the desktop app for
+electric-guitar tracks. The original copyright and license notices in the
+upstream source files are retained.
+
+
+WT-Duskboard / Pedal Pack runtime integration
+---------------------------------------------
+Upstream: https://github.com/WTdusk/WT-Duskboard
+Authoritative project: WTdusk.
+
+WT-Duskboard's main project is distributed under the GNU Affero General
+Public License v3.0 or any later version, as stated in its upstream LICENSE.
+Individual Pedal Packs under its Pedal Pack/ directory carry their own
+LICENSE and Description.txt files, including their own copyright, algorithm
+attribution and third-party notices.
+
+GP Studio implements the native effect host and UI integration for loading
+those Pedal Packs at runtime. This repository does not vendor the upstream
+WT-Duskboard program, the Pedal Pack DLLs, their artwork, impulse responses,
+or neural amp models. Pack binaries and artwork are read from a local
+WT-Duskboard installation (or GP_STUDIO_PEDAL_DIR). When redistributing a
+Pedal Pack, retain and follow the LICENSE and Description.txt of that pack.
+
+
+Other bundled third-party works
+===============================
+
+- RustySynth 1.3.8, Copyright Sinshu, MIT License.
+  https://github.com/sinshu/rustysynth
+- GeneralUser GS 2.0.3, S. Christian Collins; distributed under the terms in
+  assets/GeneralUser-GS-LICENSE.txt.
+  https://github.com/mrbumpy409/GeneralUser-GS
+- Bravura font, Steinberg Media Technologies GmbH, SIL Open Font License 1.1;
+  see assets/Bravura-OFL.txt.
+
+The Rust dependencies in Cargo.lock remain under their respective Rust crate
+licenses; their notices are available from the corresponding crates.

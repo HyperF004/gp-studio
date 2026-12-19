@@ -130,6 +130,9 @@ cargo test --workspace
 
 ## 第三方与许可
 
+- GP Studio 整体以 **GNU AGPL-3.0-only** 发布。完整许可原文见 [LICENSE](LICENSE)，本项目版权声明与上游署名见 [NOTICE](NOTICE)。
+- **SONFORM: Facet**：WTdusk 的物理建模电吉他引擎，采用 **GNU AGPL-3.0-only**。上游：<https://github.com/WTdusk/sonform-facet>。引擎源码随本仓库保留在其原始许可下，C ABI 适配层编译并链接进发布程序；原版权与许可声明未被移除。
+- **WT-Duskboard（Pedal Pack）**：WTdusk 的原生单块效果器项目。上游：<https://github.com/WTdusk/WT-Duskboard>。WT-Duskboard 主项目采用 **GNU AGPL-3.0-or-later**；各独立 Pedal Pack 的版权、算法署名和许可写在各自目录的 `LICENSE` 与 `Description.txt` 中。本仓库包含效果器宿主、界面与对接代码，不内置 Pedal Pack 的 DLL、美术或模型；运行时从本机安装位置加载，分发这些包时须随对应包遵守其自身许可。
 - **RustySynth 1.3.8**：Sinshu 的纯 Rust SoundFont 合成器，MIT 许可。上游：<https://github.com/sinshu/rustysynth>
 - **GeneralUser GS 2.0.3**：S. Christian Collins 制作的 SoundFont，可按作者许可随软件分发。上游：<https://github.com/mrbumpy409/GeneralUser-GS>；许可原文在 `assets/GeneralUser-GS-LICENSE.txt`。
-- 软件以 MIT 许可发布，见 [LICENSE](LICENSE)。
+- 其他随源或随包的第三方组件（例如 Bravura 字体的 `assets/Bravura-OFL.txt`）继续适用各自许可。`AGPL-3.0-only` 是对本项目组合作品的整体许可，不取代第三方组件各自的许可声明。
