@@ -825,17 +825,48 @@ fn ints(s: &str) -> Vec<i64> {
         .collect()
 }
 
+/// The layout model, note model and song metadata from one parsed document.
+///
+/// Keeps the title/artist lookup with the already parsed GPIF tree instead of
+/// extracting and parsing the same XML again in the desktop app. The actual
+/// engraving layout still comes from this branch's renderer, including its
+/// slide, rhythm-slash and simile fixes.
+pub struct LoadedModels {
+    pub layout: gp_layout::Score,
+    pub model: ScoreModel,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+}
+
+fn song_metadata(root: &Element) -> (Option<String>, Option<String>) {
+    let Some(score) = root.child("Score") else { return (None, None); };
+    let text = |name: &str| {
+        score.child(name).and_then(|c| {
+            let t = c.text.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        })
+    };
+    (text("Title"), text("Artist"))
+}
+
+/// Load container bytes into the layout model, engraving model and metadata.
+pub fn load_models_from_bytes(data: &[u8], source: &str) -> Result<LoadedModels> {
+    let members = gp_container::members(data).with_context(|| format!("listing {source}"))?;
+    let xml = gp_gpif::extract_score_xml(data)
+        .with_context(|| format!("score.gpif of {source}"))?;
+    let layout = gp_layout::Score::from_gpif(&xml, Some(&members), source)?;
+    let root = gp_gpif::xml::parse(&xml).context("parsing GPIF XML")?;
+    let (title, artist) = song_metadata(&root);
+    let model = ScoreModel::from_dom(&root)?;
+    Ok(LoadedModels { layout, model, title, artist })
+}
+
 /// Load a container into the pair the renderer works with.
 pub fn load(path: &std::path::Path) -> Result<(gp_layout::Score, ScoreModel)> {
     let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let source = path.display().to_string();
-    let members = gp_container::members(&data).with_context(|| format!("listing {}", source))?;
-    let xml = gp_gpif::extract_score_xml(&data)
-        .with_context(|| format!("score.gpif of {}", source))?;
-    let layout = gp_layout::Score::from_gpif(&xml, Some(&members), &source)?;
-    let root = gp_gpif::xml::parse(&xml).context("parsing GPIF XML")?;
-    let model = ScoreModel::from_dom(&root)?;
-    Ok((layout, model))
+    let loaded = load_models_from_bytes(&data, &source)?;
+    Ok((loaded.layout, loaded.model))
 }
 
 #[cfg(test)]
