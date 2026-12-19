@@ -9,6 +9,10 @@ impl GpStudio {
             .with_inner_size([1100., 650.]).with_min_inner_size([580., 380.])
             .with_resizable(true).with_maximize_button(true);
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("fx-native"), builder, |ui,_| {
+            #[cfg(windows)]
+            if ui.ctx().cumulative_frame_nr() == 0 {
+                crate::ui_theme::dark_title_bars();
+            }
             if ui.input(|i| i.viewport().close_requested()) {
                 self.fx_track=None;
                 return;

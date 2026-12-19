@@ -42,9 +42,42 @@ pub const AMBER_SOFT: Color32 = Color32::from_rgb(82, 65, 40);
 
 pub const FAMILY_BOLD: &str = "gp-bold";
 
+// eframe's immediate child viewport has no public HWND. Only visit top-level
+// winit windows on this UI thread when creating a native viewport.
+#[cfg(windows)]
+pub fn dark_title_bars() {
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        Graphics::{Dwm::*, Gdi::{RedrawWindow, RDW_FRAME, RDW_INVALIDATE}},
+        System::Threading::GetCurrentThreadId,
+        UI::WindowsAndMessaging::{EnumThreadWindows, GetClassNameW},
+    };
+    unsafe extern "system" fn apply(hwnd: HWND, _: isize) -> i32 {
+        let mut class = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+        if !class[..len as usize].iter().copied().eq("Window Class".encode_utf16()) {
+            return 1;
+        }
+        let set = |attr: i32, value: u32| unsafe {
+            DwmSetWindowAttribute(hwnd, attr as u32, (&value as *const u32).cast(), 4)
+        };
+        if set(DWMWA_USE_IMMERSIVE_DARK_MODE, 1) < 0 {
+            set(19, 1); // Earlier Windows 10 dark-mode attribute.
+        }
+        // Windows 11 accepts explicit COLORREF values (BGR).
+        set(DWMWA_CAPTION_COLOR, 0x00201c1b);
+        set(DWMWA_TEXT_COLOR, 0x00fafafa);
+        unsafe { RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_FRAME | RDW_INVALIDATE); }
+        1
+    }
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(apply), 0); }
+}
+
 /// Register bundled Chinese font + a real bold face. Latin monospace stays
 /// monospaced and falls back to YaHei for Chinese labels.
 pub fn setup_look(ctx: &egui::Context) {
+    #[cfg(windows)]
+    dark_title_bars();
     let mut fonts = FontDefinitions::default();
     if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\msyh.ttc") {
         fonts.font_data.insert("yahei".to_owned(), Arc::new(FontData::from_owned(bytes)));
