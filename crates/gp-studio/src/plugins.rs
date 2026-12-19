@@ -87,6 +87,13 @@ pub struct PluginPanel {
     pub error: Option<String>,
     pub report: Option<PluginReport>,
     pub report_open: bool,
+    /// In-flight background scan. `PluginHost::scan` calls into each DLL's
+    /// `abi_version`/`manifest` handshake synchronously with no timeout, so
+    /// a hung plugin would otherwise freeze startup (first frame) and every
+    /// manual rescan. The scan now runs on a worker; `poll_scan` installs
+    /// the result. `true` while a scan is pending.
+    scanning: bool,
+    scan_rx: Option<std::sync::mpsc::Receiver<Vec<PluginHost>>>,
 }
 
 impl PluginPanel {
@@ -97,16 +104,67 @@ impl PluginPanel {
     }
 
     fn blank() -> Self {
-        Self { hosts: Vec::new(), entries: Vec::new(), error: None, report: None, report_open: false }
+        Self {
+            hosts: Vec::new(),
+            entries: Vec::new(),
+            error: None,
+            report: None,
+            report_open: false,
+            scanning: false,
+            scan_rx: None,
+        }
     }
 
-    /// Rescan every candidate root. Missing directories are simply skipped, so
-    /// a machine without plugins shows an empty panel instead of an error.
+    /// Whether a background scan is currently running (panel shows a busy
+    /// state and disables rescan).
+    pub fn is_scanning(&self) -> bool {
+        self.scanning
+    }
+
+    /// Rescan every candidate root *on a worker thread*. Missing directories
+    /// are simply skipped, so a machine without plugins shows an empty panel
+    /// instead of an error. A scan already in flight is not duplicated.
     pub fn reload(&mut self) {
-        self.scan(&plugin_roots());
+        if self.scanning {
+            return;
+        }
+        let roots = plugin_roots();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<PluginHost>>();
+        std::thread::Builder::new()
+            .name("gp-plugin-scan".into())
+            .spawn(move || {
+                let mut hosts = Vec::new();
+                for root in &roots {
+                    if root.is_dir() {
+                        hosts.push(PluginHost::scan(root));
+                    }
+                }
+                let _ = tx.send(hosts);
+            })
+            .expect("spawn plugin scan");
+        self.scan_rx = Some(rx);
+        self.scanning = true;
         self.error = None;
     }
 
+    /// Install a finished background scan. Called once per frame.
+    pub fn poll_scan(&mut self) {
+        if !self.scanning {
+            return;
+        }
+        let done = self
+            .scan_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(hosts) = done {
+            self.hosts = hosts;
+            self.rebuild_entries();
+            self.scanning = false;
+            self.scan_rx = None;
+        }
+    }
+
+    #[allow(dead_code)] // synchronous path retained for tests; UI scans run on a worker
     fn scan(&mut self, roots: &[PathBuf]) {
         self.hosts.clear();
         for root in roots {

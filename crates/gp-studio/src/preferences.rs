@@ -33,10 +33,80 @@ pub struct ScoreSettings {
     pub voice: Option<usize>,
 }
 
+/// One pedal unit's saved state, keyed by pack DLL stem (e.g. `PlumesDSP`).
+/// `controls` are normalized knob values in the module's declared order.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PedalSettings {
+    pub enabled: bool,
+    pub controls: Vec<f32>,
+}
+
+impl Default for PedalSettings {
+    fn default() -> Self {
+        Self { enabled: true, controls: Vec::new() }
+    }
+}
+
+/// Global app settings (not per-score): the physical-modeling guitar
+/// (SONFORM: Facet) on/off switch and the WT-Duskboard pedal chain state.
+/// Lives next to `scores` in the same preferences file; old files without
+/// these fields load with defaults (Facet on, chain defaults).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AppSettings {
+    /// Master switch for the vendored Facet physical-modeling engine.
+    /// Off: every track, electric guitars included, plays through the
+    /// SoundFont (the original behavior).
+    pub facet_enabled: bool,
+    /// Facet bus gain compensation (the DI signal is quieter than SF2).
+    pub facet_gain_db: f32,
+    /// Post-note-off fade time in milliseconds. The engine lets released
+    /// strings ring out at their natural decay; this gate shortens the tail
+    /// so notes follow the written durations. 0 = follow the engine.
+    pub facet_release_ms: f32,
+    /// Saved pedal-chain state by DLL stem.
+    pub pedals: BTreeMap<String, PedalSettings>,
+    /// Ordered DLL stems per track lane (signal order), keyed by track
+    /// index as a string ("0", "1", …). Missing lane = factory default
+    /// (gate -> drive -> delay -> reverb). Supersedes the old single
+    /// `pedal_chain` list, which `load()` presents as lane "0".
+    #[serde(default)]
+    pub pedal_chains: BTreeMap<String, Vec<String>>,
+    /// Legacy single-chain order (pre-per-lane saves). Read-only migration
+    /// source: folded into `pedal_chains["0"]` by `Preferences::migrate`.
+    #[serde(default)]
+    pub pedal_chain: Vec<String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            facet_enabled: true,
+            facet_gain_db: 0.0,
+            facet_release_ms: 90.0,
+            pedals: BTreeMap::new(),
+            pedal_chains: BTreeMap::new(),
+            pedal_chain: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TrackPedals {
+    pub order: Vec<String>,
+    pub settings: BTreeMap<String, PedalSettings>,
+}
+
+pub type ScorePedals = BTreeMap<usize, TrackPedals>;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Preferences {
+    // Independent of the bounded recent mixer/view history.
+    pub score_pedals: BTreeMap<String, ScorePedals>,
     pub scores: BTreeMap<String, ScoreSettings>,
+    pub app: AppSettings,
 }
 
 pub fn score_key(path: &Path) -> String {
@@ -50,13 +120,34 @@ pub fn preferences_file() -> Option<PathBuf> {
 pub fn load() -> Preferences {
     let Some(path) = preferences_file() else { return Preferences::default(); };
     let Ok(text) = std::fs::read_to_string(path) else { return Preferences::default(); };
-    serde_json::from_str::<Preferences>(&text).unwrap_or_default()
+    let mut prefs: Preferences = serde_json::from_str(&text).unwrap_or_default();
+    prefs.migrate();
+    prefs
 }
+
+impl Preferences {
+    /// Fold the legacy single pedal chain into lane "0" (per-track chains
+    /// supersede it). Idempotent; also keeps the serialized file slim by
+    /// clearing the legacy field after migration.
+    pub fn migrate(&mut self) {
+        if self.app.pedal_chains.is_empty() && !self.app.pedal_chain.is_empty() {
+            let old = std::mem::take(&mut self.app.pedal_chain);
+            self.app.pedal_chains.insert("0".to_string(), old);
+        }
+    }
+}
+
+/// Upper bound on remembered scores. The file is rewritten wholesale on
+/// every debounced save, so an unbounded history makes each save grow
+/// without limit; 64 recent scores is far beyond any real working set.
+pub const MAX_REMEMBERED_SCORES: usize = 64;
 
 pub fn save(prefs: &Preferences) {
     let Some(path) = preferences_file() else { return; };
     if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
-    if let Ok(text) = serde_json::to_string_pretty(prefs) {
+    // Compact JSON: this file is machine-read only, and it is written whole
+    // on every save, so pretty-printing is pure size/latency.
+    if let Ok(text) = serde_json::to_string(prefs) {
         // Write to a sibling then replace, so a crash mid-save never truncates
         // the user's remembered mixer state.
         let temp = path.with_extension("json.tmp");
@@ -85,6 +176,27 @@ mod tests {
         // Multi-track visibility is session-only and always starts off; old
         // files carrying visible_tracks/visible still deserialize cleanly.
         assert_eq!(saved.active_track, Some(2));
+    }
+
+    #[test]
+    fn app_settings_roundtrip_and_old_files_default() {
+        // New shape: facet switch + pedal chain state survive a round-trip.
+        let mut prefs = Preferences::default();
+        prefs.app.facet_enabled = false;
+        prefs.app.facet_gain_db = 3.5;
+        prefs.app.facet_release_ms = 40.0;
+        prefs.app.pedals.insert(
+            "PlumesDSP".into(),
+            PedalSettings { enabled: false, controls: vec![0.7, 0.4, 0.0, 1.0] },
+        );
+        let json = serde_json::to_string(&prefs).unwrap();
+        let back: Preferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, prefs);
+        // Old files (no `app` field) load with Facet enabled and defaults.
+        let old: Preferences = serde_json::from_str(r#"{"scores":{}}"#).unwrap();
+        assert!(old.app.facet_enabled);
+        assert_eq!(old.app.facet_release_ms, 90.0);
+        assert!(old.app.pedals.is_empty());
     }
 
     #[test]

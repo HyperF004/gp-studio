@@ -518,19 +518,6 @@ pub fn detect_format(data: &[u8], ext: &str) -> Result<String> {
     anyhow::bail!("不支持的文件类型 .{ext}；请选择 .gp / .gpx / .gpif")
 }
 
-fn song_meta(data: &[u8]) -> (Option<String>, Option<String>) {
-    let Ok(xml) = gp_gpif::extract_score_xml(data) else { return (None, None); };
-    let Ok(root) = gp_gpif::xml::parse(&xml) else { return (None, None); };
-    let Some(score) = root.child("Score") else { return (None, None); };
-    let text = |name: &str| {
-        score.child(name).and_then(|c| {
-            let t = c.text.trim();
-            if t.is_empty() { None } else { Some(t.to_string()) }
-        })
-    };
-    (text("Title"), text("Artist"))
-}
-
 /// Render one page SVG to an opaque RGBA pixmap at a fixed paper density.
 #[allow(dead_code)]
 fn rasterize(svg_text: &str) -> Result<(Vec<u8>, u32, u32)> {
@@ -558,11 +545,11 @@ pub fn load_document(ctx: &egui::Context, path: &Path, track: usize, voice: usiz
     let data = std::fs::read(path).with_context(|| format!("读取 {}", path.display()))?;
     let ext = extension_of(path);
     let format = detect_format(&data, &ext)?;
-    let (layout, model) = model::load(path).context("解析乐谱失败")?;
+    let loaded = model::load_models_from_bytes(&data, &path.display().to_string()).context("解析乐谱失败")?;
+    let (layout, model) = (loaded.layout, loaded.model);
     let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "score.gp".into());
-    let song = song_meta(&data);
-    let title = song.0.unwrap_or_else(|| Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.clone()));
-    let artist = song.1.unwrap_or_default();
+    let title = loaded.title.unwrap_or_else(|| Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.clone()));
+    let artist = loaded.artist.unwrap_or_default();
     let tracks: Vec<String> = layout.tracks.iter().enumerate().map(|(i, t)| {
         t.name.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| format!("轨道 {}", i + 1))
     }).collect();
@@ -624,11 +611,11 @@ pub fn load_score_for_app(path: &Path) -> Result<LoadedDoc> {
     let data = std::fs::read(path).with_context(|| format!("读取 {}", path.display()))?;
     let ext = extension_of(path);
     let format = detect_format(&data, &ext)?;
-    let (layout, model) = model::load(path).context("解析乐谱失败")?;
+    let loaded = model::load_models_from_bytes(&data, &path.display().to_string()).context("解析乐谱失败")?;
+    let (layout, model) = (loaded.layout, loaded.model);
     let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "score.gp".into());
-    let song = song_meta(&data);
-    let title = song.0.unwrap_or_else(|| Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.clone()));
-    let artist = song.1.unwrap_or_default();
+    let title = loaded.title.unwrap_or_else(|| Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.clone()));
+    let artist = loaded.artist.unwrap_or_default();
     let tracks: Vec<String> = layout.tracks.iter().enumerate().map(|(i, t)| {
         t.name.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| format!("轨道 {}", i + 1))
     }).collect();
@@ -649,6 +636,65 @@ pub fn load_score_for_app(path: &Path) -> Result<LoadedDoc> {
         layout,
         score_model: model,
     })
+}
+
+/// Background score loader (same worker+channel pattern as the engraver in
+/// `view::RenderService`). Parsing a large score on the UI thread froze the
+/// window for hundreds of ms to seconds with no progress or cancel; the
+/// parse is pure computation, so it now runs on a daemon worker and the UI
+/// polls for its result each frame. Only the newest request is honoured —
+/// a slower stale parse is discarded by id.
+pub struct ScoreLoader {
+    tx: std::sync::mpsc::Sender<(u64, PathBuf)>,
+    rx: std::sync::mpsc::Receiver<(u64, Result<LoadedDoc, String>)>,
+    next_id: u64,
+}
+
+impl ScoreLoader {
+    pub fn new() -> Self {
+        let (tx, job_rx) = std::sync::mpsc::channel::<(u64, PathBuf)>();
+        let (result_tx, rx) = std::sync::mpsc::channel::<(u64, Result<LoadedDoc, String>)>();
+        std::thread::Builder::new()
+            .name("gp-score-loader".into())
+            .spawn(move || {
+                let mut job: Option<(u64, PathBuf)> = None;
+                loop {
+                    if job.is_none() {
+                        match job_rx.recv() {
+                            Ok(j) => job = Some(j),
+                            Err(_) => break,
+                        }
+                    }
+                    // Coalesce: a newer request supersedes a queued one.
+                    while let Ok(newer) = job_rx.try_recv() {
+                        job = Some(newer);
+                    }
+                    let Some((id, path)) = job.take() else { continue };
+                    let result = load_score_for_app(&path).map_err(|e| format!("{e:#}"));
+                    let _ = result_tx.send((id, result));
+                }
+            })
+            .expect("spawn score loader");
+        Self { tx, rx, next_id: 0 }
+    }
+
+    /// Queue a parse on the worker; returns its request id.
+    pub fn submit(&mut self, path: PathBuf) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        let _ = self.tx.send((id, path));
+        id
+    }
+
+    pub fn try_recv(&self) -> Option<(u64, Result<LoadedDoc, String>)> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl Default for ScoreLoader {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 #[cfg(test)]
 mod tests {
