@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "gp-container"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "gp-gpif"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "gp-container",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "gp-layout"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "gp-container",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "gp-plugin-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1112,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "gp-plugin-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gp-plugin-api",
  "libloading",
@@ -1121,21 +1121,21 @@ dependencies = [
 
 [[package]]
 name = "gp-plugin-note-counter"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gp-plugin-sdk",
 ]
 
 [[package]]
 name = "gp-plugin-practice-plan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gp-plugin-sdk",
 ]
 
 [[package]]
 name = "gp-plugin-sdk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gp-plugin-api",
  "serde",
@@ -1144,7 +1144,7 @@ dependencies = [
 
 [[package]]
 name = "gp-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "gp-container",
@@ -1156,11 +1156,11 @@ dependencies = [
 
 [[package]]
 name = "gp-sound"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "gp-studio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cc",

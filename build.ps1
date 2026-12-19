@@ -38,6 +38,7 @@ Copy-Item (Join-Path $Root "NOTICE") $dist -Force
 $assets = Join-Path $dist "assets"
 New-Item -ItemType Directory -Path $assets -Force | Out-Null
 Copy-Item (Join-Path $Root "assets\GeneralUser-GS-LICENSE.txt") $assets -Force
+Copy-Item (Join-Path $Root "assets\Bravura-OFL.txt") $assets -Force
 
 # Plugins: optional example plugins installed by scripts/build_plugins.ps1.
 # The whole plugins/ tree is copied as-is so plugin.json and the DLLs stay

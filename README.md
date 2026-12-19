@@ -6,16 +6,16 @@ GP Studio 是一个在 Windows 上本地运行的 Guitar Pro 乐谱阅读与多�
 
 没有浏览器套壳，没有本地服务器，也不需要联网下载音色。安装包自带完整的 GeneralUser GS SoundFont，双击就能用。
 
-![GP Studio 钢琴大谱表回放](docs/screenshot.png)
+![GP Studio 双轨回放与混音台](docs/screenshot.png)
 
-<p align="center"><sub>钢琴大谱表：右手旋律与左手伴奏同屏，播放指针贯穿上下两行。</sub></p>
+<p align="center"><sub>主音和节奏吉他同屏回放，蓝色指针标出每条音轨当前弹到的位置。截图来自 GP Studio v0.2.0。</sub></p>
 
 ## 下载
 
 到 [Releases](https://github.com/HyperF004/gp-studio/releases/latest) 下载最新版：
 
-- **安装版** `GPStudio-0.1.0-win64-setup.exe`：推荐。按当前用户安装，可以创建快捷方式，也可以关联 Guitar Pro 谱面文件。
-- **便携版** `GPStudio-0.1.0-win64-portable.zip`：解压后运行 `GPStudio.exe`。最近打开的谱子和混音设置仍保存在本机用户目录。
+- **安装版** `GPStudio-0.2.0-win64-setup.exe`：推荐。按当前用户安装，可以创建快捷方式，也可以关联 Guitar Pro 谱面文件。
+- **便携版** `GPStudio-0.2.0-win64-portable.zip`：解压后运行 `GPStudio.exe`。最近打开的谱子和混音设置仍保存在本机用户目录。
 
 需要 Windows 10 / 11 x64。安装包没有购买商业代码签名证书，首次运行时 Windows 可能提示“未知发布者”；文件校验值见对应的 Release 说明。
 
@@ -37,11 +37,15 @@ GP Studio 是一个在 Windows 上本地运行的 Guitar Pro 乐谱阅读与多�
 
 回放不只数拍子。连音线会合成一个持续的音；推弦通过独立的弯音通道送出曲线，不把同轨的伴奏音一起拉跑；击勾弦和点弦的落点更轻，掌根闷音更短更闷；还可以打开自动扫弦，让和弦按设定的方向和 8–25 ms 的弦间间隔依次响起。三连音等连音组按真实比例计时。
 
+电吉他音轨还可启用 **SONFORM: Facet 物理建模音源**：按实际弦与品位为每条音轨分配音符，由琴弦物理模型实时合成声音。设置页可切换拟真音源并调整 Facet 增益与延音释放；关闭后或引擎不可用时，该轨会回到内置 SoundFont 发声。
+
 ### 对照与混音：一支乐队，也可以只留一条声部
 
 每一条音轨都有自己的音色、音量、声像、静音和独奏。想听清主音吉他的揉弦，就独奏它；想跟着整首编曲练习，就把全部声部放回来。设置会随乐谱保存在本机，下次打开还是熟悉的混音。
 
 需要对照指法时，可以把几个声部叠加成多轨总谱。整组谱表由左侧一条闭合线连在一起，共享小节线；回放时每个声部都有自己的指针，落在各自节奏的位置上。
+
+电吉他音轨还有独立的 **WT-Duskboard Pedal Pack 效果器链**：在混音卡片里打开效果器窗口，可从效果器库添加单块、调整顺序、旁通开关、恢复默认参数并保存到本机。把环境变量 `GP_STUDIO_PEDAL_DIR` 指向本机 WT-Duskboard 的 `Pedal Pack` 目录即可加载；效果器包不随 GP Studio 安装包分发，没有安装时 Facet 干声和 SoundFont 仍可正常使用。
 
 ### 练习：慢一点，再来一遍
 
@@ -58,10 +62,10 @@ GP Studio 是一个在 Windows 上本地运行的 Guitar Pro 乐谱阅读与多�
 
 ## 再看几张实际界面
 
-| 吉他 TAB | 多轨总谱与混音台 |
+| 吉他 TAB | 主音吉他效果链 |
 | :---: | :---: |
-| ![主音吉他的 TAB 谱面](docs/screenshots/lead-guitar-tab.png) | ![钢琴与吉他声部叠放，左侧为混音台](docs/screenshots/multi-track-mixer.png) |
-| 推弦幅度、上行箭头、连音与保持时值直接排在六线谱上；播放时高亮跟着当前音符走。 | 钢琴与吉他同屏对照，各自跟着自己的节奏走；左边逐轨调节音色、音量与声像。 |
+| ![节奏吉他的 TAB 谱面](docs/screenshots/lead-guitar-tab.png) | ![效果链和效果器库](docs/screenshots/effects.png) |
+| 放大六线谱，跟着指针看清每一拍的指法。 | 从右侧效果器库挑选单块，调整顺序和参数。 |
 
 <p align="center"><img src="docs/screenshots/home.png" alt="GP Studio 首页" width="88%"></p>
 
@@ -76,9 +80,9 @@ cargo build --release
 .\target\release\gp-studio.exe "D:\scores\song.gp"
 ```
 
-直接双击程序会回到首页；也可以把谱面路径作为参数传入，或者用 `gp-studio.exe --help` 查看用法。Release 构建会把音源嵌入可执行文件，所以程序本体约 50 MB，不依赖外部 SoundFont。
+直接双击程序会回到首页；也可以把谱面路径作为参数传入，或者用 `gp-studio.exe --help` 查看用法。Release 构建会把 SoundFont 嵌入可执行文件，所以程序本体约 61 MB，不依赖外部 SoundFont；原生 Facet 引擎所需的 3 个 MinGW 运行库放在程序旁边。
 
-> 使用 GNU 工具链（`x86_64-pc-windows-gnu`）时，需要把 MinGW 的 `dlltool.exe` 和 `as.exe` 放进 `PATH`。使用默认的 MSVC 工具链只需安装 Rust 与 MSVC Build Tools。
+> 使用 GNU 工具链（`x86_64-pc-windows-gnu`）时，需要把 MinGW 的 `dlltool.exe`、`as.exe` 和 C++ 编译器放进 `PATH`；也可用 `GP_FACET_CXX` 指向 `g++.exe`，构建脚本会从同一目录找到配套的 `ar.exe`。没有 C++ 编译器时仍可编译 Rust 部分，但会退回仅 SoundFont，不包含 Facet 音源。发布到其他机器时，请同时带上 `libstdc++-6.dll`、`libgcc_s_seh-1.dll` 和 `libwinpthread-1.dll`。
 
 ## 格式支持
 
@@ -104,6 +108,10 @@ crates/
     src/main.rs        eframe/egui 窗口、文件库、混音台、走带与播放指针
     src/score.rs       GPIF 载入、SVG 页面、resvg 光栅化、GPX 音高兜底与鼓件映射
     src/audio.rs       SoundSource 宿主：事件调度、主增益、cpal 输出与 LINE-IN 混音
+    src/facet.rs       SONFORM: Facet 物理建模吉他的 Rust 封装与分轨音源
+    src/pedalhost.rs   WT-Duskboard Pedal Pack 原生 DLL 宿主与参数持久化
+    src/ui_shell/fx.rs 效果器链、踏板面板与效果器库界面
+    cxx/facet/         随源保留许可的 Facet C++ 引擎与适配层
     src/soundfont.rs   基于 RustySynth 与 GeneralUser GS 的内置音源适配器
     src/linein.rs      输入采集、包络、噪声门、限幅、环形缓冲与监听
 assets/
