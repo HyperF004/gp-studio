@@ -12,12 +12,26 @@ if ($Configuration -eq "release") {
   cargo build
 }
 
+if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 $exe = Join-Path $Root "target\$Configuration\gp-studio.exe"
 if (-not (Test-Path $exe)) { throw "build output not found: $exe" }
 
 $dist = Join-Path $Root "dist\GPStudio"
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
 Copy-Item $exe (Join-Path $dist "GPStudio.exe") -Force
+# Match the Facet compiler lookup in crates/gp-studio/build.rs.
+$cxx = @($env:GP_FACET_CXX, "E:/facet-proto/tools/winlibs/mingw64/bin/g++.exe",
+    "C:/Program Files/WinLibs/bin/g++.exe", "g++.exe") |
+    Where-Object { $_ } | ForEach-Object {
+        Get-Command $_ -CommandType Application -ErrorAction SilentlyContinue
+    } | Select-Object -First 1
+if ($cxx) {
+    foreach ($dll in "libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll") {
+        $runtime = Join-Path (Split-Path $cxx.Path) $dll
+        Copy-Item -LiteralPath $runtime -Destination (Split-Path $exe) -Force
+        Copy-Item -LiteralPath $runtime -Destination $dist -Force
+    }
+}
 Copy-Item (Join-Path $Root "README.md") $dist -Force
 Copy-Item (Join-Path $Root "LICENSE") $dist -Force
 $assets = Join-Path $dist "assets"

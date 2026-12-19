@@ -163,18 +163,18 @@ impl EnvelopeFollower {
     }
 }
 
-/// Memoryless noise gate: convert the sample magnitude to dBFS and output the
-/// original sample only when it is at or above the threshold; otherwise 0.
-pub fn noise_gate_sample(sample: f32, threshold_db: f32) -> f32 {
-    if !sample.is_finite() {
-        return 0.0;
-    }
-    let magnitude = sample.abs();
-    if magnitude <= 0.0 {
-        return 0.0;
-    }
-    let level_db = 20.0 * magnitude.log10();
-    if level_db < threshold_db {
+/// Linear magnitude threshold for a dBFS gate setting: `10^(db/20)`.
+/// Precomputing this once is bit-equivalent to comparing
+/// `20*log10(|sample|) < db` per sample but deletes a transcendental per
+/// captured sample (~48k/s on the input thread).
+pub fn gate_linear_threshold(threshold_db: f32) -> f32 {
+    10f32.powf(threshold_db / 20.0)
+}
+
+/// Memoryless noise gate: output the original sample only when its magnitude
+/// is at or above the LINEAR threshold; otherwise 0.
+pub fn noise_gate_sample(sample: f32, threshold_linear: f32) -> f32 {
+    if !sample.is_finite() || sample.abs() < threshold_linear {
         0.0
     } else {
         sample
@@ -206,17 +206,22 @@ pub fn limit_block(samples: &mut [f32], threshold: f32) {
 
 /// Fixed-capacity FIFO of mono samples. Writing into a full ring drops the
 /// oldest sample and keeps the newest capacity samples.
+///
+/// Capacity is rounded up to a power of two so the per-sample index wraps
+/// with a mask instead of a `%` division (this runs per captured and per
+/// monitored sample on audio threads).
 struct RingBuffer {
     buf: Vec<f32>,
     head: usize,
     len: usize,
     cap: usize,
+    mask: usize,
 }
 
 impl RingBuffer {
     fn new(capacity: usize) -> Self {
-        let cap = capacity.max(1);
-        Self { buf: vec![0.0; cap], head: 0, len: 0, cap }
+        let cap = capacity.max(1).next_power_of_two();
+        Self { buf: vec![0.0; cap], head: 0, len: 0, cap, mask: cap - 1 }
     }
 
     fn clear(&mut self) {
@@ -228,9 +233,9 @@ impl RingBuffer {
         if self.len == self.cap {
             // Overwrite the oldest sample and advance the read cursor.
             self.buf[self.head] = sample;
-            self.head = (self.head + 1) % self.cap;
+            self.head = (self.head + 1) & self.mask;
         } else {
-            let index = (self.head + self.len) % self.cap;
+            let index = (self.head + self.len) & self.mask;
             self.buf[index] = sample;
             self.len += 1;
         }
@@ -241,7 +246,7 @@ impl RingBuffer {
             return None;
         }
         let sample = self.buf[self.head];
-        self.head = (self.head + 1) % self.cap;
+        self.head = (self.head + 1) & self.mask;
         self.len -= 1;
         Some(sample)
     }
@@ -300,6 +305,9 @@ impl LinearResampler {
 /// this state, never AudioState, so the two orders cannot deadlock.
 pub struct LineInShared {
     params: LineInParams,
+    /// `gate_linear_threshold(params.gate_threshold_db)`, cached at install
+    /// time so the per-sample gate is a plain magnitude compare.
+    gate_linear: f32,
     input_level: f32,
     output_level: f32,
     ring: RingBuffer,
@@ -319,6 +327,7 @@ impl LineInShared {
         let capacity = ((rate as f64 * RING_SECONDS) as usize).max(1);
         Self {
             params: LineInParams::default(),
+            gate_linear: gate_linear_threshold(DEFAULT_GATE_THRESHOLD_DB),
             input_level: 0.0,
             output_level: 0.0,
             ring: RingBuffer::new(capacity),
@@ -343,6 +352,7 @@ impl LineInShared {
             self.ring.clear();
         }
         self.params = sanitized;
+        self.gate_linear = gate_linear_threshold(sanitized.gate_threshold_db);
     }
 
     pub fn set_monitor(&mut self, enabled: bool) {
@@ -421,7 +431,7 @@ impl LineInShared {
         let gained = mono * params.input_gain;
         self.input_level = self.input_env.update(gained);
         let gated = if params.gate_enabled {
-            noise_gate_sample(gained, params.gate_threshold_db)
+            noise_gate_sample(gained, self.gate_linear)
         } else {
             gained
         };
@@ -552,7 +562,10 @@ fn enumerate_input_devices() -> DeviceList {
 /// callback never needs to lock this manager.
 pub struct LineInInput {
     stream: Option<Stream>,
-    devices: Vec<String>,
+    /// Shared snapshot of the cached device names. The panel polls this every
+    /// repaint while LINE-IN is open; an `Arc` slice makes that a refcount
+    /// bump instead of a deep `Vec<String>` clone per frame.
+    devices: Arc<[String]>,
     default_device: Option<usize>,
     loaded: bool,
     error: Option<String>,
@@ -560,15 +573,15 @@ pub struct LineInInput {
 
 impl LineInInput {
     pub fn new() -> Self {
-        Self { stream: None, devices: Vec::new(), default_device: None, loaded: false, error: None }
+        Self { stream: None, devices: Arc::from(Vec::new().as_slice()), default_device: None, loaded: false, error: None }
     }
 
     /// Cached input device names; enumerates on first use.
-    pub fn devices(&mut self) -> Vec<String> {
+    pub fn devices(&mut self) -> Arc<[String]> {
         if !self.loaded {
             return self.refresh_devices();
         }
-        self.devices.clone()
+        Arc::clone(&self.devices)
     }
 
     pub fn default_device(&self) -> Option<usize> {
@@ -576,12 +589,12 @@ impl LineInInput {
     }
 
     /// Re-enumerate the default host's input devices.
-    pub fn refresh_devices(&mut self) -> Vec<String> {
+    pub fn refresh_devices(&mut self) -> Arc<[String]> {
         let list = enumerate_input_devices();
-        self.devices = list.names;
+        self.devices = Arc::from(list.names.as_slice());
         self.default_device = list.default_index;
         self.loaded = true;
-        self.devices.clone()
+        Arc::clone(&self.devices)
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -811,7 +824,7 @@ mod tests {
 
     #[test]
     fn noise_gate_silences_below_threshold_and_preserves_above() {
-        let threshold = -60.0;
+        let threshold = gate_linear_threshold(-60.0); // 0.001
         assert_eq!(noise_gate_sample(0.0005, threshold), 0.0, "-66 dB is gated out");
         assert_eq!(noise_gate_sample(-0.0005, threshold), 0.0, "negative low-level sample is gated");
         assert_eq!(noise_gate_sample(0.0, threshold), 0.0, "digital silence is gated");
@@ -894,7 +907,7 @@ mod tests {
         let mut shared = LineInShared::new(48_000);
         shared.prepare_input(48_000);
         assert_eq!(shared.input_rate, 48_000);
-        assert_eq!(shared.ring.cap, 36_000, "ring holds 0.75 s at 48 kHz");
+        assert_eq!(shared.ring.cap, 65_536, "ring holds >= 0.75 s at 48 kHz (next pow2)");
         shared.set_params(LineInParams {
             input_gain: 2.0,
             gate_enabled: true,
