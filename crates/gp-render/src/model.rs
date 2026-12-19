@@ -36,6 +36,53 @@ pub struct BendData {
     pub dest_offset: f32,
 }
 
+/// Slide flags from GPIF's `Slide/Flags` bitmask. A note may combine several:
+/// for example `OutDownwards | IntoFromBelow` enters from below and slides
+/// out downwards after the attack.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlideData {
+    /// Bit 1: shift slide to the next note on this string (re-picked).
+    pub shift: bool,
+    /// Bit 2: legato slide to the next note on this string (no re-attack).
+    pub legato: bool,
+    /// Bit 4: slide out towards a lower fret after this note.
+    pub out_downwards: bool,
+    /// Bit 8: slide out towards a higher fret after this note.
+    pub out_upwards: bool,
+    /// Bit 16: slide into this note from a lower fret.
+    pub into_from_below: bool,
+    /// Bit 32: slide into this note from a higher fret.
+    pub into_from_above: bool,
+    /// Bit 64: downward pick scrape out of this note.
+    pub out_downwards_scrape: bool,
+    /// Bit 128: upward pick scrape out of this note.
+    pub out_upwards_scrape: bool,
+}
+
+impl SlideData {
+    /// Decode GPIF `Slide/Flags`. Unknown / empty masks mean no slide.
+    pub fn from_flags(raw: i64) -> Option<Self> {
+        let f = raw as u32;
+        let data = Self {
+            shift: f & 1 != 0,
+            legato: f & 2 != 0,
+            out_downwards: f & 4 != 0,
+            out_upwards: f & 8 != 0,
+            into_from_below: f & 16 != 0,
+            into_from_above: f & 32 != 0,
+            out_downwards_scrape: f & 64 != 0,
+            out_upwards_scrape: f & 128 != 0,
+        };
+        (data != Self::default()).then_some(data)
+    }
+
+    /// True when the flag describes a slide that connects this note to the
+    /// next one on its string (and therefore needs a destination to draw).
+    pub fn connects_next(self) -> bool {
+        self.shift || self.legato
+    }
+}
+
 /// One drawn note.
 #[derive(Clone, Debug, Default)]
 pub struct NoteModel {
@@ -82,6 +129,8 @@ pub struct NoteModel {
     pub palm_muted: bool,
     /// Bend curve, present when GPIF Bended is enabled.
     pub bend: Option<BendData>,
+    /// Sliding techniques from GPIF's `Slide/Flags` bitmask (None = no slide).
+    pub slide: Option<SlideData>,
 }
 
 /// One beat of one voice.
@@ -626,6 +675,12 @@ fn note_from(n: &Element) -> NoteModel {
                 "Bended" => {
                     bended = prop.child("Enable").is_some() || prop.children.is_empty() || !prop.text.trim().is_empty();
                 }
+                "Slide" => {
+                    out.slide = prop
+                        .child_text_ref("Flags")
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .and_then(SlideData::from_flags);
+                }
                 "BendOriginValue" => bend_origin_value = prop_float(prop),
                 "BendMiddleValue" => bend_middle_value = prop_float(prop),
                 "BendDestinationValue" => bend_dest_value = prop_float(prop),
@@ -797,6 +852,7 @@ mod tests {
                     <Property name="Midi"><Number>50</Number></Property>
                     <Property name="HopoOrigin"><Enable /></Property>
                     <Property name="PalmMuted"><Enable /></Property>
+                    <Property name="Slide"><Flags>16</Flags></Property>
                     <Property name="Bended"><Enable /></Property>
                     <Property name="BendOriginValue"><Float>0.000000</Float></Property>
                     <Property name="BendMiddleValue"><Float>100.000000</Float></Property>
@@ -834,6 +890,9 @@ mod tests {
         let beats = &model.bars.get(&10).expect("bar").voices[0];
         assert!(beats[0].notes[0].let_ring);
         assert!(beats[0].notes[0].palm_muted, "PalmMuted property becomes P.M.");
+        let slide = beats[0].notes[0].slide.expect("GP8 Slide/Flags bitmask parses");
+        assert!(slide.into_from_below && !slide.into_from_above, "16 is slide in from below only");
+        assert!(!slide.connects_next(), "a slide-in flag is attached to its own target note");
         let bend = beats[0].notes[0].bend.expect("Bended with full bend values parses");
         assert_eq!((bend.origin, bend.middle, bend.dest), (0.0, 100.0, 100.0));
         assert_eq!(beats[0].notes[0].hopo_mark, Some("H"), "higher next fret is a hammer-on");
@@ -841,6 +900,32 @@ mod tests {
         assert_eq!(beats[1].notes[0].hopo_mark, Some("P"), "lower next fret is a pull-off");
         assert!(beats[2].notes[0].tapped, "Tapped property becomes a T label");
         assert!(beats[2].notes[0].hopo_destination);
+    }
+
+    #[test]
+    fn decodes_every_slide_flag_and_combined_masks() {
+        let below = SlideData::from_flags(16).unwrap();
+        assert!(below.into_from_below && !below.into_from_above && !below.connects_next());
+        let above = SlideData::from_flags(32).unwrap();
+        assert!(above.into_from_above && !above.into_from_below);
+        let out_down = SlideData::from_flags(4).unwrap();
+        assert!(out_down.out_downwards && !out_down.out_upwards && !out_down.connects_next());
+        let out_up = SlideData::from_flags(8).unwrap();
+        assert!(out_up.out_upwards && !out_up.out_downwards);
+        let shift = SlideData::from_flags(1).unwrap();
+        assert!(shift.shift && !shift.legato && shift.connects_next());
+        let legato = SlideData::from_flags(2).unwrap();
+        assert!(legato.legato && !legato.shift && legato.connects_next());
+        let scrape_down = SlideData::from_flags(64).unwrap();
+        assert!(scrape_down.out_downwards_scrape && !scrape_down.out_upwards_scrape);
+        let scrape_up = SlideData::from_flags(128).unwrap();
+        assert!(scrape_up.out_upwards_scrape && !scrape_up.out_downwards_scrape);
+        // Real corpus combinations: shift + in-from-below, and out-down + in-from-below.
+        let both = SlideData::from_flags(17).unwrap();
+        assert!(both.shift && both.into_from_below && both.connects_next());
+        let combined = SlideData::from_flags(20).unwrap();
+        assert!(combined.out_downwards && combined.into_from_below && !combined.shift && !combined.legato);
+        assert!(SlideData::from_flags(0).is_none(), "zero means no slide");
     }
 
     #[test]

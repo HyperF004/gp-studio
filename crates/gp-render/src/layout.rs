@@ -24,7 +24,7 @@ use gp_layout::spacing::{grids_per_staff_slot, shares};
 use gp_layout::{BarHeader, Rat, Score};
 
 use crate::glyphs::{self, GlyphCode};
-use crate::model::{BeatModel, NoteModel, ScoreModel};
+use crate::model::{BeatModel, NoteModel, ScoreModel, SlideData};
 use crate::stems::{self, StemStyle};
 
 /// Points per millimetre at the 96 dpi the GP8 SVG export uses.
@@ -412,6 +412,7 @@ pub fn render_page(
     let mut tie_ends: Vec<TieEnd> = Vec::new();
     let mut hopo_starts: Vec<HopoPos> = Vec::new();
     let mut hopo_ends: Vec<HopoPos> = Vec::new();
+    let mut slide_notes: Vec<SlidePos> = Vec::new();
     let mut page_of = vec![0usize; slices.len()];
     let mut top_of = vec![0f64; slices.len()];
     {
@@ -875,6 +876,7 @@ pub fn render_page(
                             &mut tie_ends,
                             &mut hopo_starts,
                             &mut hopo_ends,
+                            &mut slide_notes,
                         ) {
                             spans.push(span);
                         }
@@ -954,6 +956,7 @@ pub fn render_page(
     // systems, so they cannot be drawn beat by beat.
     draw_ties(&mut items, &tie_ends, space);
     draw_hopo_arcs(&mut items, &hopo_starts, &hopo_ends, space);
+    draw_slides(&mut items, &slide_notes, space);
 
     Ok(Page {
         width_mm: style.page_w_mm,
@@ -1193,11 +1196,212 @@ struct HopoPos {
     /// engraved above the complete grid instead of between its string lines.
     staff_top: Option<f64>,
     mark: Option<&'static str>,
+    /// A tapped origin already carries the standalone "T" above its note;
+    /// an extra pull-off/hammer-on letter over the same slur would collide.
+    tapped: bool,
+}
+
+/// Screen position of one engraved note, used after every beat is drawn to
+/// connect slides to the next note on their string. `x`/`y` are the visual
+/// centre of the fret digits or notehead; `half_w` keeps strokes out of ink.
+#[derive(Clone, Debug)]
+struct SlidePos {
+    system: usize,
+    mb: usize,
+    beat: usize,
+    string: i32,
+    x: f64,
+    y: f64,
+    half_w: f64,
+    tab: bool,
+    midi: Option<i32>,
+    slide: Option<SlideData>,
+}
+
+fn slide_paint_data(pos: &SlidePos, kind: &str, to: Option<&SlidePos>) -> Vec<(&'static str, String)> {
+    let mut data = vec![
+        ("system", pos.system.to_string()),
+        ("mb", pos.mb.to_string()),
+        ("beat", pos.beat.to_string()),
+        ("string", pos.string.to_string()),
+        ("kind", kind.to_string()),
+    ];
+    if let Some(target) = to {
+        data.push(("to-mb", target.mb.to_string()));
+        data.push(("to-beat", target.beat.to_string()));
+    }
+    data
+}
+
+fn push_slide_stroke(
+    items: &mut Vec<Item>,
+    points: Vec<(f64, f64)>,
+    width_mm: f64,
+    class: &'static str,
+    data: Vec<(&'static str, String)>,
+) {
+    items.push(Item::Polyline { points, width_mm, class, data });
+}
+
+/// A short diagonal slash in the free space to the left of a note:
+/// `/` enters from a lower fret, `\` enters from a higher fret.
+fn push_slide_entry(items: &mut Vec<Item>, pos: &SlidePos, up_right: bool, kind: &str, space: f64) {
+    let dy = space * 0.42;
+    let run = space * 0.66;
+    let x1 = pos.x - pos.half_w - space * 0.04;
+    let x0 = x1 - run;
+    let points = if up_right {
+        vec![(x0, pos.y + dy), (x1, pos.y - dy)]
+    } else {
+        vec![(x0, pos.y - dy), (x1, pos.y + dy)]
+    };
+    push_slide_stroke(items, points, (space * 0.15).max(0.26), "slide-in", slide_paint_data(pos, kind, None));
+}
+
+/// A diagonal tail to the right of a note: rising for a slide out upwards,
+/// falling for a slide out downwards.
+fn push_slide_exit(items: &mut Vec<Item>, pos: &SlidePos, up_right: bool, kind: &str, space: f64) {
+    let dy = space * 0.42;
+    let run = space * 0.76;
+    let x0 = pos.x + pos.half_w + space * 0.04;
+    let x1 = x0 + run;
+    let points = if up_right {
+        vec![(x0, pos.y + dy), (x1, pos.y - dy)]
+    } else {
+        vec![(x0, pos.y - dy), (x1, pos.y + dy)]
+    };
+    push_slide_stroke(items, points, (space * 0.15).max(0.26), "slide-out", slide_paint_data(pos, kind, None));
+}
+
+/// Pick scrape: a jagged diagonal streak leaving the note to the right.
+fn push_pick_scrape(items: &mut Vec<Item>, pos: &SlidePos, up_right: bool, kind: &str, space: f64) {
+    let x0 = pos.x + pos.half_w + space * 0.07;
+    let y0 = pos.y + if up_right { space * 0.50 } else { -space * 0.50 };
+    let end = (x0 + space * 1.06, pos.y + if up_right { -space * 0.64 } else { space * 0.64 });
+    let (dx, dy) = (end.0 - x0, end.1 - y0);
+    let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+    // Unit normal to the overall direction; teeth alternate across it.
+    let (nx, ny) = (-dy / len, dx / len);
+    let amp = space * 0.16;
+    let teeth = 8usize;
+    let mut points = Vec::with_capacity(teeth + 1);
+    for i in 0..=teeth {
+        let t = i as f64 / teeth as f64;
+        let off = if i == 0 || i == teeth { 0.0 } else if i % 2 == 1 { amp } else { -amp };
+        points.push((x0 + dx * t + nx * off, y0 + dy * t + ny * off));
+    }
+    push_slide_stroke(items, points, (space * 0.13).max(0.24), "slide-out", slide_paint_data(pos, kind, None));
+}
+
+/// Finish the slide layer once every note position is known.
+///
+/// * Shift / legato slides pair an origin with the next note on the same
+///   string. Their slash rises or falls with pitch, and a legato slide also
+///   gets a thin slur so it is distinguishable from a re-picked shift slide.
+/// * Slide-in / slide-out flags are single-ended marks attached to the note
+///   that carries them; they do not need the neighbouring note to be present.
+/// * Pick scrapes are jagged streaks instead of smooth slashes.
+fn draw_slides(items: &mut Vec<Item>, notes: &[SlidePos], space: f64) {
+    for (idx, pos) in notes.iter().enumerate() {
+        let Some(slide) = pos.slide else { continue; };
+        if slide.into_from_below {
+            push_slide_entry(items, pos, true, "in-from-below", space);
+        }
+        if slide.into_from_above {
+            push_slide_entry(items, pos, false, "in-from-above", space);
+        }
+        if slide.out_upwards {
+            push_slide_exit(items, pos, true, "out-upwards", space);
+        }
+        if slide.out_downwards {
+            push_slide_exit(items, pos, false, "out-downwards", space);
+        }
+        if slide.out_upwards_scrape {
+            push_pick_scrape(items, pos, true, "pick-scrape-up", space);
+        }
+        if slide.out_downwards_scrape {
+            push_pick_scrape(items, pos, false, "pick-scrape-down", space);
+        }
+        if !slide.connects_next() { continue; }
+        // The next note on this string, in performance order, is the slide
+        // destination. Positions were pushed in engraving order (systems,
+        // bars, beats), so a later index is a later note. A destination on
+        // another row is deliberately left to that row's own marks rather
+        // than drawing across unrelated systems.
+        let Some(target) = notes.iter().skip(idx + 1).find(|q| q.system == pos.system && q.string == pos.string) else { continue; };
+        let kind = if slide.legato { "legato" } else { "shift" };
+        let data = slide_paint_data(pos, kind, Some(target));
+        let higher = match (pos.midi, target.midi) {
+            (Some(a), Some(b)) => b >= a,
+            _ => target.x >= pos.x,
+        };
+        if pos.tab {
+            let x0 = pos.x + pos.half_w + space * 0.025;
+            let x1 = target.x - target.half_w - space * 0.025;
+            let dy = space * 0.42;
+            // The slash lives between the two fret numbers and leans in the
+            // direction of the pitch move: `/` upwards, `\` downwards.
+            let (mut left, mut right) = (x0, x1);
+            if right - left < space * 0.20 {
+                // Two-digit frets in a fast run can nearly touch. Keep a
+                // short diagonal at their junction rather than lifting it
+                // above the digits, where it would read as an ornament.
+                let mid = (pos.x + target.x) * 0.5;
+                left = mid - space * 0.12;
+                right = mid + space * 0.12;
+            }
+            let points = if higher {
+                vec![(left, pos.y + dy), (right, pos.y - dy)]
+            } else {
+                vec![(left, pos.y - dy), (right, pos.y + dy)]
+            };
+            push_slide_stroke(items, points, (space * 0.15).max(0.26), "slide-line", data.clone());
+        } else if target.x > pos.x + space * 0.20 {
+            // Standard notation: the stroke joins the opposing edges of the
+            // two noteheads, so its slope already shows the interval.
+            let x0 = pos.x + pos.half_w * 0.75;
+            let x1 = target.x - target.half_w * 0.75;
+            let points = vec![(x0, pos.y), (x1, target.y)];
+            push_slide_stroke(items, points, (space * 0.12).max(0.24), "slide-line", data.clone());
+        }
+        if slide.legato && !pos.tab && target.x > pos.x + space * 0.20 {
+            // A small slur above the pair marks the connected (non re-picked)
+            // legato slide, parallel to the slur used for hammer-on/pull-off.
+            let base_y = if pos.tab {
+                pos.y.min(target.y) - space * 0.57
+            } else {
+                pos.y.min(target.y) - space * 0.42
+            };
+            let bulge = if pos.tab { space * 0.42 } else { space * 0.36 };
+            let mut points = Vec::with_capacity(15);
+            for i in 0..=14 {
+                let t = i as f64 / 14.0;
+                let u = 1.0 - t;
+                let x = u * u * pos.x + 2.0 * u * t * ((pos.x + target.x) * 0.5) + t * t * target.x;
+                let y = u * u * base_y + 2.0 * u * t * (base_y - 2.0 * bulge) + t * t * base_y;
+                points.push((x, y));
+            }
+            push_slide_stroke(items, points, (space * 0.10).max(0.20), "slide-slur", data);
+        }
+    }
 }
 
 fn cubic(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
     let u = 1.0 - t;
     u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
+}
+
+/// Height of a TAB hammer-on/pull-off arc above its string baseline.
+fn tab_slur_bulge(space: f64) -> f64 {
+    (space * 0.58).max(1.0)
+}
+
+/// Baseline of a TAB technique letter. H/P letters share one calm annotation
+/// lane above the staff, which is already high enough for slurs on lower
+/// strings. On the top string the arc reaches into that lane, so its letter is
+/// raised above the actual arc peak with clear space underneath the glyph.
+fn tab_technique_lane(staff_top: f64, arc_base_y: f64, bulge: f64, space: f64) -> f64 {
+    (arc_base_y - bulge - space * 0.33).min(staff_top - space * 1.42)
 }
 
 /// Draw the slurs connecting each HOPO origin to its next destination on the
@@ -1217,7 +1421,7 @@ fn draw_hopo_arcs(items: &mut Vec<Item>, starts: &[HopoPos], ends: &[HopoPos], s
             x1 = end.x;
         }
         if x1 <= x0 + 0.05 { continue; }
-        let bulge = (space * 0.58).max(1.0);
+        let bulge = tab_slur_bulge(space);
         let ctrl_y = base_y - 2.0 * bulge;
         let mut points = Vec::with_capacity(15);
         for i in 0..=14 {
@@ -1234,11 +1438,20 @@ fn draw_hopo_arcs(items: &mut Vec<Item>, starts: &[HopoPos], ends: &[HopoPos], s
             ("mark", mark.to_string()),
         ];
         items.push(Item::Polyline { points, width_mm: 0.23, class: "hopo-slur", data: data.clone() });
+        // Tapped notes are labelled "T" above the note itself. The slur to
+        // their destination stays, but does not repeat a second P/H letter
+        // beside the T (the two used to overprint into one malformed glyph).
+        if start.tapped {
+            continue;
+        }
         // Guitar Pro prints the technique letter in the annotation lane above
         // the six-line TAB grid. Keeping it on the string's own y put H/P/T
         // between the frets, where it collided with digits and staff lines.
         let label_y = match start.staff_top {
-            Some(top) => top - space * 1.42,
+            // The normal annotation lane is clear of arcs on lower strings.
+            // A top-string slur rises higher, though: keep its letter above
+            // the peak instead of letting the arc cut into the glyph.
+            Some(top) => tab_technique_lane(top, base_y, bulge, space),
             None => base_y - bulge - 0.30 * space,
         };
         items.push(Item::Text {
@@ -1457,6 +1670,7 @@ fn draw_beat(
     ties: &mut Vec<TieEnd>,
     hopo_starts: &mut Vec<HopoPos>,
     hopo_ends: &mut Vec<HopoPos>,
+    slide_notes: &mut Vec<SlidePos>,
 ) -> Option<StemSpan> {
     // Written value (tuplet scaling removed): glyph, stem and flag choices
     // follow what the composer wrote, not the shortened performed length.
@@ -1640,9 +1854,15 @@ fn draw_beat(
             });
             let top_line = line_ys.first().copied().unwrap_or(y);
             if let Some(mark) = technique_label(n) {
+                let arc_base = y + baseline_shift - space * 1.34;
+                let label_y = tab_technique_lane(top_line, arc_base, tab_slur_bulge(space), space);
                 items.push(Item::Text {
-                    x: text_x + space * 0.72,
-                    y: top_line - space * 1.42,
+                    // "T" belongs directly above the tapped fret, in the
+                    // same annotation lane as H/P. Offsetting it sideways put
+                    // it on top of the slur letter between this note and the
+                    // next one.
+                    x: text_x,
+                    y: label_y,
                     size_mm: (space * 0.95).max(1.15),
                     text: mark.to_string(),
                     anchor: "middle",
@@ -1657,12 +1877,25 @@ fn draw_beat(
             }
             let hopo_y = y + baseline_shift - space * 1.34;
             if n.hopo_origin {
-                hopo_starts.push(HopoPos { mb, string: n.string, x: text_x, y: hopo_y, staff_top: Some(top_line), mark: n.hopo_mark });
+                hopo_starts.push(HopoPos { mb, string: n.string, x: text_x, y: hopo_y, staff_top: Some(top_line), mark: n.hopo_mark, tapped: n.tapped });
             }
             // Every note is a potential slur destination: some GP8 files only
             // write HopoOrigin on the start and expect the next same-string note
             // to be the destination.
-            hopo_ends.push(HopoPos { mb, string: n.string, x: text_x, y: hopo_y, staff_top: Some(top_line), mark: n.hopo_mark });
+            hopo_ends.push(HopoPos { mb, string: n.string, x: text_x, y: hopo_y, staff_top: Some(top_line), mark: n.hopo_mark, tapped: n.tapped });
+            slide_notes.push(SlidePos {
+                system,
+                mb,
+                beat: beat_index,
+                string: n.string,
+                x: text_x,
+                // Optical centre of the fret digits, just above the string line.
+                y: y + baseline_shift - space * 0.44,
+                half_w: fret_ink_half(n, space),
+                tab: true,
+                midi: n.midi.or(n.fret),
+                slide: n.slide,
+            });
             if let Some(bend) = &n.bend {
                 draw_bend(items, bend, text_x, y + baseline_shift, space, mb, beat_index, n.string, true);
             }
@@ -1877,10 +2110,22 @@ fn draw_beat(
             }
             let hopo_y = y - space * 0.92;
             if n.hopo_origin {
-                hopo_starts.push(HopoPos { mb, string: n.string, x, y: hopo_y, staff_top: None, mark: n.hopo_mark });
+                hopo_starts.push(HopoPos { mb, string: n.string, x, y: hopo_y, staff_top: None, mark: n.hopo_mark, tapped: n.tapped });
             }
             // Every note can be the destination of a preceding HOPO origin.
-            hopo_ends.push(HopoPos { mb, string: n.string, x, y: hopo_y, staff_top: None, mark: n.hopo_mark });
+            hopo_ends.push(HopoPos { mb, string: n.string, x, y: hopo_y, staff_top: None, mark: n.hopo_mark, tapped: n.tapped });
+            slide_notes.push(SlidePos {
+                system,
+                mb,
+                beat: beat_index,
+                string: n.string,
+                x,
+                y,
+                half_w: head_adv * 0.5 * space,
+                tab: false,
+                midi: n.midi.or(n.fret),
+                slide: n.slide,
+            });
             if let Some(bend) = &n.bend {
                 draw_bend(items, bend, x, y, space, mb, beat_index, n.string, false);
             }
@@ -2462,6 +2707,14 @@ fn draw_flags(items: &mut Vec<Item>, span: &StemSpan, space: f64, mb: usize, opt
 /// wide and the size is 1.35 staff spaces, which is what `draw_beat` uses.
 fn fret_width(n: &NoteModel, space: f64) -> f64 {
     fret_text(n).chars().count() as f64 * 0.62 * space * 1.35 + 0.15 * space
+}
+
+/// Approximate half-width of the actual Arial digit ink in TAB, in mm. Used
+/// for the ends of slide strokes: `fret_width` deliberately includes generous
+/// slot padding, which is empty space and would make a dense-run slide short.
+fn fret_ink_half(n: &NoteModel, space: f64) -> f64 {
+    let em: f64 = fret_text(n).chars().map(|c| match c { '(' | ')' => 0.333, '.' => 0.278, _ => 0.556 }).sum();
+    em * space * 1.35 * 0.5
 }
 
 /// TAB line index for a 0-based-from-lowest string: the top line is the highest string.
@@ -3531,5 +3784,170 @@ mod tests {
         assert_eq!(bar_numbers, 4, "one measure number per bar, on the treble staff only");
         let svg = crate::svg::to_svg(&page);
         assert!(svg.contains("class=\"brace\"") && svg.contains("class=\"clef\""), "grand staff survives SVG export");
+    }
+    fn slide_pos(system: usize, mb: usize, beat: usize, string: i32, x: f64, midi: i32, half_w: f64, slide: Option<SlideData>) -> SlidePos {
+        SlidePos { system, mb, beat, string, x, y: 40.0, half_w, tab: true, midi: Some(midi), slide }
+    }
+
+    fn assert_slash(points: &[(f64, f64)], rising_right: bool) {
+        assert_eq!(points.len(), 2, "a connected slide is one straight slash");
+        let (first, last) = (points[0], points[1]);
+        assert!(last.0 > first.0, "slide slash advances to the right");
+        if rising_right {
+            assert!(last.1 < first.1, "an upward slide is a `/` slash");
+        } else {
+            assert!(last.1 > first.1, "a downward slide is a `\\` slash");
+        }
+    }
+
+    #[test]
+    fn tab_slide_links_follow_the_next_note_on_the_same_string_in_pitch_direction() {
+        let space = 2.25;
+        let legato = SlideData { legato: true, ..SlideData::default() };
+        let shift = SlideData { shift: true, ..SlideData::default() };
+        // Sparse spacing: an up-slide and a down-slide live in the gaps between the digits.
+        for (flags, origin_midi, target_midi, rising) in [(legato, 60, 64, true), (shift, 60, 57, false)] {
+            let notes = vec![
+                slide_pos(0, 0, 0, 4, 100.0, origin_midi, 0.85, Some(flags)),
+                slide_pos(0, 0, 1, 4, 105.0, target_midi, 0.85, None),
+            ];
+            let mut items = Vec::new();
+            draw_slides(&mut items, &notes, space);
+            let lines: Vec<_> = items.iter().filter_map(|item| match item {
+                Item::Polyline { points, class: "slide-line", data, .. } => Some((points, data)),
+                _ => None,
+            }).collect();
+            assert_eq!(lines.len(), 1, "one connection for one flagged origin");
+            let (points, data) = lines[0];
+            let kind = data.iter().find(|(k, _)| *k == "kind").map(|(_, v)| v.as_str());
+            assert_eq!(kind, Some(if rising { "legato" } else { "shift" }));
+            assert!(data.iter().any(|(k, v)| *k == "to-beat" && v == "1"));
+            assert_slash(points, rising);
+            assert!(points[0].0 > 100.0 + 0.85 && points[1].0 < 105.0 - 0.85, "the slash sits between the two fret numbers");
+            assert!(matches!(items.iter().filter(|i| matches!(i, Item::Polyline { class, .. } if *class == "slide-line")).count(), 1));
+            assert!(!items.iter().any(|i| matches!(i, Item::Polyline { class: "slide-slur", .. })), "TAB keeps dense legato slurs as clean in-gap slashes, not extra roof ornaments");
+        }
+        // Tight two-digit run: the slash stays at the junction of the digits, still leaning with the pitch.
+        let pair = [
+            slide_pos(0, 0, 0, 4, 100.0, 67, 1.69, Some(shift)),
+            slide_pos(0, 0, 1, 4, 102.583, 64, 1.69, None),
+        ];
+        let mut items = Vec::new();
+        draw_slides(&mut items, &pair, space);
+        let Item::Polyline { points, class: "slide-line", .. } = &items[0] else { panic!("dense slide connection") };
+        assert_slash(points, false);
+        assert!(points.iter().all(|(x, _)| *x > 101.0 && *x < 102.6), "short but inside the junction occupied by the two digits");
+    }
+
+    #[test]
+    fn tab_slide_links_cross_a_barline_but_not_an_unrendered_system() {
+        let space = 2.25;
+        let legato = Some(SlideData { legato: true, ..SlideData::default() });
+        // Origin is the last note of bar 2; the next same-string note opens bar 3.
+        let notes = vec![
+            slide_pos(0, 1, 3, 1, 100.0, 52, 1.69, legato),
+            slide_pos(0, 1, 4, 2, 102.0, 60, 0.85, None), // another string does not intercept the slide
+            slide_pos(0, 2, 0, 1, 105.0, 55, 0.85, None),
+        ];
+        let mut items = Vec::new();
+        draw_slides(&mut items, &notes, space);
+        let links: Vec<_> = items.iter().filter_map(|i| match i {
+            Item::Polyline { class: "slide-line", points, data, .. } => Some((points, data)),
+            _ => None,
+        }).collect();
+        assert_eq!(links.len(), 1, "exactly one next-same-string destination");
+        assert!(links[0].1.iter().any(|(k, v)| *k == "to-mb" && v == "2"));
+        assert_slash(links[0].0, true);
+        // A target on the next engraved row is not joined by a line across unrelated systems.
+        let broken = vec![
+            slide_pos(0, 1, 3, 1, 100.0, 52, 1.69, legato),
+            slide_pos(1, 2, 0, 1, 105.0, 55, 0.85, None),
+        ];
+        let mut items = Vec::new();
+        draw_slides(&mut items, &broken, space);
+        assert!(!items.iter().any(|i| matches!(i, Item::Polyline { class: "slide-line", .. })));
+    }
+
+    #[test]
+    fn standalone_slide_marks_show_entry_direction_exit_direction_and_scrapes() {
+        let space = 2.25;
+        let data = |slide| vec![slide_pos(0, 0, 0, 4, 100.0, 60, 0.85, Some(slide))];
+        let entry_below = SlideData { into_from_below: true, ..SlideData::default() };
+        let entry_above = SlideData { into_from_above: true, ..SlideData::default() };
+        let out_up = SlideData { out_upwards: true, ..SlideData::default() };
+        let out_down = SlideData { out_downwards: true, ..SlideData::default() };
+        let scrape_up = SlideData { out_upwards_scrape: true, ..SlideData::default() };
+        let scrape_down = SlideData { out_downwards_scrape: true, ..SlideData::default() };
+        for (flags, class, kind, rising, before_note) in [
+            (entry_below, "slide-in", "in-from-below", true, true),
+            (entry_above, "slide-in", "in-from-above", false, true),
+            (out_up, "slide-out", "out-upwards", true, false),
+            (out_down, "slide-out", "out-downwards", false, false),
+        ] {
+            let mut items = Vec::new();
+            draw_slides(&mut items, &data(flags), space);
+            let Item::Polyline { points, class: actual, data: attrs, .. } = &items[0] else { panic!("slide stroke") };
+            assert_eq!(*actual, class);
+            assert!(attrs.iter().any(|(k, v)| *k == "kind" && v == kind));
+            assert_slash(points, rising);
+            if before_note {
+                assert!(points[1].0 < 100.0 - 0.85, "a slide-in ends just before the target digit");
+            } else {
+                assert!(points[0].0 > 100.0 + 0.85, "a slide-out leaves after the origin digit");
+            }
+        }
+        for (flags, kind_field) in [(scrape_up, "pick-scrape-up"), (scrape_down, "pick-scrape-down")] {
+            let mut items = Vec::new();
+            draw_slides(&mut items, &data(flags), space);
+            let Item::Polyline { points, class: "slide-out", data: attrs, .. } = &items[0] else { panic!("pick scrape") };
+            assert!(attrs.iter().any(|(k, v)| *k == "kind" && v == kind_field));
+            assert!(points.len() >= 8, "a scrape is a jagged streak, not a straight slash");
+            let rising = kind_field.ends_with("up");
+            assert_eq!(points.last().unwrap().1 < points[0].1, rising, "scrape climbs or falls with its direction");
+        }
+    }
+
+    #[test]
+    fn tapped_note_keeps_its_slur_but_only_the_tap_is_lettered() {
+        let space = 2.25;
+        let top = 9.6;
+        let baseline = 0.856;
+        let arc_base = top + baseline - space * 1.34;
+        let start = |string, x, mark, tapped| HopoPos { mb: 0, string, x, y: arc_base, staff_top: Some(top), mark, tapped };
+        let starts = vec![start(5, 100.0, Some("P"), true), start(5, 120.0, Some("P"), false)];
+        let ends = vec![start(5, 102.5, None, false), start(5, 122.5, None, false)];
+        let mut items = Vec::new();
+        draw_hopo_arcs(&mut items, &starts, &ends, space);
+        let slurs: Vec<_> = items.iter().filter_map(|i| match i {
+            Item::Polyline { class: "hopo-slur", points, .. } => Some(points), _ => None,
+        }).collect();
+        assert_eq!(slurs.len(), 2, "both transitions keep their connecting arc");
+        let labels: Vec<_> = items.iter().filter_map(|i| match i {
+            Item::Text { class: "technique", x, y, text, .. } => Some((*x, *y, text.as_str())), _ => None,
+        }).collect();
+        assert_eq!(labels.len(), 1, "the tapped origin must not add a second P/H letter beside T");
+        assert_eq!(labels[0].2, "P");
+        assert!(labels[0].0 > 120.0, "only the ordinary pull-off origin at x=120 carries its letter");
+        // The top-string letter clears the highest point of its slur instead of being cut by the arc.
+        let peak = arc_base - tab_slur_bulge(space);
+        assert!(labels[0].1 <= peak - space * 0.30, "letter baseline {} above arc peak {peak}", labels[0].1);
+        let arc_top = slurs[1].iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        assert!(labels[0].1 < arc_top, "text sits above the complete arc");
+    }
+
+    #[test]
+    fn technique_lane_rises_only_when_a_top_string_arc_would_reach_it() {
+        let space = 2.25;
+        let top = 9.6;
+        let baseline = 0.856;
+        let bulge = tab_slur_bulge(space);
+        let arc_base = top + baseline - space * 1.34;
+        let raised = tab_technique_lane(top, arc_base, bulge, space);
+        assert!(raised < top - space * 1.42, "top-string label is raised above the arc");
+        assert!(raised <= arc_base - bulge - space * 0.30, "clear gap between letter baseline and arc peak");
+        assert!(raised > 3.0, "raised label still has room inside the row's top padding");
+        // An arc on the next lower string peaks a full space lower: keep the standard lane.
+        let lower = tab_technique_lane(top, arc_base + space, bulge, space);
+        assert!((lower - (top - space * 1.42)).abs() < 1e-9);
     }
 }
