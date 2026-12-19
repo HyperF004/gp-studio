@@ -755,10 +755,21 @@ pub fn render_page(
                     matches!(*kind, "Simple" | "FirstOfDouble" | "SecondOfDouble")
                 });
                 if let Some(kind) = simile {
-                    // These bars intentionally carry no voices: they are the
-                    // one/two-bar repeat shorthand. Keep their music for
-                    // playback (ScoreModel::performed_bar) and engrave the mark.
-                    draw_simile_mark(&mut items, bx, b.width_mm, line_ys[line_ys.len() / 2], space, mb, kind);
+                    // A double simile is a pair of placeholder bars: the first
+                    // is FirstOfDouble and the second SecondOfDouble. The wide
+                    // double-repeat symbol straddles their shared barline, so
+                    // it must be drawn once for the pair (not as a blank bar
+                    // followed by a compact sign in the second bar). When a
+                    // row break separates the pair, each rendered half falls
+                    // back to a self-contained symbol in its own bar.
+                    let row_start = *start;
+                    let row_end = (*start + *len).min(n_bars);
+                    let follows_first_here = mb > row_start
+                        && model.bar_of(mb - 1, slot).and_then(|b| b.simile.as_deref()).map(str::trim) == Some("FirstOfDouble");
+                    let second_beside_here = mb + 1 < row_end
+                        && model.bar_of(mb + 1, slot).and_then(|b| b.simile.as_deref()).map(str::trim) == Some("SecondOfDouble");
+                    let staff_mid_y = (line_ys[0] + line_ys[line_ys.len() - 1]) * 0.5;
+                    draw_simile_mark(&mut items, bx, b.width_mm, staff_mid_y, space, mb, kind, second_beside_here, follows_first_here);
                 } else if let Some(voice) = bar.voices.get(opts.voice) {
                     let bar_clef = bar
                         .clef
@@ -1613,10 +1624,17 @@ fn draw_palm_mute(items: &mut Vec<Item>, beat: &BeatModel, mb: usize, beat_index
     }
 }
 
-/// Engrave a simile (measure-repeat) mark in the middle of a bar.
-/// Simple is the familiar percent-like one-bar repeat; SecondOfDouble closes a
-/// two-bar pattern and gets the double-slash variant. FirstOfDouble contributes
-/// the first music bar of that pair and follows Guitar Pro in drawing no mark.
+/// Engrave a simile (measure-repeat) mark.
+///
+/// * `Simple` is the percent-like one-bar repeat centred in its bar.
+/// * `FirstOfDouble` + `SecondOfDouble` are the two halves of one two-bar
+///   repeat. The wide double-slash glyph is centred on their shared barline,
+///   with its left dot and stroke in the first bar and right half in the second:
+///   neither bar is left as an empty measure. AlphaTab anchors the same Bravura
+///   `Repeat2Bars` glyph at the second bar's left edge; its width spans both.
+/// * If a system break separates the pair, the isolated half is drawn as a
+///   complete double-slash mark inside its own bar, so no placeholder is blank.
+#[allow(clippy::too_many_arguments)]
 fn draw_simile_mark(
     items: &mut Vec<Item>,
     bar_x: f64,
@@ -1625,47 +1643,78 @@ fn draw_simile_mark(
     space: f64,
     mb: usize,
     kind: &str,
+    second_beside: bool,
+    first_before: bool,
 ) {
-    if kind == "FirstOfDouble" {
+    if kind == "FirstOfDouble" && second_beside {
+        // The paired SecondOfDouble draws the shared glyph across our right barline.
         return;
     }
-    let cx = bar_x + bar_w * 0.5;
-    let half = space * 0.62;
-    let data = vec![("mb", mb.to_string()), ("kind", kind.to_string())];
-    if kind == "SecondOfDouble" {
-        // Two-bar repeat: two parallel diagonals between the two dots.
-        for dx in [-0.22 * space, 0.22 * space] {
+    let double_mark = matches!(kind, "FirstOfDouble" | "SecondOfDouble");
+    let on_shared_barline = kind == "SecondOfDouble" && first_before;
+    let cx = if on_shared_barline { bar_x } else { bar_x + bar_w * 0.5 };
+    // Proportions measured from Bravura's SMuFL repeat glyphs (one staff
+    // space = 1 unit): each slash is a 45-degree diagonal with a 0.354-space
+    // stroke and square-cut ends, extending +/-0.934 spaces along each axis
+    // from its centre. Dots have radius 0.2455 spaces, matching the engraving
+    // weight of the printed symbols instead of the former miniature marks.
+    let reach = space * 0.934;
+    let stroke = space * 0.354;
+    let dot_r = space * 0.2455;
+    let mut data = vec![("mb", mb.to_string()), ("kind", kind.to_string())];
+    if on_shared_barline {
+        data.push(("position", "shared-barline".to_string()));
+    }
+    if double_mark {
+        // Two-bar repeat: two parallel diagonals across the staff centre.
+        // Centred on a paired bars' shared barline, the two slash centres and
+        // dots sit at the Bravura offsets, so the left half is in the first
+        // bar and the right half is in the second; one coherent sign replaces
+        // the former blank bar followed by a small standalone mark.
+        let shift = space * 0.459;
+        for dx in [-shift, shift] {
             items.push(Item::Line {
-                x1: cx - half + dx,
-                y1: y + half,
-                x2: cx + half + dx - 0.16 * space,
-                y2: y - half,
-                width_mm: space * 0.13,
+                x1: cx + dx - reach,
+                y1: y + reach,
+                x2: cx + dx + reach,
+                y2: y - reach,
+                width_mm: stroke,
                 class: "simile-slash",
+                data: data.clone(),
+            });
+        }
+        for (dx, dy) in [(-1.2725 * space, -0.495 * space), (1.2725 * space, 0.505 * space)] {
+            items.push(Item::Ellipse {
+                cx: cx + dx,
+                cy: y + dy,
+                rx: dot_r,
+                ry: dot_r,
+                filled: true,
+                class: "simile-dot",
                 data: data.clone(),
             });
         }
     } else {
         items.push(Item::Line {
-            x1: cx - half,
-            y1: y + half,
-            x2: cx + half,
-            y2: y - half,
-            width_mm: space * 0.16,
+            x1: cx - reach,
+            y1: y + reach,
+            x2: cx + reach,
+            y2: y - reach,
+            width_mm: stroke,
             class: "simile-slash",
             data: data.clone(),
         });
-    }
-    for (dx, dy) in [(-half * 0.78, -half * 0.46), (half * 0.78, half * 0.46)] {
-        items.push(Item::Ellipse {
-            cx: cx + dx,
-            cy: y + dy,
-            rx: space * 0.13,
-            ry: space * 0.13,
-            filled: true,
-            class: "simile-dot",
-            data: data.clone(),
-        });
+        for (dx, dy) in [(-0.8135 * space, -0.495 * space), (0.8135 * space, 0.505 * space)] {
+            items.push(Item::Ellipse {
+                cx: cx + dx,
+                cy: y + dy,
+                rx: dot_r,
+                ry: dot_r,
+                filled: true,
+                class: "simile-dot",
+                data: data.clone(),
+            });
+        }
     }
 }
 
@@ -4041,5 +4090,73 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 20, "the reported score contains many beamed rhythmic slashes to verify, got {checked}");
+    }
+    #[test]
+    fn paired_double_simile_is_one_bravura_sized_sign_across_the_shared_barline() {
+        let space = 2.25;
+        let (bar_x, bar_w, y) = (100.0, 50.0, 30.0);
+        let mut items = Vec::new();
+        draw_simile_mark(&mut items, bar_x, bar_w, y, space, 5, "SecondOfDouble", false, true);
+        let slashes: Vec<_> = items.iter().filter_map(|item| match item {
+            Item::Line { class: "simile-slash", x1, y1, x2, y2, width_mm, data } => Some((*x1, *y1, *x2, *y2, *width_mm, data)),
+            _ => None,
+        }).collect();
+        let dots: Vec<_> = items.iter().filter_map(|item| match item {
+            Item::Ellipse { class: "simile-dot", cx, cy, rx, ry, data, .. } => Some((*cx, *cy, *rx, *ry, data)),
+            _ => None,
+        }).collect();
+        assert_eq!((slashes.len(), dots.len()), (2, 2), "one wide two-bar repeat glyph: two slashes and two dots");
+        assert!(slashes.iter().all(|(_, _, _, _, w, data)| (*w - space * 0.354).abs() < 1e-9 && data.iter().any(|(k, v)| *k == "position" && v == "shared-barline")));
+        assert!(dots.iter().all(|(_, _, rx, ry, _)| (*rx - space * 0.2455).abs() < 1e-9 && (*ry - *rx).abs() < 1e-9));
+        // The glyph's geometric centre is the barline itself. Its left dot/slash
+        // reach well into the FirstOfDouble bar and its right ones into this bar.
+        let slash_mid_x: f64 = slashes.iter().map(|(x1, _, x2, _, _, _)| (x1 + x2) * 0.5).sum::<f64>() / 2.0;
+        let dot_mid_x: f64 = dots.iter().map(|(cx, _, _, _, _)| *cx).sum::<f64>() / 2.0;
+        assert!((slash_mid_x - bar_x).abs() < 1e-9 && (dot_mid_x - bar_x).abs() < 1e-9, "paired glyph centre is the shared barline, not the second bar centre");
+        let left_ink = slashes.iter().map(|(x1, _, x2, _, _, _)| x1.min(*x2)).chain(dots.iter().map(|(cx, _, rx, _, _)| cx - rx)).fold(f64::INFINITY, f64::min);
+        let right_ink = slashes.iter().map(|(x1, _, x2, _, _, _)| x1.max(*x2)).chain(dots.iter().map(|(cx, _, rx, _, _)| cx + rx)).fold(f64::NEG_INFINITY, f64::max);
+        assert!(left_ink < bar_x - 3.0 && right_ink > bar_x + 3.0, "the symbol occupies both bars, reaching {:.2} mm either side of their boundary", bar_x - left_ink);
+        // Both slash centres are a full 0.918 staff spaces apart, with the
+        // 45-degree stroke reaching +/-0.934 spaces from each centre.
+        let mut mid_xs: Vec<f64> = slashes.iter().map(|(x1, _, x2, _, _, _)| (x1 + x2) * 0.5).collect();
+        mid_xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert!(((mid_xs[1] - mid_xs[0]) - space * 0.918).abs() < 1e-9);
+        for (x1, y1, x2, y2, _, _) in &slashes {
+            assert!(((x2 - x1) - 2.0 * space * 0.934).abs() < 1e-9 && ((y1 - y2) - 2.0 * space * 0.934).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn paired_first_half_defers_to_the_shared_glyph_but_an_isolated_half_is_never_blank() {
+        let space = 2.25;
+        let mut items = Vec::new();
+        draw_simile_mark(&mut items, 100.0, 50.0, 30.0, space, 4, "FirstOfDouble", true, false);
+        assert!(items.is_empty(), "when its second bar is beside it, the next bar paints the one shared symbol");
+        let mut alone = Vec::new();
+        draw_simile_mark(&mut alone, 100.0, 50.0, 30.0, space, 4, "FirstOfDouble", false, false);
+        assert_eq!(alone.len(), 4, "an isolated FirstOfDouble half still gets a complete double-slash mark in its own bar");
+        assert_eq!(alone.iter().filter(|i| matches!(i, Item::Line { class: "simile-slash", .. })).count(), 2);
+        let mut simple = Vec::new();
+        draw_simile_mark(&mut simple, 100.0, 50.0, 30.0, space, 2, "Simple", false, false);
+        assert_eq!(simple.iter().filter(|i| matches!(i, Item::Line { class: "simile-slash", .. })).count(), 1, "a one-bar repeat keeps its single slash");
+        assert_eq!(simple.iter().filter(|i| matches!(i, Item::Ellipse { class: "simile-dot", .. })).count(), 2);
+    }
+
+    #[test]
+    fn reported_score_double_similes_share_one_boundary_centered_glyph() {
+        let path = std::path::Path::new(r"F:\guitar tab\Guitar Pro File\砂寸奏.gp");
+        if !path.exists() { return; }
+        let opts = RenderOptions { staff: StaffChoice::Tab, track: 2, all_pages: true, ..RenderOptions::default() };
+        let (page, _) = crate::render(path, &opts).expect("render Guitar 2-1 TAB");
+        let mut slashes_per_mb = std::collections::BTreeMap::new();
+        for item in &page.items {
+            let Item::Line { class: "simile-slash", data, .. } = item else { continue; };
+            if !data.iter().any(|(k, v)| *k == "position" && v == "shared-barline") { continue; }
+            let mb: usize = data.iter().find(|(k, _)| *k == "mb").unwrap().1.parse().unwrap();
+            *slashes_per_mb.entry(mb).or_insert(0usize) += 1;
+        }
+        // Master bars 6 and 8 are the SecondOfDouble halves (0-based 5 and 7).
+        assert_eq!(slashes_per_mb.get(&5), Some(&2), "the pair in measures 5-6 shares one symbol centered on their barline");
+        assert_eq!(slashes_per_mb.get(&7), Some(&2), "the pair in measures 7-8 shares one symbol centered on their barline");
     }
 }
