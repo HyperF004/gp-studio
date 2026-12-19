@@ -44,6 +44,7 @@ fn main() {
     let mut build = cc::Build::new();
     build
         .file("cxx/facet_shim.cpp")
+        .cpp(true)
         .include("cxx")
         .std("c++17")
         .flag("-O2")
@@ -68,10 +69,11 @@ fn main() {
     match build.try_compile("facet_shim") {
         Ok(()) => {
             println!("cargo:rustc-cfg=facet_linked");
-            // The shim is C++; the Rust link line needs the C++ runtime.
-            println!("cargo:rustc-link-lib=stdc++");
         }
         Err(e) => {
+            if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+                panic!("Facet build failed: {e}");
+            }
             // Non-fatal: the facet module falls back to "source unavailable"
             // and the SoundFont keeps playing. CI without a C++ compiler
             // must still build the rest of the app.

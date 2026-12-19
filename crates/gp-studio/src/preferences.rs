@@ -114,7 +114,7 @@ pub fn score_key(path: &Path) -> String {
 }
 
 pub fn preferences_file() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("GPStudio").join("preferences.json"))
+    crate::app_data_dir().map(|p| p.join("preferences.json"))
 }
 
 pub fn load() -> Preferences {

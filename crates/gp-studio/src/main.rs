@@ -62,8 +62,15 @@ fn fmt_time(secs: f64) -> String {
     format!("{m}:{r:04.1}")
 }
 
+fn app_data_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    return std::env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Application Support/GPStudio"));
+    #[cfg(not(target_os = "macos"))]
+    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("GPStudio"))
+}
+
 fn library_file() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("GPStudio").join("library.json"))
+    app_data_dir().map(|p| p.join("library.json"))
 }
 
 fn load_library() -> Vec<DocInfo> {

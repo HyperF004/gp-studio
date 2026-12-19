@@ -46,12 +46,18 @@ pub const FAMILY_BOLD: &str = "gp-bold";
 /// monospaced and falls back to YaHei for Chinese labels.
 pub fn setup_look(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\msyh.ttc") {
+    let (regular, bold) = if cfg!(target_os = "macos") {
+        ("/System/Library/Fonts/STHeiti Light.ttc", "/System/Library/Fonts/STHeiti Medium.ttc")
+    } else {
+        ("C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\msyhbd.ttc")
+    };
+    let read_font = |path| std::fs::read(path).or_else(|_| std::fs::read("/System/Library/Fonts/PingFang.ttc"));
+    if let Ok(bytes) = read_font(regular) {
         fonts.font_data.insert("yahei".to_owned(), Arc::new(FontData::from_owned(bytes)));
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "yahei".to_owned());
         fonts.families.entry(FontFamily::Monospace).or_default().push("yahei".to_owned());
     }
-    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\msyhbd.ttc") {
+    if let Ok(bytes) = read_font(bold) {
         fonts.font_data.insert("yahei-bold".to_owned(), Arc::new(FontData::from_owned(bytes)));
         let mut family = vec!["yahei-bold".to_owned()];
         if fonts.font_data.contains_key("yahei") {
@@ -64,6 +70,8 @@ pub fn setup_look(ctx: &egui::Context) {
         }
         fonts.families.insert(FontFamily::Name(FAMILY_BOLD.into()), family);
     }
+    let fallback = fonts.families[&FontFamily::Proportional].clone();
+    fonts.families.entry(FontFamily::Name(FAMILY_BOLD.into())).or_insert(fallback);
     ctx.set_fonts(fonts);
 
     // Never let the system's light theme leak white default widgets into the app.
