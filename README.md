@@ -6,9 +6,9 @@ GP Studio 是一个在 Windows 上本地运行的 Guitar Pro 乐谱阅读与多�
 
 没有浏览器套壳，没有本地服务器，也不需要联网下载音色。安装包自带完整的 GeneralUser GS SoundFont，双击就能用。
 
-![GP Studio 钢琴大谱表回放](docs/screenshot.png)
+![GP Studio 双轨回放与混音台](docs/screenshot.png)
 
-<p align="center"><sub>钢琴大谱表：右手旋律与左手伴奏同屏，播放指针贯穿上下两行。</sub></p>
+<p align="center"><sub>主音和节奏吉他同屏回放，蓝色指针标出每条音轨当前弹到的位置。截图来自实验分支，发布版界面和功能可能有所不同。</sub></p>
 
 ## 下载
 
@@ -58,10 +58,10 @@ GP Studio 是一个在 Windows 上本地运行的 Guitar Pro 乐谱阅读与多�
 
 ## 再看几张实际界面
 
-| 吉他 TAB | 多轨总谱与混音台 |
+| 吉他 TAB | 主音吉他效果链 |
 | :---: | :---: |
-| ![主音吉他的 TAB 谱面](docs/screenshots/lead-guitar-tab.png) | ![钢琴与吉他声部叠放，左侧为混音台](docs/screenshots/multi-track-mixer.png) |
-| 推弦幅度、上行箭头、连音与保持时值直接排在六线谱上；播放时高亮跟着当前音符走。 | 钢琴与吉他同屏对照，各自跟着自己的节奏走；左边逐轨调节音色、音量与声像。 |
+| ![节奏吉他的 TAB 谱面](docs/screenshots/lead-guitar-tab.png) | ![效果链和效果器库](docs/screenshots/effects.png) |
+| 放大六线谱，跟着指针看清每一拍的指法。 | 从右侧效果器库挑选单块，调整顺序和参数。 |
 
 <p align="center"><img src="docs/screenshots/home.png" alt="GP Studio 首页" width="88%"></p>
 
