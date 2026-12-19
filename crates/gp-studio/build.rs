@@ -51,7 +51,19 @@ fn main() {
         .flag("-fno-rtti")
         .warnings(false);
     if let Some(gxx) = compiler() {
-        build.compiler(gxx);
+        // A configured MinGW g++ brings its matching binutils with it. Point
+        // cc at its ar as well: otherwise a g++ outside PATH lets compilation
+        // of the shim start and then silently falls back to SoundFont-only.
+        build.compiler(&gxx);
+        if let Some(dir) = gxx.parent() {
+            for name in ["ar.exe", "ar"] {
+                let candidate = dir.join(name);
+                if candidate.exists() {
+                    build.archiver(candidate);
+                    break;
+                }
+            }
+        }
     }
     match build.try_compile("facet_shim") {
         Ok(()) => {
