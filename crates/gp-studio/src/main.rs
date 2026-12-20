@@ -7,11 +7,14 @@
 //! multi-timbral SoundFont mix. There is no HTTP server and no browser shell.
 
 mod audio;
+mod cabinet;
 mod facet;
+mod geoff;
 mod linein;
 mod pedalhost;
 mod plugins;
 mod preferences;
+mod preset;
 mod score;
 mod soundfont;
 mod ui_theme;
@@ -313,6 +316,7 @@ impl MixTrack {
 }
 
 struct PreparedTrack {
+    bars: Vec<Vec<(usize, egui::Rect)>>,
     /// One slot per engraved row; `None` until that row's pixels have been
     /// uploaded (`poll_render` budgets uploads per frame, and the paint
     /// loop already falls back to a placeholder for missing rows).
@@ -363,6 +367,9 @@ struct GpStudio {
     /// matching note-off carry the same id so repeated pitches never cross-kill.
     next_note_seq: u64,
     loop_on: bool,
+    loop_bars: Option<(usize, usize)>,
+    loop_segments: Vec<(f64, f64)>,
+    drag_bars: Option<(usize, usize)>,
     follow: bool,
     metro: bool,
     sound: bool,
@@ -395,6 +402,7 @@ struct GpStudio {
     fx_selected_slot: Option<usize>,
     fx_search: String,
     fx_error: Option<String>,
+    preset_import: Option<preset::Import>,
     follow_key: Option<(usize, usize)>,
     /// Plugin discovery, commands and the report window state.
     plugins: plugins::PluginPanel,
@@ -453,11 +461,16 @@ impl GpStudio {
             epoch_speed: 1.0,
             next_note_seq: 0,
             loop_on: false,
+            loop_bars: None,
+            loop_segments: Vec::new(),
+            drag_bars: None,
             follow: true,
             metro: false,
             sound: true,
             strum: true,
-            strum_ms: 12.0,
+            // A six-string distorted chord spans five gaps.  4 ms keeps the
+            // attack audible without turning the chord into a 40 ms smear.
+            strum_ms: 4.0,
             strum_mode: StrumMode::Alternate,
             volume: 0.68,
             subdiv: 1,
@@ -478,6 +491,7 @@ impl GpStudio {
             fx_selected_slot: None,
             fx_search: String::new(),
             fx_error: None,
+            preset_import: None,
             follow_key: None,
             plugins: plugins::PluginPanel::new(),
             linein_device,
@@ -514,6 +528,9 @@ impl GpStudio {
         if !self.audio.lane_exists(lane) { return; }
         let key = preferences::score_key(&doc.info.path);
         let board = preferences::TrackPedals {
+            geoff: self.audio.uses_geoff(lane),
+            slots: self.audio.pedal_slots(lane),
+            cabinet: self.audio.cabinet_settings(lane).unwrap_or_default(),
             order: self.audio.pedal_chain_stems(lane),
             settings: self.audio.pedal_settings_snapshot(lane),
         };
@@ -522,7 +539,9 @@ impl GpStudio {
 
     fn open_dialog(&mut self, ctx: &egui::Context) {
         let picked = rfd::FileDialog::new()
-            .set_title("打开 Guitar Pro 乐谱")
+            .set_title("打开乐谱或音色预设")
+            .add_filter("乐谱与音色预设", &["gp", "gpx", "gpif", "gpfx"])
+            .add_filter("GP Studio 音色预设", &["gpfx"])
             .add_filter("Guitar Pro", &["gp", "gpx", "gpif"])
             .pick_file();
         if let Some(path) = picked {
@@ -534,6 +553,10 @@ impl GpStudio {
     /// the previous document (if any) keeps showing, so opening a big score
     /// no longer freezes the window. A second open supersedes the first.
     fn open_path(&mut self, _ctx: &egui::Context, path: &Path) {
+        if preset::is_preset(path) {
+            self.open_preset(path, self.fx_track.unwrap_or(self.track));
+            return;
+        }
         self.pause();
         self.error = None;
         self.opening = Some(self.loader.submit(path.to_path_buf()));
@@ -583,6 +606,7 @@ impl GpStudio {
         self.fx_selected_slot = None;
         self.fx_error = None;
         self.current = Some(doc);
+        self.clear_loop();
         self.playing = false;
         self.pos = 0.0;
         self.next_note = vec![0; self.mix.len()];
@@ -804,7 +828,50 @@ impl GpStudio {
         }
     }
 
+    fn clear_loop(&mut self) {
+        self.loop_on = false;
+        self.loop_bars = None;
+        self.loop_segments.clear();
+        self.drag_bars = None;
+    }
+
+    fn select_loop(&mut self, a: usize, b: usize) {
+        let Some(doc) = &self.current else { return };
+        let (first, last) = (a.min(b), a.max(b));
+        // Resolve each written measure once, even across repeat jumps.
+        let mut written = vec![None; last - first + 1];
+        for bar in &doc.timeline.bars {
+            if (first..=last).contains(&bar.mb) {
+                written[bar.mb-first].get_or_insert((bar.start_sec, bar.start_sec + bar.seconds));
+            }
+        }
+        self.clear_loop();
+        for (start, end) in written.into_iter().flatten() {
+            if let Some((_, prev_end)) = self.loop_segments.last_mut() {
+                if (*prev_end - start).abs() < 1e-7 {
+                    *prev_end = end;
+                    continue;
+                }
+            }
+            self.loop_segments.push((start, end));
+        }
+        if let Some(&(start, _)) = self.loop_segments.first() {
+            self.loop_on = true;
+            self.loop_bars = Some((first, last));
+            self.pos = start;
+            self.follow_key = None;
+            if self.playing { self.resync_mix(); } else { self.play(); }
+        }
+    }
+
+    fn loop_segment(&self, t: f64) -> Option<usize> {
+        self.loop_segments.iter().position(|&(start, end)| start <= t && t < end)
+    }
+
     fn seek_to(&mut self, t: f64) {
+        if self.loop_bars.is_some() && self.loop_segment(t).is_none() {
+            self.clear_loop();
+        }
         self.pos = t.clamp(0.0, self.total());
         self.reset_note_cursors();
         self.next_click = self.lower_click(self.pos);
@@ -872,7 +939,12 @@ impl GpStudio {
             self.pos += dt * self.speed as f64;
         }
         self.last_tick = now;
-        if self.pos >= total {
+        if let Some(i) = self.loop_segment(self.epoch_pos) {
+            if self.pos >= self.loop_segments[i].1 {
+                let next = self.loop_segments[(i + 1) % self.loop_segments.len()].0;
+                self.seek_to(next);
+            }
+        } else if self.pos >= total {
             if self.loop_on {
                 self.pos = 0.0;
                 for n in &mut self.next_note { *n = 0; }
@@ -913,17 +985,20 @@ impl GpStudio {
         // further notes are ever queued, and playback goes silent a few
         // seconds in while the playhead keeps running. Anchoring at the
         // live playhead rolls the edge forward every frame.
-        let horizon = self.pos + speed * 5.0 + 1.0;
+        let end = self.loop_segment(epoch_pos).map_or(f64::INFINITY, |i| self.loop_segments[i].1);
+        let horizon = (self.pos + speed * 5.0 + 1.0).min(end);
         let any_solo = self.mix.iter().any(|t| t.solo);
         let mut batch: Vec<audio::MidiBatchEvent> = Vec::new();
         let push = |batch: &mut Vec<audio::MidiBatchEvent>, note_id: u64, ch: i32, command: i32, data1: i32, data2: i32, at_secs: f64, lane: u16| {
             batch.push(audio::MidiBatchEvent { channel: ch, command, data1, data2, at_secs, note_id, lane });
         };
         for (ti, track) in self.mix.iter().enumerate() {
+            let sampled = self.current.as_ref().and_then(|doc| self.prefs.score_pedals.get(&preferences::score_key(&doc.info.path)))
+                .and_then(|boards| boards.get(&ti)).is_some_and(|board| board.geoff);
             if self.next_note.len() <= ti { continue; }
             let next = &mut self.next_note[ti];
             if !self.sound || !track.audible(any_solo) {
-                while *next < track.notes.len() && track.notes[*next].start <= horizon { *next += 1; }
+                while *next < track.notes.len() && track.notes[*next].start < horizon { *next += 1; }
                 continue;
             }
             let ch = channel_for(ti, track.drum);
@@ -940,7 +1015,7 @@ impl GpStudio {
             } else {
                 0
             };
-            while *next < track.notes.len() && track.notes[*next].start <= horizon {
+            while *next < track.notes.len() && track.notes[*next].start < horizon {
                 let note = &track.notes[*next];
                 *next += 1;
                 // Absolute epoch-timeline seconds; the engine anchors all events
@@ -949,7 +1024,7 @@ impl GpStudio {
                 // whose end already passed. Never turn a late short note into a
                 // zero-length on/off pair (which sounded as a dropped note).
                 let rel_start = (note.start - epoch_pos) / speed;
-                let rel_end = (note.start + note.dur - epoch_pos) / speed;
+                let rel_end = ((note.start + note.dur).min(end) - epoch_pos) / speed;
                 if rel_end <= 0.0 {
                     continue;
                 }
@@ -971,9 +1046,7 @@ impl GpStudio {
                     Vec::new()
                 };
                 for (pi, pitch) in note.pitches.iter().enumerate() {
-                    // Facet lane for this track's pitched notes (dead hits
-                    // stay on the SoundFont's muted-guitar channel).
-                    let lane: u16 = if !pitch.dead
+                    let lane: u16 = if (!pitch.dead || sampled)
                         && self.prefs.app.facet_enabled
                         && crate::facet::is_electric_guitar_program(track.program)
                     {
@@ -1013,7 +1086,7 @@ impl GpStudio {
                     // release. Consecutive notes of one pitch therefore own
                     // separate voices: the old release can never end the new note.
                     self.next_note_seq = self.next_note_seq.wrapping_add(1).max(1);
-                    let note_id = self.next_note_seq;
+                    let note_id = pitch.guitar.tag(self.next_note_seq);
                     if let Some(bend) = &pitch.bend {
                         schedule_bend_curve(&mut batch, note_ch, bend, pitch_at, pitch.beat_sec / speed, lane);
                     }
@@ -1030,7 +1103,7 @@ impl GpStudio {
             }
         }
         if self.metro {
-            while self.next_click < self.clicks.len() && self.clicks[self.next_click].0 <= horizon {
+            while self.next_click < self.clicks.len() && self.clicks[self.next_click].0 < horizon {
                 let (t, kind) = self.clicks[self.next_click];
                 self.next_click += 1;
                 let at = ((t - epoch_pos) / speed).max(0.0);
@@ -1044,7 +1117,7 @@ impl GpStudio {
                 push(&mut batch, click_id, 9, 0x80, note, 0, at + 0.06, audio::LANE_NONE);
             }
         } else {
-            while self.next_click < self.clicks.len() && self.clicks[self.next_click].0 <= horizon { self.next_click += 1; }
+            while self.next_click < self.clicks.len() && self.clicks[self.next_click].0 < horizon { self.next_click += 1; }
         }
         // One lock, one sort per UI frame instead of two locks per pitch. This
         // keeps the cpal callback from waiting behind a storm of small batches
@@ -1075,7 +1148,7 @@ impl GpStudio {
             let Some(target) = target else { continue; };
             if track >= target.tracks.len() { continue; }
             match result {
-                Ok(rendered) => {
+                Ok(mut rendered) => {
                     if rendered.rows.len() != target.rows_count {
                         target.errors[track] = Some(format!("谱面行数不一致：{} / {}", rendered.rows.len(), target.rows_count));
                         continue;
@@ -1088,6 +1161,7 @@ impl GpStudio {
                     let staff_spans = crate::ui_shell::staff_spans_by_row(&rendered.timeline, target.rows_count);
                     let n = rendered.rows.len();
                     target.tracks[track] = Some(PreparedTrack {
+                        bars: rendered.rows.iter_mut().map(|r| std::mem::take(&mut r.bars)).collect(),
                         textures: (0..n).map(|_| None).collect(),
                         timeline: rendered.timeline,
                         staff_spans,
@@ -1378,7 +1452,7 @@ mod bend_tests {
         let bend = gp_render::model::BendData { origin: 0.0, middle: 100.0, dest: 100.0, origin_offset: 0.0, middle_offset1: 25.0, middle_offset2: 25.0, dest_offset: 100.0 };
         let make = |name: &str, bend: Option<gp_render::model::BendData>, drum: bool| MixTrack {
             name: name.to_string(),
-            notes: vec![TrackNote { start: 0.0, dur: 0.5, pitches: vec![score::TrackPitch { midi: 60, velocity: 1.0, bend, beat_sec: 0.5, dead: false }] }],
+            notes: vec![TrackNote { start: 0.0, dur: 0.5, pitches: vec![score::TrackPitch { guitar: Default::default(), midi: 60, velocity: 1.0, bend, beat_sec: 0.5, dead: false }] }],
             program: 30, drum, instrument: "Guitar".into(), mute: false, solo: false, volume: 0.8, pan: 0.5, visible: false, bend_channel: None,
         };
         let mut mix = vec![make("Rhythm", None, false), make("Lead", Some(bend), false), make("Drumkit", None, true)];
@@ -1405,7 +1479,7 @@ mod bend_tests {
             start: 0.0,
             dur: 1.0,
             pitches: midis.iter().map(|&(midi, dead)| score::TrackPitch {
-                midi, velocity: 1.0, bend: None, beat_sec: 1.0, dead,
+                guitar: Default::default(), midi, velocity: 1.0, bend: None, beat_sec: 1.0, dead,
             }).collect(),
         }
     }
@@ -1461,14 +1535,13 @@ mod bend_tests {
     /// and playback went silent while the playhead kept running. This drives
     /// `schedule_audio` frame by frame and requires the cursor to keep
     /// following the playhead well past the first window.
-    #[test]
-    fn scheduling_window_rolls_with_the_playhead() {
+    fn scheduling_fixture() -> GpStudio {
         // 60 eighth notes at 0.5 s spacing = 30 s of music, one track.
         let notes: Vec<TrackNote> = (0..60)
             .map(|i| TrackNote {
                 start: i as f64 * 0.5,
                 dur: 0.45,
-                pitches: vec![score::TrackPitch { midi: 60, velocity: 1.0, bend: None, beat_sec: 0.5, dead: false }],
+                pitches: vec![score::TrackPitch { guitar: Default::default(), midi: 60, velocity: 1.0, bend: None, beat_sec: 0.5, dead: false }],
             })
             .collect();
         // Real parsed layout (Score has private cache fields and no Default);
@@ -1503,7 +1576,7 @@ mod bend_tests {
             layout,
             score_model: std::sync::Arc::new(gp_render::model::ScoreModel::default()),
         };
-        let mut app = GpStudio {
+        GpStudio {
             library: Vec::new(),
             current: Some(doc),
             mix: vec![MixTrack {
@@ -1529,6 +1602,9 @@ mod bend_tests {
             epoch_speed: 1.0,
             next_note_seq: 0,
             loop_on: false,
+            loop_bars: None,
+            loop_segments: Vec::new(),
+            drag_bars: None,
             follow: false,
             metro: false,
             sound: true,
@@ -1554,6 +1630,7 @@ mod bend_tests {
             fx_selected_slot: None,
             fx_search: String::new(),
             fx_error: None,
+            preset_import: None,
             follow_key: None,
             plugins: plugins::PluginPanel::new(),
             linein_device: 0,
@@ -1569,7 +1646,44 @@ mod bend_tests {
             requested_layout: None,
             layout_changed_at: None,
             synced_view: None,
-        };
+        }
+    }
+
+    #[test]
+    fn measure_loop_obeys_written_bounds_and_resets_cursors() {
+        let mut app = scheduling_fixture();
+        app.audio.running = false;
+        app.playing = false;
+        app.current.as_mut().unwrap().timeline.bars = [0,1,2,1,2,3,4].into_iter()
+            .enumerate().map(|(instance, mb)| gp_render::timeline::BarClock {
+                mb, instance, pass: 1, start_sec: instance as f64 * 2.0,
+                seconds: 2.0, beats: 4, quarters: 4.0, unit: 1.0, time: None, bpm: 120.0,
+            }).collect();
+        app.select_loop(3, 1);
+        assert!(app.playing && app.loop_on);
+        assert_eq!(app.loop_segments, [(2.0, 6.0), (10.0, 12.0)]);
+        assert_eq!(app.pos, 2.0);
+        app.schedule_audio();
+        assert_eq!(app.next_note[0], 12);
+        let ctx = egui::Context::default();
+        for (end, start) in [(6.0, 10.0), (12.0, 2.0)] {
+            app.pos = end;
+            app.advance_playback(&ctx);
+            assert_eq!(app.pos, start);
+        }
+        app.seek_to(3.5);
+        assert!(app.loop_on);
+        app.seek_to(12.0);
+        assert!(!app.loop_on && app.loop_segments.is_empty());
+        app.select_loop(1, 2);
+        assert_eq!(app.loop_segments, [(2.0, 6.0)]);
+        app.clear_loop();
+        assert!(app.playing && !app.loop_on);
+    }
+
+    #[test]
+    fn scheduling_window_rolls_with_the_playhead() {
+        let mut app = scheduling_fixture();
         // Simulate 20 s of playback at 60 fps-ish steps.
         app.epoch_pos = 0.0;
         for step in 0..40 {

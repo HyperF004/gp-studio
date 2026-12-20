@@ -186,6 +186,7 @@ pub fn target_paper_width(avail_w: f32, multi_track: bool) -> f32 {
 /// One engraved system row as RGBA pixels, plus the metadata needed to upload
 /// it as an egui texture on the UI thread.
 pub struct RenderedRow {
+    pub bars: Vec<(usize, egui::Rect)>,
     pub pixels: Vec<u8>,
     pub width: u32,
     pub height: u32,
@@ -323,8 +324,18 @@ fn run_job(
                     .with_context(|| format!("绘制音轨 {} 第 {} 行", track + 1, system_idx + 1))?;
                 for sys in &mut page.systems { sys.page = system_idx; }
                 page.items.clear();
+                let mut bars = Vec::new();
+                for sys in &page.systems {
+                    let Some(&bottom) = sys.lines_mm.last() else { continue };
+                    for bar in &sys.bars {
+                        bars.push((bar.mb, egui::Rect::from_min_max(
+                            egui::pos2(bar.x_mm as f32, sys.top_mm as f32),
+                            egui::pos2((bar.x_mm + bar.width_mm) as f32, bottom as f32),
+                        )));
+                    }
+                }
                 pages.push(page);
-                rows.push(RenderedRow { pixels, width, height });
+                rows.push(RenderedRow { pixels, width, height, bars });
             }
             let timeline = gp_render::timeline::build_with(&job.score, &pages, Playback { track, voice: job.voice })?;
             Ok((rows, timeline))

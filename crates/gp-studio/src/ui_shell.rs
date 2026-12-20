@@ -426,15 +426,18 @@ impl GpStudio {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     tool_label(ui, "速度");
-                    egui::ComboBox::from_id_salt("speed").width(60.0).selected_text(format!("{}×", self.speed)).show_ui(ui, |ui| {
-                        for v in [0.5f32, 0.75, 1.0, 1.25, 1.5, 2.0] {
-                            if ui.selectable_value(&mut self.speed, v, format!("{v}×")).changed() {
+                    egui::ComboBox::from_id_salt("speed").width(72.0).selected_text(format!("{:.0}%", self.speed * 100.0)).show_ui(ui, |ui| {
+                        for percent in (30..=200).step_by(10) {
+                            let v = percent as f32 / 100.0;
+                            if ui.selectable_value(&mut self.speed, v, format!("{percent}%")).changed() {
                                 speed_changed = true;
                             }
                         }
                     });
                     ui.add_space(4.0);
-                    toggle_chip(ui, "循环", &mut self.loop_on, true);
+                    if toggle_chip(ui, "循环", &mut self.loop_on, true) && !self.loop_on {
+                        self.clear_loop();
+                    }
                     toggle_chip(ui, "跟随", &mut self.follow, true);
                     toggle_chip(ui, "节拍器", &mut self.metro, true);
                     toggle_chip(ui, "音轨声音", &mut self.sound, true);
@@ -450,7 +453,7 @@ impl GpStudio {
                         egui::ComboBox::from_id_salt("strum-ms").width(64.0)
                             .selected_text(format!("{:.0} ms", self.strum_ms))
                             .show_ui(ui, |ui| {
-                                for v in [8.0f32, 12.0, 18.0, 25.0] {
+                                for v in [2.0f32, 4.0, 6.0, 8.0, 12.0, 18.0, 25.0] {
                                     ui.selectable_value(&mut self.strum_ms, v, format!("{v:.0} ms/弦"));
                                 }
                             });
@@ -758,6 +761,8 @@ impl GpStudio {
 
         let mut seek_request: Option<f64> = None;
         let mut switch_request: Option<usize> = None;
+        let mut cancel_loop = false;
+        let mut selected = None;
         let mut scroll_to_follow = false;
         {
             let Some(view) = self.prepared.as_ref() else { return; };
@@ -786,7 +791,7 @@ impl GpStudio {
             let staff_spans: Vec<&Vec<Option<(f64, f64)>>> = view.tracks.iter().map(|track| {
                 track.as_ref().map(|t| &t.staff_spans).unwrap_or(&empty_spans)
             }).collect();
-            let follow_key_now = if self.follow && self.playing { current_stop.map(|s| (s.page, s.system)) } else { None };
+            let follow_key_now = if self.follow && self.playing && self.drag_bars.is_none() { current_stop.map(|s| (s.page, s.system)) } else { None };
             if follow_key_now.is_some() && follow_key_now != self.follow_key {
                 self.follow_key = follow_key_now;
                 scroll_to_follow = true;
@@ -797,11 +802,56 @@ impl GpStudio {
                 .id_salt("score-stage")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let (canvas, _) = ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::hover());
+                    let (canvas, resp) = ui.allocate_exact_size(Vec2::new(avail_w, total_h.max(ui.available_height())), Sense::click_and_drag());
                     let x0 = canvas.left() + ((avail_w - block_w) * 0.5).max(4.0);
                     let paper_x = x0 + gutter;
                     let painter = ui.painter().clone();
                     let clip = painter.clip_rect();
+                    let hit = |ptr: Pos2| {
+                        let y = ptr.y - canvas.top() - top_pad;
+                        if y < 0.0 || !clip.contains(ptr) { return None; }
+                        let row = (y / block_h) as usize;
+                        let k = ((y % block_h) / strip_h) as usize;
+                        let track = view.tracks.get(*visible.get(k)?)?.as_ref()?;
+                        let local = egui::pos2((ptr.x - paper_x) / paper_w * view.total_width_mm as f32,
+                            (y % strip_h) / strip_h * view.height_mm as f32);
+                        let (mb, _) = track.bars.get(row)?.iter().find(|(_, rect)| rect.expand2(Vec2::new(0.0, 2.0)).contains(local))?;
+                        Some((*mb, row, k, local.x))
+                    };
+                    let primary = egui::PointerButton::Primary;
+                    if resp.drag_started_by(primary) {
+                        self.drag_bars = ui.input(|i| i.pointer.press_origin()).and_then(hit).map(|(mb, ..)| (mb, mb));
+                    }
+                    if let Some((_, last)) = self.drag_bars.as_mut() {
+                        if let Some((mb, ..)) = resp.interact_pointer_pos().and_then(hit) { *last = mb; }
+                    }
+                    if resp.drag_stopped_by(primary) {
+                        selected = self.drag_bars.take();
+                    } else if !ui.input(|i| i.pointer.primary_down()) {
+                        self.drag_bars = None;
+                    }
+                    let range = self.drag_bars.or(selected).or(self.loop_bars);
+                    if let Some(ptr) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
+                        if let Some((mb, row, k, x)) = hit(ptr) {
+                            let track = view.tracks[visible[k]].as_ref().unwrap();
+                            let inside = self.loop_bars.is_some_and(|(a,b)| (a..=b).contains(&mb));
+                            cancel_loop = self.loop_bars.is_some() && !inside;
+                            let distance = |s: &Stop| {
+                                let sx = if s.center { (s.x_mm + s.x_end_mm) * 0.5 } else { s.x_mm };
+                                (sx - x as f64).abs()
+                            };
+                            seek_request = track.timeline.stops.iter()
+                                .filter(|s| s.page == row && s.mb == mb && (!inside ||
+                                    self.loop_segments.iter().any(|&(a,b)| (a..b).contains(&s.t_sec))))
+                                .min_by(|a,b| distance(a).total_cmp(&distance(b))).map(|s| s.t_sec)
+                                .or_else(|| track.timeline.bars.iter().find(|b| b.mb == mb).map(|b| b.start_sec));
+                        } else if multi && (x0..paper_x).contains(&ptr.x) && (top_pad..top_pad + rows_n as f32 * block_h).contains(&(ptr.y - canvas.top())) {
+                            let k = (((ptr.y - canvas.top() - top_pad) % block_h) / strip_h) as usize;
+                            switch_request = visible.get(k).copied();
+                        } else {
+                            cancel_loop = true;
+                        }
+                    }
                     for row in 0..rows_n {
                         let block_top = canvas.top() + top_pad + row as f32 * block_h;
                         let block_rect = Rect::from_min_size(Pos2::new(x0, block_top), Vec2::new(block_w, block_h));
@@ -865,36 +915,25 @@ impl GpStudio {
                             paint_playhead(&painter, stop, strip_top, paper_x, paper_w, view.total_width_mm, view.height_mm, strip_h);
                         }
 
-                        // Seek or activate a track by clicking its row/gutter.
-                        let resp = ui.interact(block_rect, ui.scope_id().with(("score-row", view.id, row)), Sense::click());
-                        if resp.clicked() {
-                            if let Some(ptr) = resp.interact_pointer_pos() {
-                                if multi && ptr.x < paper_x {
-                                    let k = ((ptr.y - block_top) / strip_h).floor().clamp(0.0, (visible.len() - 1) as f32) as usize;
-                                    switch_request = Some(visible[k]);
-                                } else {
-                                    let k = ((ptr.y - block_top) / strip_h).floor().clamp(0.0, (visible.len() - 1) as f32) as usize;
-                                    let ti = visible[k];
-                                    let local_top = block_top + k as f32 * strip_h;
-                                    let mm_x = ((ptr.x - paper_x) / paper_w).clamp(0.0, 1.0) as f64 * view.total_width_mm;
-                                    let mm_y = ((ptr.y - local_top) / strip_h).clamp(0.0, 1.0) as f64 * view.height_mm;
-                                    let clicked_tl = view.tracks.get(ti).and_then(|t| t.as_ref()).map(|t| &t.timeline).unwrap_or(timeline);
-                                    let mut best: Option<(f64, f64)> = None;
-                                    for s in &clicked_tl.stops {
-                                        if s.page != row { continue; }
-                                        let sx = if s.center { (s.x_mm + s.x_end_mm) * 0.5 } else { s.x_mm };
-                                        let dx = sx - mm_x;
-                                        let dy = (s.y_top_mm + s.y_bottom_mm) * 0.5 - mm_y;
-                                        let d = dx * dx + dy * dy * 4.0;
-                                        if best.map(|(bd, _)| d < bd).unwrap_or(true) { best = Some((d, s.t_sec)); }
-                                    }
-                                    if let Some((_, t)) = best { seek_request = Some(t); }
+                        if let Some((a,b)) = range {
+                            for (k, &ti) in visible.iter().enumerate() {
+                                let Some(bars) = view.tracks[ti].as_ref().and_then(|t| t.bars.get(row)) else { continue };
+                                let top = block_top + k as f32 * strip_h;
+                                let map = |p: Pos2| Pos2::new(paper_x + p.x * paper_w / view.total_width_mm as f32,
+                                    top + p.y * strip_h / view.height_mm as f32);
+                                for &(mb, rect) in bars {
+                                    if !(a.min(b)..=a.max(b)).contains(&mb) { continue; }
+                                    let box_rect = Rect::from_min_max(map(rect.min), map(rect.max)).expand2(Vec2::new(0.0, 5.0));
+                                    painter.rect_filled(box_rect, 0.0, Color32::from_rgba_unmultiplied(0, 165, 115, 38));
+                                    painter.hline(box_rect.x_range(), box_rect.top(), Stroke::new(2.5, Color32::from_rgb(0, 148, 107)));
                                 }
                             }
                         }
                     }
                 });
         }
+        if cancel_loop { self.clear_loop(); }
+        if let Some((a,b)) = selected { self.select_loop(a,b); }
         if let Some(t) = seek_request { self.seek_to(t); }
         if let Some(ti) = switch_request {
             if ti != self.track {
@@ -1051,11 +1090,11 @@ impl GpStudio {
             ui.set_width(380.0);
             ui.label(bold("拟真音源", 14.0, TEXT));
             ui.add_space(2.0);
-            ui.label(RichText::new("SONFORM: Facet 物理建模六弦吉他 + WT-Duskboard 效果链。关闭后所有轨道（含电吉他）回到 MIDI SoundFont。").size(11.5).color(MUTED));
+            ui.label(RichText::new("SONFORM Facet · Geoff's Guitar DI · WT-Duskboard").size(11.5).color(MUTED));
             ui.add_space(10.0);
             let mut changed = false;
             let mut on = self.prefs.app.facet_enabled;
-            if toggle_chip(ui, "拟真音源（Facet）", &mut on, true) {
+            if toggle_chip(ui, "电吉他音源", &mut on, true) {
                 self.prefs.app.facet_enabled = on;
                 self.audio.set_facet_enabled(on);
                 changed = true;
@@ -1119,6 +1158,7 @@ impl GpStudio {
     pub(crate) fn popup(&mut self, ctx: &egui::Context) {
         self.settings_window(ctx);
         self.fx_editor_window(ctx);
+        self.preset_window(ctx);
         if self.about {
             let mut open = true;
             let frame = Frame::NONE.fill(SURFACE_1).corner_radius(16).inner_margin(Margin::symmetric(18, 16));
@@ -1133,6 +1173,7 @@ impl GpStudio {
                 ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(12.0).color(MUTED));
                 ui.add_space(12.0);
                 ui.label(RichText::new("Rust · eframe/egui · SONFORM Facet · WT-Duskboard Pedal Pack · RustySynth · GeneralUser GS · cpal").size(12.0).color(TEXT_SOFT));
+                ui.hyperlink_to("Geoff's Guitar DI · Geoffrey Waggott · CC BY 4.0", "https://github.com/gwaggott/geoffs-guitar-di");
                 ui.add_space(8.0);
                 ui.label(RichText::new("GNU AGPL-3.0-only · © 2026 HyperF004").size(11.0).color(MUTED_2));
             });
@@ -1143,7 +1184,7 @@ impl GpStudio {
         if let Some(err) = self.error.clone() {
             let mut open = true;
             let frame = Frame::NONE.fill(SURFACE_1).corner_radius(16).inner_margin(Margin::symmetric(18, 16));
-            egui::Window::new("打不开这份乐谱").open(&mut open).collapsible(false).resizable(false).frame(frame).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            egui::Window::new("打开失败").open(&mut open).collapsible(false).resizable(false).frame(frame).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 ui.set_width(430.0);
                 ui.label(RichText::new(err).size(12.0).color(TEXT_SOFT));
                 ui.add_space(12.0);

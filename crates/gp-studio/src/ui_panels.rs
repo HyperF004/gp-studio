@@ -209,6 +209,7 @@ impl GpStudio {
         let count = self.mix.len();
         let any_solo = self.mix.iter().any(|t| t.solo);
         let mut select_track: Option<usize> = None;
+        let mut change_source = None;
         let mut toggle_visible: Option<usize> = None;
         drawer_heading(ui, "混音台", Some(format!("{count} 轨")));
         ui.add_space(12.0);
@@ -266,8 +267,17 @@ impl GpStudio {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.label(RichText::new("音源").size(11.0).color(MUTED));
-                            let cw = (ui.available_width() - 4.0).max(110.0);
-                            if soft_button(ui, &format!("效果器 · {}", track.instrument), Vec2::new(cw, 28.0), 11.5, true).clicked() {
+                            let old = self.audio.uses_geoff(i);
+                            let mut sampled = old;
+                            egui::ComboBox::from_id_salt(("guitar-source",i))
+                                .width((ui.available_width()-64.).max(85.))
+                                .selected_text(if sampled { "Geoff's DI" } else { "Facet" })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut sampled,false,"SONFORM Facet");
+                                    ui.selectable_value(&mut sampled,true,"Geoff's Guitar DI");
+                                });
+                            if sampled != old { change_source = Some((i,sampled)); }
+                            if soft_button(ui, "效果器", Vec2::new(54., 28.0), 11.5, true).clicked() {
                                 self.fx_track = Some(i);
                             }
                         });
@@ -334,6 +344,12 @@ impl GpStudio {
         });
         if let Some(i) = toggle_visible {
             self.toggle_score_track(i);
+        }
+        if let Some((i,on)) = change_source {
+            self.audio.set_geoff(i,on);
+            self.capture_pedal_settings(i);
+            self.prefs_dirty_at=Some(std::time::Instant::now());
+            self.shell.reset_mix=true;
         }
         if let Some(i) = select_track {
             self.shell.switch_track = Some(i);

@@ -268,8 +268,10 @@ impl Default for FacetParams {
 /// value", so once the lane's last held note releases the bus fades out
 /// over the global `release_ms`; a fresh note-on cancels the fade.
 pub struct LaneEngine {
+    pub geoff: Option<crate::geoff::Player>,
     facet: FacetSource,
     pedals: crate::pedalhost::PedalChain,
+    pub cabinet: crate::cabinet::Cabinet,
     /// Remaining fade samples once the release gate started; `u32::MAX`
     /// means "open" (a note is holding the gate open) and `0` means
     /// "closed" (silent until the next note-on). Starts closed so an idle
@@ -298,11 +300,102 @@ pub struct LaneEngine {
     /// Reused output scratch (no allocation on the audio thread).
     scratch_l: Vec<f32>,
     scratch_r: Vec<f32>,
+    /// Small pre-drive cleanup used when a pedal chain is active.  Guitar
+    /// DI low end makes nonlinear pedals generate muddy intermodulation on
+    /// full strums, so trim it before the first pedal while leaving clean
+    /// Facet/Geoff playback untouched.
+    tighten_l: TightenFilter,
+    tighten_r: TightenFilter,
+    graphic_eq_l: GraphicEq,
+    graphic_eq_r: GraphicEq,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TightenFilter {
+    lp80: f32,
+    lp120: f32,
+    lp420: f32,
+}
+
+impl TightenFilter {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn process(&mut self, sample: f32, rate: f32) -> f32 {
+        // One-pole low-pass sections keep this allocation-free and stable at
+        // every supported sample rate.  The 120-420 Hz band is only reduced
+        // by 1.1 dB, preserving the body while making picked attacks clearer.
+        let a = |hz: f32| (-std::f32::consts::TAU * hz / rate).exp();
+        self.lp80 = a(80.0) * self.lp80 + (1.0 - a(80.0)) * sample;
+        self.lp120 = a(120.0) * self.lp120 + (1.0 - a(120.0)) * sample;
+        self.lp420 = a(420.0) * self.lp420 + (1.0 - a(420.0)) * sample;
+        sample - self.lp80 - 0.12 * (self.lp420 - self.lp120)
+    }
+}
+
+/// Mild post-pedal power-amp compression.  A pedal chain by itself still
+/// sounds like a processed DI because it has no power-stage response.  This
+/// preserves low-level pick detail while rounding only the loudest attacks.
+fn power_amp_sample(sample: f32) -> f32 {
+    const DRIVE: f32 = 1.8;
+    const MIX: f32 = 0.42;
+    let saturated = (DRIVE * sample).tanh() / DRIVE;
+    (sample * (1.0 - MIX) + saturated * MIX) * 1.045
+}
+
+const GRAPHIC_EQ_HZ: [f32; 7] = [80., 160., 315., 630., 1250., 2500., 5000.];
+
+#[derive(Clone, Copy, Default)]
+struct EqBand { b0: f32, b1: f32, b2: f32, a1: f32, a2: f32, z1: f32, z2: f32 }
+
+impl EqBand {
+    fn set(&mut self, hz: f32, db: f32, rate: f32) {
+        let a = 10f32.powf(db / 40.);
+        let w = std::f32::consts::TAU * hz / rate;
+        let alpha = w.sin() / 2.;
+        let c = w.cos();
+        let d = 1. + alpha / a;
+        self.b0 = (1. + alpha * a) / d;
+        self.b1 = -2. * c / d;
+        self.b2 = (1. - alpha * a) / d;
+        self.a1 = -2. * c / d;
+        self.a2 = (1. - alpha / a) / d;
+    }
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GraphicEq { bands: [EqBand; 7], last: [f32; 7], rate: f32 }
+
+impl Default for GraphicEq {
+    fn default() -> Self { Self { bands: [EqBand::default(); 7], last: [f32::NAN; 7], rate: 0. } }
+}
+
+impl GraphicEq {
+    fn process(&mut self, mut x: f32, gains: &[f32; 7], rate: f32) -> f32 {
+        if self.rate != rate || self.last != *gains {
+            self.rate = rate;
+            self.last = *gains;
+            for i in 0..7 { self.bands[i].set(GRAPHIC_EQ_HZ[i], gains[i].clamp(-12., 12.), rate); }
+        }
+        for band in &mut self.bands { x = band.process(x); }
+        x
+    }
+    fn reset(&mut self) { for band in &mut self.bands { band.z1 = 0.; band.z2 = 0.; } }
 }
 
 impl LaneEngine {
     pub fn new(facet: FacetSource, pedals: crate::pedalhost::PedalChain) -> Self {
         Self {
+            cabinet: crate::cabinet::Cabinet::new(facet.sample_rate, Default::default())
+                .expect("built-in cabinet"),
+            geoff: None,
             facet,
             pedals,
             gate_left: 0,
@@ -315,6 +408,10 @@ impl LaneEngine {
             silence_pending: false,
             scratch_l: Vec::with_capacity(16_384),
             scratch_r: Vec::with_capacity(16_384),
+            tighten_l: TightenFilter::default(),
+            tighten_r: TightenFilter::default(),
+            graphic_eq_l: GraphicEq::default(),
+            graphic_eq_r: GraphicEq::default(),
         }
     }
 
@@ -337,12 +434,10 @@ impl LaneEngine {
     }
 
     fn tail_frames(&self, rate: f32) -> u32 {
-        if self.pedals.is_empty() {
-            return 0;
-        }
         // 150 ms minimum lets nonlinear circuit states settle even when a
         // module declares a zero tail; the declared tail covers delay/reverb.
-        ((self.pedals.tail_seconds().max(0.15)) * rate.max(1.0)).ceil() as u32
+        let pedals = if self.pedals.is_empty() { 0. } else { self.pedals.tail_seconds().max(0.15) };
+        ((pedals + self.cabinet.tail()) * rate.max(1.0)).ceil() as u32
     }
 
     /// Render one audio block for this lane, run the pedal chain, apply the
@@ -414,7 +509,7 @@ impl LaneEngine {
         // Closed gate with no notes this block: either drain the chain with
         // silent input, or (once drained) suspend the lane entirely.
         if self.gate_left == 0 && !has_note_event {
-            if self.flush_left > 0 && !self.pedals.is_empty() {
+            if self.flush_left > 0 {
                 let remaining = self.flush_left;
                 self.flush_left = self.flush_left.saturating_sub(frames as u32);
                 self.scratch_l.resize(frames, 0.0);
@@ -422,6 +517,7 @@ impl LaneEngine {
                 self.scratch_l[..frames].fill(0.0);
                 self.scratch_r[..frames].fill(0.0);
                 self.pedals.process_block(&mut self.scratch_l[..frames], &mut self.scratch_r[..frames]);
+                self.cabinet.process(&mut self.scratch_l[..frames], &mut self.scratch_r[..frames]);
                 if !self.mute_tail {
                     for i in 0..frames {
                         let fade = (remaining.saturating_sub(i as u32) as f32 / (rate * 0.02)).min(1.0);
@@ -435,6 +531,7 @@ impl LaneEngine {
             }
             if self.flush_left == 0 && !self.idle {
                 self.facet.reset();
+                if let Some(player) = &mut self.geoff { *player = Default::default(); }
                 self.idle = true;
             }
             return Ok(());
@@ -446,11 +543,21 @@ impl LaneEngine {
         self.scratch_r.resize(frames, 0.0);
         self.scratch_l[..frames].fill(0.0);
         self.scratch_r[..frames].fill(0.0);
-        self.facet.process(
-            events,
-            &mut AudioBuffer { left: &mut self.scratch_l[..frames], right: &mut self.scratch_r[..frames] },
-            context,
-        )?;
+        if let Some(player) = &mut self.geoff {
+            player.process(events, &mut self.scratch_l[..frames], &mut self.scratch_r[..frames], rate);
+        } else {
+            self.facet.process(
+                events,
+                &mut AudioBuffer { left: &mut self.scratch_l[..frames], right: &mut self.scratch_r[..frames] },
+                context,
+            )?;
+        }
+        if !self.pedals.is_empty() {
+            for i in 0..frames {
+                self.scratch_l[i] = self.tighten_l.process(self.scratch_l[i], rate);
+                self.scratch_r[i] = self.tighten_r.process(self.scratch_r[i], rate);
+            }
+        }
         // Instrument-level input into the pedal chain: calibrated DI trim
         // times the Facet gain setting (input trim, not output volume).
         let in_gain = FACET_DI_TRIM * params.gain_linear;
@@ -514,11 +621,24 @@ impl LaneEngine {
             }
         }
         self.pedals.process_block(&mut self.scratch_l[..frames], &mut self.scratch_r[..frames]);
+        if !self.pedals.is_empty() || self.cabinet.settings.eq.iter().any(|v| *v != 0.) {
+            for i in 0..frames {
+                let gains = &self.cabinet.settings.eq;
+                self.scratch_l[i] = self.graphic_eq_l.process(self.scratch_l[i], gains, rate);
+                self.scratch_r[i] = self.graphic_eq_r.process(self.scratch_r[i], gains, rate);
+                if !self.pedals.is_empty() {
+                    self.scratch_l[i] = power_amp_sample(self.scratch_l[i]);
+                    self.scratch_r[i] = power_amp_sample(self.scratch_r[i]);
+                }
+            }
+        }
+        self.cabinet.process(&mut self.scratch_l[..frames], &mut self.scratch_r[..frames]);
         // The gate closed during this block: stop the strings now and start
         // draining the chain so the lane can suspend once it is silent.
         if self.gate_left == 0 && self.held_notes == 0 {
             self.facet.reset();
             self.flush_left = self.tail_frames(rate);
+            if let Some(player) = &mut self.geoff { *player = Default::default(); }
             if self.flush_left == 0 {
                 self.idle = true;
             }
@@ -548,6 +668,12 @@ impl LaneEngine {
     /// the lane, so nothing stale can leak into the next note.
     pub fn reset(&mut self) {
         self.facet.reset();
+        if let Some(player) = &mut self.geoff { *player = Default::default(); }
+        self.cabinet.reset();
+        self.tighten_l.reset();
+        self.tighten_r.reset();
+        self.graphic_eq_l.reset();
+        self.graphic_eq_r.reset();
         self.held_notes = 0;
         self.gate_left = 0;
         self.flush_left = 0;

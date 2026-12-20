@@ -57,6 +57,7 @@ pub struct PageTex {
 /// One sounding pitch plus the articulations needed by the playback scheduler.
 #[derive(Clone, Debug)]
 pub struct TrackPitch {
+    pub guitar: crate::geoff::Articulation,
     pub midi: i32,
     /// Velocity scale (1.0 = normal pluck). Legato destinations, taps and palm
     /// mutes use softer attacks where the SoundFont has no dedicated sample.
@@ -79,6 +80,7 @@ pub struct TrackNote {
 
 #[derive(Clone, Debug)]
 struct PitchEvent {
+    guitar: crate::geoff::Articulation,
     start: f64,
     dur: f64,
     pitch: i32,
@@ -390,6 +392,7 @@ fn build_track_audio(
                                 bend: None,
                                 beat_sec: dur_sec,
                                 dead: true,
+                                guitar: crate::geoff::Articulation::new(n.string as i32, false, false, true),
                             });
                             continue;
                         }
@@ -456,6 +459,7 @@ fn build_track_audio(
                             bend: if drum { None } else { n.bend },
                             beat_sec: dur_sec,
                             dead: false,
+                            guitar: crate::geoff::Articulation::new(n.string as i32, palm_muted, hopo_destination, false),
                         });
                         if n.tie_origin {
                             ties[vi].insert(pitch, idx);
@@ -477,14 +481,15 @@ fn build_track_audio(
                 bend: e.bend,
                 beat_sec: e.beat_sec,
                 dead: e.dead,
+                guitar: e.guitar,
             };
             grouped.entry((e.start.to_bits(), e.dur.to_bits())).or_default().push(p);
         }
         let mut notes: Vec<TrackNote> = grouped
             .into_iter()
             .map(|((start_bits, dur_bits), mut pitches)| {
-                pitches.sort_by_key(|p| p.midi);
-                pitches.dedup_by_key(|p| p.midi);
+                pitches.sort_by_key(|p| (p.midi, p.guitar.string()));
+                pitches.dedup_by_key(|p| (p.midi, p.guitar.string()));
                 TrackNote { start: f64::from_bits(start_bits), dur: f64::from_bits(dur_bits), pitches }
             })
             .collect();

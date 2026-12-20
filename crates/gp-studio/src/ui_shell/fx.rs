@@ -20,6 +20,60 @@ impl GpStudio {
             Frame::NONE.fill(SURFACE_1).inner_margin(12).show(ui,|ui| self.fx_board(ui,lane));
         });
     }
+    fn cabinet_controls(&mut self, ui: &mut egui::Ui, lane: usize) {
+        let Some(old) = self.audio.cabinet_settings(lane) else { return };
+        let mut cab = old.clone();
+        let names = ["2×12 清晰", "1×12 开放", "4×12 厚重"];
+        let label = cab.path.as_ref().and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| names[cab.preset.min(2)].to_owned());
+        toggle_chip(ui, "箱体", &mut cab.enabled, true);
+        ui.menu_button("箱体调节", |ui| {
+            ui.set_min_width(290.);
+            ui.label(RichText::new(label).strong());
+            ui.horizontal(|ui| {
+                for (i, name) in names.iter().enumerate() {
+                    if ui.selectable_label(cab.path.is_none() && cab.preset == i, *name).clicked() {
+                        cab.path = None;
+                        cab.preset = i;
+                        cab.enabled = true;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("加载 IR WAV…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("IR", &["wav"]).pick_file() {
+                        cab.path = Some(path);
+                        cab.enabled = true;
+                    }
+                }
+                if ui.button("恢复默认").clicked() { cab = Default::default(); }
+            });
+            ui.separator();
+            ui.add(egui::Slider::new(&mut cab.low, 20.0..=500.0).logarithmic(true).suffix(" Hz").text("低切"));
+            ui.add(egui::Slider::new(&mut cab.high, 1500.0..=20000.0).logarithmic(true).suffix(" Hz").text("高切"));
+            ui.add(egui::Slider::new(&mut cab.mix, 0.0..=100.0).suffix("%").text("湿声"));
+            ui.add(egui::Slider::new(&mut cab.db, -24.0..=12.0).suffix(" dB").text("输出"));
+            ui.checkbox(&mut cab.invert, "反转湿声相位");
+            ui.separator();
+            ui.label(RichText::new("七段图示 EQ（效果器后）").strong());
+            for (i, hz) in [80, 160, 315, 630, 1250, 2500, 5000].iter().enumerate() {
+                ui.add(egui::Slider::new(&mut cab.eq[i], -12.0..=12.0)
+                    .suffix(" dB").text(format!("{} Hz", hz)));
+            }
+        });
+        if cab != old {
+            match self.audio.set_cabinet(lane, cab) {
+                Ok(()) => {
+                    self.fx_error = None;
+                    self.capture_pedal_settings(lane);
+                    self.prefs_dirty_at = Some(std::time::Instant::now());
+                }
+                Err(e) => self.fx_error = Some(e),
+            }
+        }
+    }
+
     fn fx_board(&mut self, ui: &mut egui::Ui, lane: usize) {
         let packs = self.audio.pedal_packs();
         let mut units = self.audio.pedal_snapshot(lane);
@@ -57,6 +111,22 @@ impl GpStudio {
             ui.label("缩放");
             ui.add(egui::Slider::new(&mut zoom,0.55..=1.7).show_value(false));
             if ui.button(format!("{:.0}%",zoom*100.)).on_hover_text("重置缩放").clicked(){zoom=1.;}
+            ui.separator();
+            self.cabinet_controls(ui, lane);
+            ui.separator();
+            if ui.button("保存预设").clicked() {
+                if let Some(mut path) = rfd::FileDialog::new().add_filter("GP Studio 音色", &["gpfx"])
+                    .set_file_name("我的音色.gpfx").save_file() {
+                    if path.extension().is_none() { path.set_extension("gpfx"); }
+                    self.fx_error = self.export_preset(lane, &path).err().map(|e| format!("{e:#}"));
+                }
+            }
+            if ui.button("打开预设").clicked() {
+                if let Some(path) = rfd::FileDialog::new().add_filter("GP Studio 音色", &["gpfx"]).pick_file() {
+                    self.open_preset(&path, lane);
+                    if let Some(err) = self.error.take() { self.fx_error = Some(err); }
+                }
+            }
         });
         ui.data_mut(|d|d.insert_temp(id,zoom));
         ui.separator();

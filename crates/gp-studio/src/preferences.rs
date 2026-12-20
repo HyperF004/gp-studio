@@ -94,6 +94,12 @@ impl Default for AppSettings {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct TrackPedals {
+    #[serde(default)]
+    pub geoff: bool,
+    #[serde(default)]
+    pub slots: Vec<PedalSettings>,
+    #[serde(default)]
+    pub cabinet: crate::cabinet::Settings,
     pub order: Vec<String>,
     pub settings: BTreeMap<String, PedalSettings>,
 }

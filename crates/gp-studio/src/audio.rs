@@ -206,6 +206,28 @@ impl AudioEngine {
     }
 
     /// Snapshot of one lane's pedal chain for the editor UI.
+    pub fn cabinet_settings(&self, lane: usize) -> Option<crate::cabinet::Settings> {
+        Some(self.lane_arc(lane)?.lock().ok()?.cabinet.settings.clone())
+    }
+
+    pub fn set_cabinet(&self, lane: usize, settings: crate::cabinet::Settings) -> Result<(), String> {
+        let arc = self.lane_arc(lane).ok_or("当前音轨没有 Facet 音源")?;
+        let mut engine = arc.lock().unwrap_or_else(|p| p.into_inner());
+        let old = &engine.cabinet.settings;
+        if old.path == settings.path && old.preset == settings.preset {
+            if old.enabled != settings.enabled { engine.cabinet.reset(); }
+            engine.cabinet.settings = settings;
+        } else {
+            drop(engine);
+            let new = crate::cabinet::Cabinet::new(self.pedal_sample_rate, settings)?;
+            let mut engine = arc.lock().unwrap_or_else(|p| p.into_inner());
+            let old = std::mem::replace(&mut engine.cabinet, new);
+            drop(engine);
+            drop(old);
+        }
+        Ok(())
+    }
+
     pub fn pedal_snapshot(&self, lane: usize) -> Vec<crate::pedalhost::PedalUiState> {
         let Some(arc) = self.lane_arc(lane) else { return Vec::new() };
         let out = match arc.lock() {
@@ -328,6 +350,54 @@ impl AudioEngine {
     }
 
     /// Persisted pedal state for every loaded unit in one lane.
+    pub fn uses_geoff(&self, lane: usize) -> bool {
+        self.lane_arc(lane).is_some_and(|a| a.lock().is_ok_and(|e| e.geoff.is_some()))
+    }
+
+    pub fn set_geoff(&self, lane: usize, on: bool) {
+        if let Some(a) = self.lane_arc(lane) {
+            if on { crate::geoff::prepare(); }
+            let mut engine = a.lock().unwrap_or_else(|e| e.into_inner());
+            engine.reset();
+            engine.geoff = on.then(Default::default);
+        }
+    }
+
+    pub fn install_preset(&self, lane: usize, board: &crate::preferences::TrackPedals) -> Result<(), String> {
+        let arc = self.lane_arc(lane).ok_or("请选择电吉他音轨")?;
+        let packs = self.pedal_packs();
+        let mut chain = crate::pedalhost::PedalChain::new();
+        for (stem, slot) in board.order.iter().zip(&board.slots) {
+            let dll = packs.iter().find(|p| &p.stem == stem).and_then(|p| p.dll.as_ref())
+                .ok_or_else(|| format!("本机缺少效果器 {stem}"))?;
+            let mut unit = crate::pedalhost::PedalUnit::load(dll, self.pedal_sample_rate, 16_384, &slot.controls)
+                .map_err(|e| format!("无法加载 {stem}：{e}"))?;
+            if unit.controls().len() != slot.controls.len() {
+                return Err(format!("{stem} 的旋钮数量与预设不一致"));
+            }
+            unit.set_enabled(slot.enabled);
+            chain.push_unit(unit);
+        }
+        let mut cabinet = crate::cabinet::Cabinet::new(self.pedal_sample_rate, board.cabinet.clone())?;
+        if board.geoff { crate::geoff::prepare(); }
+        let mut engine = arc.lock().map_err(|_| "无法访问音轨")?;
+        if engine.geoff.is_some() != board.geoff {
+            engine.reset();
+            engine.geoff = board.geoff.then(Default::default);
+        }
+        std::mem::swap(engine.pedals_mut(), &mut chain);
+        std::mem::swap(&mut engine.cabinet, &mut cabinet);
+        drop(engine);
+        Ok(())
+    }
+
+    pub fn pedal_slots(&self, lane: usize) -> Vec<crate::preferences::PedalSettings> {
+        self.lane_arc(lane).map(|arc| {
+            arc.lock().unwrap_or_else(|e| e.into_inner()).pedals().snapshot().into_iter()
+                .map(|(_, enabled, controls)| crate::preferences::PedalSettings { enabled, controls }).collect()
+        }).unwrap_or_default()
+    }
+
     pub fn pedal_settings_snapshot(
         &self,
         lane: usize,
@@ -344,6 +414,7 @@ impl AudioEngine {
     }
 
     pub fn load_score_lanes(&self, slots: &[bool], saved: Option<&crate::preferences::ScorePedals>) {
+        if saved.is_some_and(|boards| boards.values().any(|b| b.geoff)) { crate::geoff::prepare(); }
         self.with_state(|s| s.load_score_lanes(slots, saved));
     }
 
@@ -873,6 +944,21 @@ impl AudioState {
                 if let Some(lane) = self.lane(idx) {
                     let mut engine = lane.lock().unwrap_or_else(|p| p.into_inner());
                     engine.pedals_mut().apply_settings(&board.settings);
+                    engine.geoff = board.geoff.then(Default::default);
+                    if engine.pedals().stems() == board.order {
+                        for (i, slot) in board.slots.iter().enumerate() {
+                            if let Some(unit) = engine.pedals_mut().unit_mut(i) {
+                                unit.set_enabled(slot.enabled);
+                                for (j, &v) in slot.controls.iter().enumerate() { unit.set_control_at(j, v); }
+                            }
+                        }
+                    }
+                    if board.cabinet != Default::default() {
+                        match crate::cabinet::Cabinet::new(self.sample_rate, board.cabinet.clone()) {
+                            Ok(cab) => engine.cabinet = cab,
+                            Err(e) => eprintln!("IR: {e}, using default cabinet"),
+                        }
+                    }
                 }
             }
         }
@@ -1501,6 +1587,9 @@ mod tests {
         let b = score_key(Path::new("B/song.gp"));
         let mut prefs = Preferences::default();
         let board = |value, enabled| TrackPedals {
+            geoff: false,
+            slots: Vec::new(),
+            cabinet: Default::default(),
             order: vec!["DunesDSP".into()],
             settings: [("DunesDSP".into(), PedalSettings {
                 enabled, controls: vec![value],

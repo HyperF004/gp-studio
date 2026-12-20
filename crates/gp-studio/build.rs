@@ -29,10 +29,12 @@ fn compiler() -> Option<PathBuf> {
 }
 
 fn main() {
+    geoff_samples();
     println!("cargo::rustc-check-cfg=cfg(facet_linked)");
     println!("cargo:rerun-if-changed=cxx/facet_shim.cpp");
     println!("cargo:rerun-if-changed=cxx/facet_shim.h");
     println!("cargo:rerun-if-changed=cxx/facet");
+    println!("cargo:rerun-if-changed=cxx/cab");
     println!("cargo:rerun-if-env-changed=GP_FACET_CXX");
 
     let shim = PathBuf::from("cxx/facet_shim.cpp");
@@ -65,6 +67,15 @@ fn main() {
             }
         }
     }
+    let mut cab = cc::Build::new();
+    cab.cpp(true).std("c++20").file("cxx/cab/UserIRLoader.cpp");
+    if let Some(gxx) = compiler() {
+        if let Some(dir) = gxx.parent() {
+            if dir.join("ar.exe").exists() { cab.archiver(dir.join("ar.exe")); }
+        }
+        cab.compiler(gxx);
+    }
+    cab.compile("cabinet");
     match build.try_compile("facet_shim") {
         Ok(()) => {
             println!("cargo:rustc-cfg=facet_linked");
@@ -78,4 +89,35 @@ fn main() {
             println!("cargo:warning=facet shim not compiled ({e}); GP Studio will use the SoundFont only");
         }
     }
+}
+
+// Only the fixed per-string regions used by Geoff's Guitar DI v1.0.
+fn geoff_samples() {
+    use std::{collections::BTreeMap, fs};
+    let root = PathBuf::from("../../assets/geoffs-guitar-di");
+    println!("cargo:rerun-if-changed={}",root.display());
+    let mut entries = BTreeMap::new();
+    for item in fs::read_dir(root.join("per-string")).unwrap() {
+        let path = item.unwrap().path();
+        if path.extension().and_then(|s|s.to_str()) != Some("sfz") { continue; }
+        let string = path.file_stem().unwrap().to_str().unwrap()
+            .strip_prefix("geoffs-guitar-di-").unwrap().as_bytes()[0] - b'0';
+        for line in fs::read_to_string(path).unwrap().lines().filter(|l|l.starts_with("<region>")) {
+            let fields: BTreeMap<_,_> = line.split_whitespace().filter_map(|s|s.split_once('=')).collect();
+            let name = fields["sample"];
+            let file = root.join("Samples").join(name).canonicalize().unwrap();
+            let kind = match name.split_once("_f").unwrap().1.split_once('_').unwrap().1 {
+                "soft.flac"=>0,"med.flac"=>1,"hard.flac"=>2,
+                "mute_med.flac"=>3,"mute_hard.flac"=>4,"ho.flac"=>5,"po.flac"=>6,
+                other=>panic!("Unknown sample {other}"),
+            };
+            let center = fields["pitch_keycenter"].parse::<u8>().unwrap();
+            let db = fields["volume"].parse::<f32>().unwrap();
+            let tune = fields["tune"].parse::<f32>().unwrap();
+            entries.insert(name.to_owned(),format!("({string},{kind},{center},{db:?},{tune:?},include_bytes!({file:?}) as &[u8])"));
+        }
+    }
+    assert_eq!(entries.len(),366);
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("geoff.rs"),format!("&[{}]",entries.into_values().collect::<Vec<_>>().join(",\n"))).unwrap();
 }

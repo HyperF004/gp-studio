@@ -32,6 +32,19 @@ electric-guitar tracks. The original copyright and license notices in the
 upstream source files are retained.
 
 
+Geoff's Guitar DI v1.0 by Geoffrey Waggott, copyright 2026
+https://github.com/gwaggott/geoffs-guitar-di/releases/tag/v1.0
+Samples and SFZ: CC BY 4.0 https://creativecommons.org/licenses/by/4.0/
+Original FLAC recordings embedded unchanged. GP Studio adapts the per-string
+SFZ mappings to its own playback engine. See assets/geoffs-guitar-di/LICENSE.
+
+WT-Duskboard / cabinet convolution
+Upstream: https://github.com/WTdusk/WT-Duskboard (WTdusk, AGPL-3.0).
+GP Studio adapted Source/MorphConvolver.h and Source/UserIRLoader.{h,cpp}
+on 2026-12-20 for device sample rates, transport reset, synthesized cabinet
+responses and the Rust interface. No Pedal Pack artwork or IR recordings
+are included in this implementation.
+
 WT-Duskboard / Pedal Pack runtime integration
 ---------------------------------------------
 Upstream: https://github.com/WTdusk/WT-Duskboard

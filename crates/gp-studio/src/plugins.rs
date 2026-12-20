@@ -350,7 +350,7 @@ mod tests {
     }
 
     fn pitch(midi: i32, bend: Option<gp_render::model::BendData>) -> TrackPitch {
-        TrackPitch { midi, velocity: 1.0, bend, beat_sec: 0.5, dead: false }
+        TrackPitch { guitar: Default::default(), midi, velocity: 1.0, bend, beat_sec: 0.5, dead: false }
     }
 
     #[test]
