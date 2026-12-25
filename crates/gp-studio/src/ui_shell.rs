@@ -132,19 +132,8 @@ pub(crate) fn toggle_letter(ui: &mut egui::Ui, label: &str, on: bool, active_fil
     resp
 }
 
-fn play_button(ui: &mut egui::Ui, playing: bool, enabled: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(34.0, 34.0), if enabled { Sense::click() } else { Sense::hover() });
-    let hovered = enabled && resp.hovered();
-    let pressed = enabled && resp.is_pointer_button_down_on();
-    let center = rect.center();
-    let fg = if !enabled { TRANSPORT_RAIL } else if pressed { ACCENT_HOVER } else { TRANSPORT_ACCENT };
-    if hovered { ui.painter().circle_filled(center, 16., Color32::from_white_alpha(48)); }
-    paint_icon(ui.painter(), center, 16.0, if playing { Icon::Pause } else { Icon::Play }, fg, 2.0);
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
+mod transport;
+use transport::{play_button, timeline_bar};
 
 /// Flat transport-bar icon button: ink glyph, copper when active, soft hover disc.
 fn transport_icon_button(ui: &mut egui::Ui, icon: Icon, active: bool, enabled: bool) -> Response {
@@ -375,38 +364,6 @@ fn speed_dial(ui: &mut egui::Ui, speed: &mut f32) -> Response {
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Custom seek bar: thin rail and copper elapsed segment.
-fn timeline_bar(ui: &mut egui::Ui, pos: f64, total: f64, width: f32) -> Option<f64> {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(60.0), 30.0), Sense::click_and_drag());
-    let pad = 7.0;
-    let track = Rect::from_min_max(Pos2::new(rect.left() + pad, rect.center().y - 1.5), Pos2::new(rect.right() - pad, rect.center().y + 1.5));
-    let ratio = if total > 0.0 { (pos / total).clamp(0.0, 1.0) as f32 } else { 0.0 };
-    let hovered = resp.hovered() || resp.dragged();
-    let mut seek = None;
-    if let Some(pointer) = resp.interact_pointer_pos() {
-        if resp.clicked() || resp.dragged() || resp.is_pointer_button_down_on() {
-            let t = ((pointer.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0) as f64 * total;
-            if (t - pos).abs() > 0.002 {
-                seek = Some(t);
-            }
-        }
-    }
-    let shown_ratio = if let Some(t) = seek { if total > 0.0 { (t / total) as f32 } else { 0.0 } } else { ratio };
-    ui.painter().rect_filled(track, 2.5, TRANSPORT_RAIL);
-    if shown_ratio > 0.0 {
-        let fill = Rect::from_min_max(track.min, Pos2::new(track.left() + track.width() * shown_ratio, track.max.y));
-        ui.painter().rect_filled(fill, 2.5, TRANSPORT_ACCENT);
-    }
-    let hx = track.left() + track.width() * shown_ratio;
-    let center = Pos2::new(hx, rect.center().y);
-    let r = if hovered || resp.dragged() { 6.5 } else { 5.5 };
-    ui.painter().circle_filled(center, r, if hovered || resp.dragged() { ACCENT_HOVER } else { TRANSPORT_ACCENT });
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    seek
-}
-
 impl GpStudio {
     /// Paint the whole application for one frame. Called from eframe::App::ui.
     pub fn shell_ui(&mut self, ui: &mut egui::Ui) {
@@ -454,12 +411,12 @@ impl GpStudio {
                         self.meter_panel(ui, height);
                     });
                 }
-                Frame::NONE.fill(TRANSPORT_BG).inner_margin(Margin::symmetric(18, 8)).show(ui, |ui| {
+                Frame::NONE.fill(if self.current.is_some() { Color32::from_gray(25) } else { TRANSPORT_BG }).inner_margin(Margin::symmetric(18, 8)).show(ui, |ui| {
                     transport_style(ui);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.;
                         if self.current.is_some() {
-                            if play_button(ui, self.playing, true)
+                            if play_button(ui, self.playing)
                                 .on_hover_text("播放 / 暂停   Space")
                                 .clicked()
                             {
@@ -470,9 +427,9 @@ impl GpStudio {
                                 }
                             }
                             let total = self.total();
-                            ui.label(mono(crate::fmt_time(self.pos), 14., TRANSPORT_FG));
-                            let width = (ui.available_width() - 382.).max(80.);
-                            if let Some(pos) = timeline_bar(ui, self.pos, total, width) {
+                            let timeline = &self.current.as_ref().unwrap().timeline;
+                            let width = (ui.available_width() - 312.).max(180.);
+                            if let Some(pos) = timeline_bar(ui, self.pos, timeline, width) {
                                 self.seek_to(pos);
                             }
                             ui.label(mono(crate::fmt_time(total), 12., TRANSPORT_FG));

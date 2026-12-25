@@ -72,31 +72,39 @@ pub fn dark_title_bars() {
     unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(apply), 0); }
 }
 
-/// Register bundled Chinese font + a real bold face. Latin monospace stays
-/// monospaced and falls back to YaHei for Chinese labels.
+/// Use locally installed faces only. Never redistribute system fonts.
+fn studio_fonts() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows")).join("Fonts");
+    let user = std::env::var_os("LOCALAPPDATA").map(|p| std::path::PathBuf::from(p).join(r"Microsoft\Windows\Fonts"));
+    let mut regular = Vec::new();
+    let mut bold = Vec::new();
+    for (name, file, strong) in [
+        ("pingfang", "PingFangSC-Regular.otf", false),
+        ("pingfang-semibold", "PingFangSC-Semibold.otf", true),
+        ("yahei", "msyh.ttc", false),
+        ("yahei-bold", "msyhbd.ttc", true),
+    ] {
+        let Some(bytes) = user.iter().chain([&system]).find_map(|dir| std::fs::read(dir.join(file)).ok()) else {
+            continue;
+        };
+        fonts.font_data.insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
+        if strong { bold.push(name.to_owned()); } else { regular.push(name.to_owned()); }
+    }
+    // Keep the default fixed-width digits for the clock, ruler and meters.
+    fonts.families.entry(FontFamily::Monospace).or_default().extend(regular.iter().cloned());
+    let body = fonts.families.entry(FontFamily::Proportional).or_default();
+    body.splice(..0, regular);
+    bold.extend(body.iter().cloned());
+    fonts.families.insert(FontFamily::Name(FAMILY_BOLD.into()), bold);
+    fonts
+}
+
 pub fn setup_look(ctx: &egui::Context) {
     #[cfg(windows)]
     dark_title_bars();
-    let mut fonts = FontDefinitions::default();
-    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\msyh.ttc") {
-        fonts.font_data.insert("yahei".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "yahei".to_owned());
-        fonts.families.entry(FontFamily::Monospace).or_default().push("yahei".to_owned());
-    }
-    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\msyhbd.ttc") {
-        fonts.font_data.insert("yahei-bold".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        let mut family = vec!["yahei-bold".to_owned()];
-        if fonts.font_data.contains_key("yahei") {
-            family.push("yahei".to_owned());
-        }
-        for fallback in ["Ubuntu-Light", "NotoEmoji-Regular", "emoji-icon-font"] {
-            if fonts.font_data.contains_key(fallback) {
-                family.push(fallback.to_owned());
-            }
-        }
-        fonts.families.insert(FontFamily::Name(FAMILY_BOLD.into()), family);
-    }
-    ctx.set_fonts(fonts);
+    ctx.set_fonts(studio_fonts());
 
     // Never let the system's light theme leak white default widgets into the app.
     ctx.set_theme(egui::ThemePreference::Dark);
