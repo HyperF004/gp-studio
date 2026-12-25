@@ -435,11 +435,11 @@ fn run_job(job: RenderRequest, result_tx: &mpsc::Sender<RenderMessage>, latest: 
     for track in order {
         if !job.live && !alive() { return; }
         let extra = match job.key.staves.get(track) {
-            Some(StaffView::Dual) => 1,
-            Some(StaffView::Notation) => job.score.tracks.get(track).map_or(0, |t| t.staves.saturating_sub(1)),
-            _ => 0,
+            Some(StaffView::Dual) => gp_render::layout::PAIRED_TAB_SHIFT_MM,
+            Some(StaffView::Notation) => job.score.tracks.get(track).map_or(0, |t| t.staves.saturating_sub(1)) as f64 * gp_render::GRAND_STAFF_SHIFT_MM,
+            _ => 0.,
         };
-        style.page_h_mm = job.height_mm + extra as f64 * gp_render::GRAND_STAFF_SHIFT_MM;
+        style.page_h_mm = job.height_mm + extra;
         let result = render_one_track(&job, track, &style);
         if !job.live && !alive() { return; }
         let failed = result.is_err();
@@ -513,7 +513,7 @@ mod tests {
             opts.only_system = Some(row);
             let mut style = PageStyle::a4_10mm();
             style.page_w_mm = plan.total_width_mm;
-            style.page_h_mm = STRIP_HEIGHT_MM + if track == 5 {0.} else {gp_render::GRAND_STAFF_SHIFT_MM};
+            style.page_h_mm = STRIP_HEIGHT_MM + if track == 5 {0.} else if opts.paired_tab {gp_render::layout::PAIRED_TAB_SHIFT_MM} else {gp_render::GRAND_STAFF_SHIFT_MM};
             style.margin_top_mm = STRIP_TOP_MM;
             style.margin_bottom_mm = 0.;
             let page = gp_render::render_grand_page(&score, &model, &style, &opts).unwrap();

@@ -999,6 +999,8 @@ pub fn render_page(
 /// Vertical distance between the top lines of adjacent staves in a piano
 /// grand staff. Studio notation strips reserve this much extra height.
 pub const GRAND_STAFF_SHIFT_MM: f64 = 15.0;
+/// Leave room for lower ledger lines and the TAB technique lane between staves.
+pub const PAIRED_TAB_SHIFT_MM: f64 = 21.0;
 
 /// Physical staff slots owned by one track. A normal instrument has one; the
 /// acoustic piano in a GP8 score owns two (treble right hand, bass left hand).
@@ -1062,7 +1064,8 @@ pub fn render_grand_page(
     if slots.len() <= 1 || opts.staff == StaffChoice::Tab { return render_page(layout, model, style, opts); }
     anyhow::ensure!(opts.system_slices.is_some(), "grand-staff rendering needs caller-owned system slices");
     anyhow::ensure!(opts.only_system.is_some(), "grand-staff rendering lays out one requested system row at a time");
-    let shift = GRAND_STAFF_SHIFT_MM * (slots.len() - 1) as f64;
+    let step = if opts.paired_tab { PAIRED_TAB_SHIFT_MM } else { GRAND_STAFF_SHIFT_MM };
+    let shift = step * (slots.len() - 1) as f64;
     anyhow::ensure!(style.page_h_mm > shift + 8.0, "grand-staff page is too short for {} staves", slots.len());
     let mut part_style = style.clone();
     part_style.page_h_mm = style.page_h_mm - shift;
@@ -1111,6 +1114,17 @@ pub fn render_grand_page(
     let mut it = parts.into_iter();
     let mut combined = it.next().context("grand staff has no upper staff")?;
     anyhow::ensure!(combined.systems.len() == 1, "grand-staff row contains exactly one requested system");
+    if opts.paired_tab {
+        // Both staves describe the same performance. Keep the upper staff's
+        // slurs, ties and staccato dots, but print guitar instructions once,
+        // next to the TAB fingering. Standalone notation is unchanged.
+        combined.items.retain(|item| !matches!(item,
+            Item::Text { class: "palm-mute" | "technique" | "beat-technique" | "bend-label", .. }
+            | Item::DashedLine { class: "palm-mute-line", .. }
+            | Item::Line { class: "palm-mute-tick" | "bend-arrow", .. }
+            | Item::Polyline { class: "bend", .. }
+        ));
+    }
     let sys_index = combined.systems[0].index;
     let page_index = combined.systems[0].page;
     let upper_bottom = *combined.systems[0].lines_mm.last().context("upper staff has no lines")?;
@@ -1120,7 +1134,7 @@ pub fn render_grand_page(
     let mut lower_tops: Vec<(f64, f64)> = Vec::new(); // (top line of lower staff, bottom line of previous staff)
     for (k, mut part) in it.enumerate() {
         anyhow::ensure!(part.systems.len() == 1, "grand-staff row contains exactly one requested system");
-        let dy = GRAND_STAFF_SHIFT_MM * (k + 1) as f64;
+        let dy = step * (k + 1) as f64;
         // Measure numbers annotate the system once, above the top staff only.
         part.items.retain(|it| !matches!(it, Item::Text { class: "bar-number", .. }));
         for item in &mut part.items { shift_item_y(item, dy); }
@@ -1582,6 +1596,10 @@ fn bend_label(percent: f32) -> String {
     }
 }
 
+fn bend_height(semis: f64, space: f64) -> f64 {
+    space * (1.10 + 0.60 * semis.max(0.4))
+}
+
 /// Draw a Guitar Pro-style bend: a curved rise and open arrowhead (or an
 /// up-and-down arch for a bend-and-release), with the interval printed on top.
 #[allow(clippy::too_many_arguments)]
@@ -1594,7 +1612,7 @@ fn draw_bend(items: &mut Vec<Item>, bend: &crate::model::BendData, x: f64, y_bas
     let start_x = x + space * 0.28;
     let start_y = if tab { y_base - space * 1.15 } else { y_base - space * 0.72 };
     let top_x = x + space * (1.05 + semitones * 0.08);
-    let height = space * (1.10 + 0.60 * semitones.max(0.4));
+    let height = bend_height(semitones, space);
     let top_y = start_y - height;
     let release = dest + 5.0 < peak;
     let data = vec![
@@ -2033,7 +2051,17 @@ fn draw_beat(
             }
             if let Some(mark) = overhead_label(n) {
                 let arc_base = y + baseline_shift - space * 1.34;
-                let label_y = tab_technique_lane(top_line, arc_base, tab_slur_bulge(space), space);
+                let mut label_y = tab_technique_lane(top_line, arc_base, tab_slur_bulge(space), space);
+                if opts.paired_tab {
+                    // A chord can bend one string and vibrate another at the same x.
+                    for other in &beat.notes {
+                        let Some(bend) = other.bend else { continue };
+                        let Some(&line) = line_ys.get(tab_line(other.string, line_ys.len())) else { continue };
+                        let rise = (bend.middle.max(bend.dest) - bend.origin).max(0.) as f64 / 50.;
+                        let apex = line + baseline_shift - 1.15 * space - bend_height(rise, space);
+                        label_y = label_y.min(apex - 1.45 * space);
+                    }
+                }
                 items.push(Item::Text {
                     // "T" belongs directly above the tapped fret, in the
                     // same annotation lane as H/P. Offsetting it sideways put
@@ -3800,6 +3828,57 @@ mod tests {
             if matches!(code, GlyphCode::RestWhole | GlyphCode::RestHalf | GlyphCode::RestQuarter)
                 && data.iter().any(|(k, v)| *k == "mb" && v == "81")));
         assert!(!rests_inside_simile, "a simile bar must show its repeat mark, not a rest");
+    }
+
+    #[test]
+    fn paired_guitar_keeps_one_clear_technique_lane() {
+        let path = std::path::Path::new(r"F:/guitar tab/Guitar Pro File/忘れてやらない.gp");
+        if !path.exists() { return; }
+        let (layout, model) = crate::model::load(path).unwrap();
+        let mut style = PageStyle::a4_10mm();
+        style.page_w_mm = 244.;
+        style.page_h_mm = 31.45 + PAIRED_TAB_SHIFT_MM;
+        style.margin_top_mm = 9.6;
+        style.margin_bottom_mm = 0.;
+        let render = |start, len| {
+            let opts = RenderOptions {
+                track: 2, staff: StaffChoice::Notation, paired_tab: true,
+                only_system: Some(0), system_slices: Some(vec![(start, len)]),
+                first_system_top_mm: 9.6, rhythm_justify: true, ..Default::default()
+            };
+            render_grand_page(&layout, &model, &style, &opts).unwrap()
+        };
+        let page = render(36, 6);
+        let sys = &page.systems[0];
+        let lowest = sys.notes.iter().filter(|n| n.mb == 40 && n.y_mm < sys.lines_mm[5])
+            .map(|n| n.y_mm).fold(sys.lines_mm[4], f64::max);
+        let mut labels = 0;
+        for item in &page.items {
+            if let Item::Text { class: "palm-mute", y, size_mm, .. } = item {
+                assert!(y - size_mm > lowest + 1.5 && *y < sys.lines_mm[5]);
+                labels += 1;
+            }
+        }
+        assert_eq!(labels, 2);
+        let page = render(42, 3);
+        let labels: Vec<_> = page.items.iter().filter_map(|item| match item {
+            Item::Text { class: "bend-label", y, .. } => Some(*y),
+            _ => None,
+        }).collect();
+        assert_eq!(labels.len(), 1);
+        assert!(labels[0] > page.systems[0].lines_mm[4]);
+        let page = render(45, 5);
+        for beat in ["0", "1"] {
+            let label = |wanted: &str| page.items.iter().find_map(|item| match item {
+                Item::Text { text, y, size_mm, data, .. } if text == wanted
+                    && data.iter().any(|(k,v)| *k == "mb" && v == "48")
+                    && data.iter().any(|(k,v)| *k == "beat" && v == beat) => Some((*y, *size_mm)),
+                _ => None,
+            }).unwrap();
+            let (vib, _) = label("vib.");
+            let (bend, height) = label("full");
+            assert!(vib < bend - height);
+        }
     }
 
     #[test]
