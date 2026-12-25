@@ -1933,7 +1933,7 @@ mod bend_tests {
     }
 
     #[test]
-    fn metro_context_menu_changes_volume_without_toggling_playback() {
+    fn metro_volume_pillar_changes_volume_without_toggling_playback() {
         let mut app = scheduling_fixture();
         app.playing = false;
         let ctx = egui::Context::default();
@@ -1947,13 +1947,6 @@ mod bend_tests {
             out.textures_delta.clear();
             out.shapes
         };
-        let label = |app: &mut GpStudio, name: &str| {
-            for _ in 0..4 { frame(app, vec![]); }
-            frame(app, vec![]).iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(t) if t.galley.text() == name => Some(t.pos + t.galley.size() * 0.5),
-                _ => None,
-            }).unwrap_or_else(|| panic!("missing {name}"))
-        };
         let click = |app: &mut GpStudio, pos, button| {
             for pressed in [true, false] {
                 frame(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
@@ -1961,16 +1954,87 @@ mod bend_tests {
                 }]);
             }
         };
-        let button = label(&mut app, "节拍器 · 关");
+        let metro = |app: &mut GpStudio| {
+            for _ in 0..4 { frame(app, vec![]); }
+            app.shell.metro_rect.expect("metronome button").center()
+        };
+        let button = metro(&mut app);
         click(&mut app, button, egui::PointerButton::Primary);
         assert!(app.metro);
-        let button = label(&mut app, "节拍器 · 开");
+        let button = metro(&mut app);
         click(&mut app, button, egui::PointerButton::Secondary);
-        let start = label(&mut app, "节拍器音量");
-        let end = label(&mut app, "75%");
-        click(&mut app, start.lerp(end, 0.5), egui::PointerButton::Primary);
-        assert!((0.3..0.7).contains(&app.prefs.app.metro_volume));
+        assert!(app.shell.metro_volume_open);
+        for _ in 0..4 { frame(&mut app, vec![]); }
+        let pillar = app.shell.metro_vol_track.expect("metronome volume pillar");
+        let target = egui::pos2(pillar.center().x, pillar.bottom() - pillar.height() * 0.3);
+        click(&mut app, target, egui::PointerButton::Primary);
+        assert!((app.prefs.app.metro_volume - 0.3).abs() < 0.05, "volume {}", app.prefs.app.metro_volume);
+        assert!(app.shell.metro_volume_open);
         assert!(app.metro && !app.playing);
+        click(&mut app, egui::pos2(4.0, 4.0), egui::PointerButton::Primary);
+        assert!(!app.shell.metro_volume_open);
+    }
+
+    #[test]
+    fn speed_gauge_snaps_to_arithmetic_steps_centred_on_100() {
+        let mut app = scheduling_fixture();
+        app.playing = false;
+        let ctx = egui::Context::default();
+        ui_theme::setup_look(&ctx);
+        let clock = std::cell::Cell::new(0.0f64);
+        let frame = |app: &mut GpStudio, events| {
+            let t = clock.get();
+            clock.set(t + 1.0 / 60.0);
+            let input = egui::RawInput {
+                time: Some(t),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100., 650.))),
+                events, ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.shell_ui(ui));
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let click = |app: &mut GpStudio, pos| {
+            for pressed in [true, false] {
+                frame(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }]);
+            }
+        };
+        for _ in 0..4 { frame(&mut app, vec![]); }
+        // The bar trigger only opens the large gauge; it does not change speed.
+        let trigger = app.shell.speed_rect.expect("speed trigger");
+        click(&mut app, trigger.center());
+        assert!(app.shell.speed_popup_open);
+        assert_eq!(app.speed, 1.0);
+        for _ in 0..4 { frame(&mut app, vec![]); }
+        let rect = app.shell.speed_gauge_rect.expect("speed dial");
+        let c = egui::pos2(rect.center().x, rect.bottom() - 16.0);
+        let r = 78.0;
+        // Left end is the 30% tick (MIN) and right end is 170% (MAX).
+        click(&mut app, egui::pos2(c.x - r, c.y));
+        assert_eq!(app.speed, 0.3);
+        click(&mut app, egui::pos2(c.x, c.y - r));
+        assert_eq!(app.speed, 1.0);
+        click(&mut app, egui::pos2(c.x + r, c.y));
+        assert_eq!(app.speed, 1.7);
+        // A click between ticks snaps to the nearest 10% step, never a free value.
+        click(&mut app, egui::pos2(c.x - r * 0.80, c.y - r * 0.60));
+        assert!((app.speed * 100.0 - (app.speed * 100.0).round()).abs() < 1e-3);
+        assert!((0.3..=1.7).contains(&app.speed));
+        // Double click restores 100% (let the previous single click expire first).
+        clock.set(clock.get() + 1.0);
+        frame(&mut app, vec![egui::Event::PointerMoved(c)]);
+        for pressed in [true, false, true, false] {
+            frame(&mut app, vec![egui::Event::PointerButton {
+                pos: c, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            }]);
+        }
+        assert_eq!(app.speed, 1.0);
+        assert!(app.shell.speed_popup_open);
+        // Clicking outside closes the speedometer popup.
+        click(&mut app, egui::pos2(4.0, 4.0));
+        assert!(!app.shell.speed_popup_open);
     }
 
     #[test]
@@ -2033,7 +2097,22 @@ mod bend_tests {
                 );
             }
         };
-        click(&mut app, false, "设置");
+        let click_at = |app: &mut GpStudio, fx: bool, pos: egui::Pos2| {
+            for pressed in [true, false] {
+                frame(app, fx, 1100., vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+        };
+        for _ in 0..4 { frame(&mut app, false, 1100., vec![]); }
+        let settings = app.shell.settings_rect.expect("settings button").center();
+        click_at(&mut app, false, settings);
         assert!(app.settings_open);
         app.settings_open = false;
         click(&mut app, true, "箱体与 EQ");
@@ -2217,11 +2296,33 @@ mod bend_tests {
             }).collect::<Vec<_>>()
         };
         assert!(centers("FX").is_empty());
-        assert!(centers("声像").is_empty());
+        assert_eq!(centers("声像").len(), 1);
+        assert!((centers("声像")[0].x - centers("音量")[0].x - 90.).abs() < 1.);
         assert_eq!(centers("···").len(), 2);
         let peaks = centers("dBFS");
         assert_eq!(peaks.len(), 3);
         assert!(peaks.iter().all(|p| screen.contains(*p)));
+        // Moving the second channel's dials leaves the first channel untouched.
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        let drag = |app: &mut GpStudio, pos: egui::Pos2, dy: f32| {
+            let end = pos + egui::vec2(0., dy);
+            frame(app, vec![egui::Event::PointerMoved(pos)]);
+            frame(app, vec![button(pos, true)]);
+            frame(app, vec![egui::Event::PointerMoved(end)]);
+            frame(app, vec![button(end, false)]);
+        };
+        let volume = centers("80%")[1];
+        let pan = centers("C")[1];
+        drag(&mut app, volume, 24.);
+        assert!(app.mix[1].volume < 0.8 && app.mix[1].pan == 0.5);
+        drag(&mut app, pan, -24.);
+        assert!(app.mix[1].pan > 0.5);
+        assert_eq!((app.mix[0].volume, app.mix[0].pan), (0.8, 0.5));
+        frame(&mut app, vec![egui::Event::PointerMoved(pan)]);
+        for pressed in [true, false, true, false] { frame(&mut app, vec![button(pan, pressed)]); }
+        assert_eq!(app.mix[1].pan, 0.5);
         for label in ["M", "S", "谱"] {
             let buttons = centers(label);
             assert_eq!(buttons.len(), 2);
@@ -2247,7 +2348,7 @@ mod bend_tests {
         }
         for _ in 0..3 { frame(&mut app, vec![]); }
         let expanded = frame(&mut app, vec![]);
-        for label in ["音源","声像","打开效果器"] {
+        for label in ["音源","谱面","打开效果器"] {
             assert!(expanded.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
                 if t.galley.text() == label && screen.contains(t.pos))), "missing {label}");
         }

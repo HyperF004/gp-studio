@@ -47,6 +47,15 @@ pub struct ShellState {
     pub reset_mix: bool,
     pub live_mix: bool,
     pub switch_track: Option<usize>,
+    pub(crate) metro_rect: Option<Rect>,
+    pub(crate) settings_rect: Option<Rect>,
+    pub(crate) metro_volume_open: bool,
+    pub(crate) metro_vol_track: Option<Rect>,
+    pub(crate) metro_vol_rect: Option<Rect>,
+    pub(crate) speed_rect: Option<Rect>,
+    pub(crate) speed_popup_open: bool,
+    pub(crate) speed_gauge_rect: Option<Rect>,
+    pub(crate) speed_popup_rect: Option<Rect>,
 }
 
 impl ShellState {
@@ -68,6 +77,15 @@ impl Default for ShellState {
             reset_mix: false,
             live_mix: false,
             switch_track: None,
+            metro_rect: None,
+            settings_rect: None,
+            metro_volume_open: false,
+            metro_vol_track: None,
+            metro_vol_rect: None,
+            speed_rect: None,
+            speed_popup_open: false,
+            speed_gauge_rect: None,
+            speed_popup_rect: None,
         }
     }
 }
@@ -78,7 +96,7 @@ fn bold_font(size: f32) -> FontId {
 
 fn divider_vertical(ui: &mut egui::Ui, height: f32) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, height), Sense::hover());
-    ui.painter().rect_filled(r, 0.0, SAND_RAIL);
+    ui.painter().rect_filled(r, 0.0, TRANSPORT_RAIL);
 }
 
 fn tool_label(ui: &mut egui::Ui, text: &str) {
@@ -92,9 +110,13 @@ fn tool_divider(ui: &mut egui::Ui) {
 }
 
 pub(crate) fn letter_toggle(ui: &mut egui::Ui, label: &str, on: bool, active_fill: Color32) -> Response {
+    toggle_letter(ui, label, on, active_fill, MUTED_2)
+}
+
+pub(crate) fn toggle_letter(ui: &mut egui::Ui, label: &str, on: bool, active_fill: Color32, idle: Color32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
     let hovered = resp.hovered();
-    let fg = if on { active_fill } else if hovered { TEXT } else { MUTED_2 };
+    let fg = if on { active_fill } else if hovered { Color32::WHITE } else { idle };
     if hovered {
         ui.painter().rect_filled(rect.shrink(1.), 4., SURFACE_3);
     }
@@ -115,9 +137,29 @@ fn play_button(ui: &mut egui::Ui, playing: bool, enabled: bool) -> Response {
     let hovered = enabled && resp.hovered();
     let pressed = enabled && resp.is_pointer_button_down_on();
     let center = rect.center();
-    let fg = if !enabled { SAND_RAIL } else if pressed { TRANSPORT_INK } else { COPPER };
+    let fg = if !enabled { TRANSPORT_RAIL } else if pressed { ACCENT_HOVER } else { TRANSPORT_ACCENT };
     if hovered { ui.painter().circle_filled(center, 16., Color32::from_white_alpha(48)); }
     paint_icon(ui.painter(), center, 16.0, if playing { Icon::Pause } else { Icon::Play }, fg, 2.0);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// Flat transport-bar icon button: ink glyph, copper when active, soft hover disc.
+fn transport_icon_button(ui: &mut egui::Ui, icon: Icon, active: bool, enabled: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(32.0, 32.0), if enabled { Sense::click() } else { Sense::hover() });
+    let hovered = enabled && resp.hovered();
+    let pressed = enabled && resp.is_pointer_button_down_on();
+    let center = rect.center();
+    let fg = if !enabled { TRANSPORT_RAIL } else if active || pressed { TRANSPORT_ACCENT } else { TRANSPORT_FG };
+    if hovered {
+        ui.painter().circle_filled(center, 15.5, Color32::from_white_alpha(if active { 60 } else { 36 }));
+    }
+    paint_icon(ui.painter(), center, 17.0, icon, fg, 1.9);
+    if active {
+        ui.painter().hline(rect.left() + 7.0..=rect.right() - 7.0, rect.bottom() - 3.0, Stroke::new(2.0, TRANSPORT_ACCENT));
+    }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -170,16 +212,16 @@ fn stacked_staff_span(visible: &[usize], spans: &[&Vec<Option<(f64, f64)>>], row
 /// Paint the playhead on its own track strip. `stop` already carries
 /// the staff's vertical extent in paper millimetres.
 fn paint_playhead(painter: &egui::Painter, stop: &Stop, strip_top: f32, paper_x: f32, paper_w: f32, total_width_mm: f64, scale: f32) {
-    use crate::ui_theme::ACCENT;
+    use crate::ui_theme::studio::PLAYHEAD;
     let sx = if stop.center { (stop.x_mm + stop.x_end_mm) * 0.5 } else { stop.x_mm };
     let x = paper_x + (sx as f32 / total_width_mm as f32) * paper_w;
     let x1 = paper_x + (stop.x_mm as f32 / total_width_mm as f32) * paper_w;
     let x2 = paper_x + (stop.x_end_mm as f32 / total_width_mm as f32) * paper_w;
     let y1 = strip_top + stop.y_top_mm as f32 * scale;
     let y2 = strip_top + stop.y_bottom_mm as f32 * scale;
-    painter.rect_filled(Rect::from_min_max(Pos2::new(x1, y1), Pos2::new(x2.max(x1 + 2.0), y2)), 2.0, Color32::from_rgba_unmultiplied(10, 132, 255, 36));
-    painter.line_segment([Pos2::new(x, y1), Pos2::new(x, y2)], Stroke::new(2.0, ACCENT));
-    painter.circle_filled(Pos2::new(x, y1), 3.2, ACCENT);
+    painter.rect_filled(Rect::from_min_max(Pos2::new(x1, y1), Pos2::new(x2.max(x1 + 2.0), y2)), 2.0, Color32::from_rgba_unmultiplied(77, 163, 255, 36));
+    painter.line_segment([Pos2::new(x, y1), Pos2::new(x, y2)], Stroke::new(2.0, PLAYHEAD));
+    painter.circle_filled(Pos2::new(x, y1), 3.2, PLAYHEAD);
 }
 
 /// In a stacked multi-track card, one closing barline runs down the left of
@@ -191,6 +233,146 @@ fn paint_group_spine(painter: &egui::Painter, span: StackedSpan, block_top: f32,
     let y1 = block_top + offsets[span.top_strip] + span.top_mm as f32 * paper_w / total_width_mm as f32;
     let y2 = block_top + offsets[span.bottom_strip] + span.bottom_mm as f32 * paper_w / total_width_mm as f32;
     painter.rect_filled(Rect::from_min_max(Pos2::new(x1, y1), Pos2::new(x2, y2)), 0.0, Color32::BLACK);
+}
+
+/// Compact speedometer trigger in the transport bar: a mini dial and the
+/// current percentage. Clicking only opens the large gauge popup; the speed
+/// itself is adjusted inside the popup.
+fn speed_trigger(ui: &mut egui::Ui, speed: f32, open: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(92.0, 32.0), Sense::click());
+    let hovered = resp.hovered();
+    let hot = open || hovered;
+    let fg = if hot { ACCENT_HOVER } else { TRANSPORT_FG };
+    if hot {
+        ui.painter().rect_filled(rect, 4.0, Color32::from_white_alpha(if open { 24 } else { 16 }));
+    }
+    let c = Pos2::new(rect.left() + 17.0, rect.center().y + 5.0);
+    let p = ui.painter();
+    let mut arc = Vec::with_capacity(17);
+    for k in 0..=16 {
+        arc.push(c + Vec2::angled(std::f32::consts::PI * (1.0 + k as f32 / 16.0)) * 9.0);
+    }
+    p.add(egui::Shape::line(arc, Stroke::new(1.5, fg)));
+    let t = ((speed * 100.0 - 30.0) / 140.0).clamp(0.0, 1.0);
+    let d = Vec2::angled(std::f32::consts::PI * (1.0 + t));
+    p.line_segment([c, c + d * 6.6], Stroke::new(1.9, ACCENT));
+    p.circle_filled(c, 1.9, ACCENT);
+    p.text(
+        Pos2::new(rect.left() + 34.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        format!("{:.0}%", speed * 100.0),
+        FontId::monospace(12.5),
+        fg,
+    );
+    let ax = rect.right() - 9.0;
+    let ay = rect.center().y;
+    p.add(egui::Shape::convex_polygon(
+        vec![Pos2::new(ax - 3.2, ay + 2.0), Pos2::new(ax + 3.2, ay + 2.0), Pos2::new(ax, ay - 2.2)],
+        fg,
+        Stroke::NONE,
+    ));
+    resp.on_hover_text(format!("播放速度 {:.0}% · 点击打开速度计", speed * 100.0))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Large flat speedometer for the popup. The scale is an arithmetic series
+/// centred on 100% (30%–170% in 10% steps); sliding the pointer across the arc
+/// snaps to the nearest tick, so playback never runs at a free speed.
+fn speed_dial(ui: &mut egui::Ui, speed: &mut f32) -> Response {
+    const MIN: i32 = 30;
+    const MAX: i32 = 170;
+    const STEP: i32 = 10;
+    const PI: f32 = std::f32::consts::PI;
+    const RADIUS: f32 = 78.0;
+    let count = ((MAX - MIN) / STEP + 1) as usize;
+    let center_idx = ((100 - MIN) / STEP) as usize;
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(212.0, 124.0), Sense::click_and_drag());
+    let c = Pos2::new(rect.center().x, rect.bottom() - 16.0);
+    let angle = |i: usize| PI * (1.0 + i as f32 / (count - 1) as f32);
+    let pointer_idx = |pos: Pos2| -> Option<usize> {
+        let v = pos - c;
+        if v.length() < 5.0 {
+            return None;
+        }
+        let a = (-v.y).atan2(v.x); // pi = left end, pi/2 = top, 0 = right end
+        // Below the hub (negative y-up angle) clamp to the nearer end instead
+        // of letting the angle wrap back to 0%.
+        let t = if a < 0.0 {
+            if v.x >= 0.0 { 1.0 } else { 0.0 }
+        } else {
+            ((PI - a) / PI).clamp(0.0, 1.0)
+        };
+        Some((t * (count - 1) as f32).round() as usize)
+    };
+    let pct = (*speed * 100.0).round() as i32;
+    let mut idx = (((pct - MIN) + STEP / 2) / STEP).clamp(0, count as i32 - 1) as usize;
+    let mut chosen = idx;
+    if resp.is_pointer_button_down_on() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if let Some(i) = pointer_idx(pos) {
+                chosen = i;
+            }
+        }
+    }
+    if resp.double_clicked() {
+        chosen = center_idx;
+    }
+    let wheel = if resp.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+    if wheel.abs() > 0.5 {
+        chosen = (idx as i32 - if wheel > 0.0 { 1 } else { -1 }).clamp(0, count as i32 - 1) as usize;
+    }
+    let snapped = (MIN + chosen as i32 * STEP) as f32 / 100.0;
+    if (snapped - *speed).abs() > 1e-4 {
+        *speed = snapped;
+        resp.mark_changed();
+        idx = chosen;
+    }
+    let hover_idx = if resp.hovered() && !resp.is_pointer_button_down_on() {
+        resp.hover_pos().and_then(pointer_idx)
+    } else {
+        None
+    };
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let mut arc = Vec::with_capacity(41);
+        for k in 0..=40 {
+            arc.push(c + Vec2::angled(PI * (1.0 + k as f32 / 40.0)) * RADIUS);
+        }
+        p.add(egui::Shape::line(arc, Stroke::new(2.0, Color32::from_gray(118))));
+        for i in 0..count {
+            let d = Vec2::angled(angle(i));
+            let labelled = [0, 2, 4, 7, 10, 12, 14].contains(&i);
+            let len = if labelled { 12.0 } else { 6.0 };
+            let ink = if i == idx {
+                ACCENT
+            } else if hover_idx == Some(i) {
+                ACCENT_HOVER
+            } else if labelled {
+                TRANSPORT_FG
+            } else {
+                Color32::from_gray(118)
+            };
+            let w = if i == idx { 3.2 } else if labelled { 2.0 } else { 1.2 };
+            p.line_segment([c + d * (RADIUS - 2.0), c + d * (RADIUS - 2.0 - len)], Stroke::new(w, ink));
+            if labelled {
+                p.text(
+                    c + d * (RADIUS + 15.0),
+                    Align2::CENTER_CENTER,
+                    (MIN + i as i32 * STEP).to_string(),
+                    FontId::monospace(10.5),
+                    if i == center_idx { ACCENT_HOVER } else { MUTED },
+                );
+            }
+        }
+        let d = Vec2::angled(angle(idx));
+        p.line_segment([c, c + d * (RADIUS - 16.0)], Stroke::new(3.0, ACCENT));
+        p.circle_filled(c, 5.0, ACCENT);
+    }
+    resp.on_hover_text(format!(
+        "播放速度 {:.0}% · {MIN}%–{MAX}% 每档 {STEP}% · 点击或拖动刻度滑动调节 · 滚轮微调 · 双击回到 100%",
+        *speed * 100.0
+    ))
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Custom seek bar: thin rail and copper elapsed segment.
@@ -210,16 +392,15 @@ fn timeline_bar(ui: &mut egui::Ui, pos: f64, total: f64, width: f32) -> Option<f
         }
     }
     let shown_ratio = if let Some(t) = seek { if total > 0.0 { (t / total) as f32 } else { 0.0 } } else { ratio };
-    ui.painter().rect_filled(track, 2.5, SAND_RAIL);
+    ui.painter().rect_filled(track, 2.5, TRANSPORT_RAIL);
     if shown_ratio > 0.0 {
         let fill = Rect::from_min_max(track.min, Pos2::new(track.left() + track.width() * shown_ratio, track.max.y));
-        ui.painter().rect_filled(fill, 2.5, COPPER);
+        ui.painter().rect_filled(fill, 2.5, TRANSPORT_ACCENT);
     }
     let hx = track.left() + track.width() * shown_ratio;
     let center = Pos2::new(hx, rect.center().y);
     let r = if hovered || resp.dragged() { 6.5 } else { 5.5 };
-    ui.painter().circle_filled(center + Vec2::new(0.0, 0.8), r, Color32::from_black_alpha(70));
-    ui.painter().circle_filled(center, r, COPPER);
+    ui.painter().circle_filled(center, r, if hovered || resp.dragged() { ACCENT_HOVER } else { TRANSPORT_ACCENT });
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -261,8 +442,11 @@ impl GpStudio {
 
 
     fn transport_panel(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.shell.metro_rect = None;
+        self.shell.speed_rect = None;
         egui::Panel::bottom("playback-dock")
-            .frame(Frame::NONE.fill(SURFACE_1))
+            .frame(Frame::NONE.fill(TRACK_DOCK))
             .show(ui, |ui| {
                 if self.current.is_some() {
                     Frame::NONE.inner_margin(Margin::symmetric(18, 0)).show(ui, |ui| {
@@ -270,7 +454,7 @@ impl GpStudio {
                         self.meter_panel(ui, height);
                     });
                 }
-                Frame::NONE.fill(SAND).inner_margin(Margin::symmetric(18, 8)).show(ui, |ui| {
+                Frame::NONE.fill(TRANSPORT_BG).inner_margin(Margin::symmetric(18, 8)).show(ui, |ui| {
                     transport_style(ui);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.;
@@ -286,46 +470,189 @@ impl GpStudio {
                                 }
                             }
                             let total = self.total();
-                            ui.label(mono(crate::fmt_time(self.pos), 14., TRANSPORT_INK));
-                            let width = (ui.available_width() - 362.).max(80.);
+                            ui.label(mono(crate::fmt_time(self.pos), 14., TRANSPORT_FG));
+                            let width = (ui.available_width() - 382.).max(80.);
                             if let Some(pos) = timeline_bar(ui, self.pos, total, width) {
                                 self.seek_to(pos);
                             }
-                            ui.label(mono(crate::fmt_time(total), 12., TRANSPORT_INK));
+                            ui.label(mono(crate::fmt_time(total), 12., TRANSPORT_FG));
                             tool_divider(ui);
-                            let metro = ui.selectable_label(self.metro, if self.metro { "节拍器 · 开" } else { "节拍器 · 关" })
-                                .on_hover_text(format!("音量 {:.0}% · 右键调节", self.prefs.app.metro_volume * 100.));
-                            metro.context_menu(|ui| self.metro_level_control(ui));
+                            let metro = transport_icon_button(ui, Icon::Metronome, self.metro, true)
+                                .on_hover_text(format!(
+                                    "节拍器 · {} · 音量 {:.0}% · 右键调节",
+                                    if self.metro { "开" } else { "关" },
+                                    self.prefs.app.metro_volume * 100.
+                                ));
+                            self.shell.metro_rect = Some(metro.rect);
                             if metro.clicked() {
+                                self.shell.metro_volume_open = false;
                                 self.metro = !self.metro;
                                 self.audio.set_click_level(self.metro, self.prefs.app.metro_volume);
                             }
-                            let mut speed_changed = false;
-
-                            egui::ComboBox::from_id_salt("speed")
-                                .width(72.0)
-                                .selected_text(format!("{:.0}%", self.speed * 100.0))
-                                .show_ui(ui, |ui| {
-                                    for percent in (30..=200).step_by(10) {
-                                        let v = percent as f32 / 100.0;
-                                        if ui.selectable_value(&mut self.speed, v, format!("{percent}%")).changed() {
-                                            speed_changed = true;
-                                        }
-                                    }
-                                });
-
-                            if speed_changed {
-                                self.reset_scheduling();
+                            if metro.secondary_clicked() {
+                                self.shell.metro_volume_open = !self.shell.metro_volume_open;
+                                self.shell.speed_popup_open = false;
+                            }
+                            let speed = speed_trigger(ui, self.speed, self.shell.speed_popup_open);
+                            self.shell.speed_rect = Some(speed.rect);
+                            if speed.clicked() {
+                                self.shell.speed_popup_open = !self.shell.speed_popup_open;
+                                self.shell.metro_volume_open = false;
                             }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("设置").clicked() {
+                            let settings = transport_icon_button(ui, Icon::Gear, false, true).on_hover_text("设置");
+                            self.shell.settings_rect = Some(settings.rect);
+                            if settings.clicked() {
                                 self.settings_open = true;
                             }
                         });
                     });
                 });
             });
+        if self.current.is_some() && self.shell.metro_volume_open {
+            if let Some(button) = self.shell.metro_rect {
+                self.metro_volume_popup(&ctx, button);
+            } else {
+                self.shell.metro_volume_open = false;
+            }
+        } else {
+            self.shell.metro_vol_track = None;
+            self.shell.metro_vol_rect = None;
+        }
+        if self.current.is_some() && self.shell.speed_popup_open {
+            if let Some(button) = self.shell.speed_rect {
+                self.speed_popup(&ctx, button);
+            } else {
+                self.shell.speed_popup_open = false;
+            }
+        } else {
+            self.shell.speed_gauge_rect = None;
+            self.shell.speed_popup_rect = None;
+        }
+    }
+
+    /// Large flat speedometer popup opened from the transport speed trigger.
+    /// Slide along the arc (or scroll the wheel) to pick a 10% step.
+    fn speed_popup(&mut self, ctx: &egui::Context, button: Rect) {
+        let screen = ctx.content_rect();
+        let half_w = 128.0;
+        let x = button.center().x.clamp(screen.left() + half_w, (screen.right() - half_w).max(screen.left() + half_w));
+        let anchor = Pos2::new(x, button.top() - 6.0);
+        let mut changed = false;
+        let area = egui::Area::new(egui::Id::new("gp-speed-gauge"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(anchor)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(Color32::from_rgb(46, 46, 46))
+                    .stroke(Stroke::new(1.0, LINE_STRONG))
+                    .corner_radius(4)
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(212.);
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.;
+                            ui.label(mono(format!("{:.0}%", self.speed * 100.0), 21.0, TEXT));
+                            let dial = speed_dial(ui, &mut self.speed);
+                            changed = dial.changed();
+                            self.shell.speed_gauge_rect = Some(dial.rect);
+                        });
+                    });
+            });
+        let popup = area.response.rect;
+        self.shell.speed_popup_rect = Some(popup);
+        if changed {
+            self.reset_scheduling();
+        }
+        let (clicked_outside, esc) = ctx.input(|i| {
+            let outside = i.pointer.any_click()
+                && i.pointer.interact_pos().is_some_and(|p| !popup.contains(p) && !button.contains(p));
+            (outside, i.key_pressed(egui::Key::Escape))
+        });
+        if clicked_outside || esc {
+            self.shell.speed_popup_open = false;
+        }
+    }
+
+    /// Flat pillar popup for the metronome click level: a vertical column whose
+    /// azure fill rises from the bottom. Drag, click or wheel vertically.
+    fn metro_volume_popup(&mut self, ctx: &egui::Context, button: Rect) {
+        let anchor = Pos2::new(button.center().x, button.top() - 6.0);
+        let mut changed = false;
+        let area = egui::Area::new(egui::Id::new("gp-metro-volume"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(anchor)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(Color32::from_rgb(46, 46, 46))
+                    .stroke(Stroke::new(1.0, LINE_STRONG))
+                    .corner_radius(4)
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(58.);
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing.y = 6.;
+                            let mut level = self.prefs.app.metro_volume.clamp(0.0, 1.0);
+                            ui.label(mono(format!("{:.0}%", level * 100.0), 12.0, TEXT));
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 96.0), Sense::click_and_drag());
+                            let track = Rect::from_center_size(Pos2::new(rect.center().x - 2.0, rect.center().y), Vec2::new(14.0, 92.0));
+                            if resp.is_pointer_button_down_on() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    level = ((track.bottom() - pos.y) / track.height()).clamp(0.0, 1.0);
+                                }
+                            } else if resp.hovered() {
+                                let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+                                if wheel.abs() > 0.01 {
+                                    level = (level + wheel * 0.0025).clamp(0.0, 1.0);
+                                }
+                            }
+                            if (level - self.prefs.app.metro_volume).abs() > 1e-4 {
+                                self.prefs.app.metro_volume = level;
+                                changed = true;
+                            }
+                            let p = ui.painter();
+                            // Recessed column with a flat azure fill rising from the base.
+                            p.rect_filled(track, 2.0, Color32::from_rgb(24, 24, 24));
+                            p.rect_stroke(track, 2.0, Stroke::new(1.0, Color32::from_rgb(58, 58, 58)), egui::StrokeKind::Inside);
+                            if level > 0.0 {
+                                let top = track.bottom() - track.height() * level;
+                                let fill = Rect::from_min_max(Pos2::new(track.left() + 1.0, top), Pos2::new(track.right() - 1.0, track.bottom() - 1.0));
+                                if fill.height() >= 1.0 {
+                                    p.rect_filled(fill, 1.0, ACCENT);
+                                }
+                                p.hline(track.left()..=track.right(), top + 0.5, Stroke::new(2.0, ACCENT_HOVER));
+                            }
+                            for i in 0..=4 {
+                                let y = track.bottom() - track.height() * (i as f32 / 4.0);
+                                let len = if i % 2 == 0 { 5.0 } else { 3.0 };
+                                p.hline(track.right() + 3.0..=track.right() + 3.0 + len, y, Stroke::new(1.0, MUTED_2));
+                            }
+                            if resp.hovered() || resp.dragged() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                            }
+                            self.shell.metro_vol_track = Some(track);
+                            ui.add_space(2.0);
+                            ui.label(RichText::new("节拍器音量").size(10.5).color(MUTED));
+                        });
+                    });
+            });
+        let popup = area.response.rect;
+        self.shell.metro_vol_rect = Some(popup);
+        if changed {
+            self.audio.set_click_level(self.metro, self.prefs.app.metro_volume);
+            self.prefs_dirty_at = Some(std::time::Instant::now());
+        }
+        let (clicked_outside, esc) = ctx.input(|i| {
+            let outside = i.pointer.any_click()
+                && i.pointer.interact_pos().is_some_and(|p| !popup.contains(p) && !button.contains(p));
+            (outside, i.key_pressed(egui::Key::Escape))
+        });
+        if clicked_outside || esc {
+            self.shell.metro_volume_open = false;
+        }
     }
 
     // ------------------------------------------------------------- stage
@@ -774,7 +1101,7 @@ impl GpStudio {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0., 0.])
-            .frame(Frame::NONE.fill(SURFACE_1).corner_radius(10).inner_margin(18))
+            .frame(Frame::NONE.fill(SURFACE_1).corner_radius(8).inner_margin(18))
             .show(ctx, |ui| {
                 workspace_style(ui);
                 ui.set_width(962.);
@@ -1000,8 +1327,6 @@ impl GpStudio {
                 }
                 ui.label(mono(format!("{:.0} ms", self.prefs.app.facet_release_ms), 10.5, MUTED));
             });
-            ui.label(RichText::new("增益是进入效果链前的输入电平（推高会让过载更饱和）；音量请在「音轨与混音」中调节。").size(11.0).color(MUTED_2));
-            ui.label(RichText::new("延音跟随 = 音符松开后 Facet 总线的淡出时长；0 = 引擎自然衰减。").size(11.0).color(MUTED_2));
             ui.add_space(8.0);
             if soft_button(ui, "恢复默认（+6 dB / 90 ms）", Vec2::new(196.0, 26.0), 11.5, true).clicked() {
                 self.prefs.app.facet_gain_db = 6.0;
@@ -1023,7 +1348,6 @@ impl GpStudio {
                 changed = true;
             }
             ui.add_space(6.0);
-            ui.label(RichText::new("实时响度、低频整理、空气感补偿与软限幅；关闭后完全直通。").size(11.0).color(MUTED_2));
             ui.add_space(10.0);
             let mut overtone = self.prefs.app.overtone_amount.clamp(0.0, 1.0);
             ui.horizontal(|ui| {
@@ -1039,7 +1363,6 @@ impl GpStudio {
                 }
                 ui.label(mono(format!("{:.0}%", self.prefs.app.overtone_amount * 100.0), 10.5, MUTED));
             });
-            ui.label(RichText::new("为吉他 DI 叠加电子管式偶次/奇次泛音，让延音更有密度；0% 为完全直通，不改变谱面泛音记法。").size(11.0).color(MUTED_2));
             ui.add_space(10.0);
             let mut steel_string = self.prefs.app.steel_string_amount.clamp(0.0, 1.0);
             ui.horizontal(|ui| {
@@ -1055,7 +1378,6 @@ impl GpStudio {
                 }
                 ui.label(mono(format!("{:.0}%", self.prefs.app.steel_string_amount * 100.0), 10.5, MUTED));
             });
-            ui.label(RichText::new("钢弦式的明亮高频泛音、硬度和金属余振；让音色更亮更硬，并非噪声层。0% 完全直通，采样音色叠加较轻。").size(11.0).color(MUTED_2));
             ui.add_space(10.0);
             let mut pick_noise = self.prefs.app.pick_noise_amount.clamp(0.0, 1.0);
             ui.horizontal(|ui| {
@@ -1071,7 +1393,6 @@ impl GpStudio {
                 }
                 ui.label(mono(format!("{:.0}%", self.prefs.app.pick_noise_amount * 100.0), 10.5, MUTED));
             });
-            ui.label(RichText::new("普通拨弦与震音起音叠加短促的拨片接触噪声；击勾弦及谱面泛音沿用自身起音。Geoff 采样较轻，0% 完全直通。").size(11.0).color(MUTED_2));
             if changed {
                 self.prefs_dirty_at = Some(std::time::Instant::now());
             }
@@ -1084,11 +1405,11 @@ impl GpStudio {
         self.preset_window(ctx);
         if self.about {
             let mut open = true;
-            let frame = Frame::NONE.fill(SURFACE_1).corner_radius(16).inner_margin(Margin::symmetric(18, 16));
+            let frame = Frame::NONE.fill(SURFACE_1).corner_radius(8).inner_margin(Margin::symmetric(18, 16));
             egui::Window::new("关于 GP Studio").open(&mut open).collapsible(false).resizable(false).frame(frame).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 ui.set_width(430.0);
                 let (mark, _) = ui.allocate_exact_size(Vec2::new(38.0, 38.0), Sense::hover());
-                ui.painter().rect_filled(mark, 11.0, ACCENT);
+                ui.painter().rect_filled(mark, 6.0, ACCENT);
                 let g = ui.painter().layout_no_wrap("GP".to_owned(), bold_font(15.0), ACCENT_DARK);
                 ui.painter().galley((mark.center() - g.size() * 0.5).round(), g, ACCENT_DARK);
                 ui.add_space(4.0);
@@ -1106,7 +1427,7 @@ impl GpStudio {
         }
         if let Some(err) = self.error.clone() {
             let mut open = true;
-            let frame = Frame::NONE.fill(SURFACE_1).corner_radius(16).inner_margin(Margin::symmetric(18, 16));
+            let frame = Frame::NONE.fill(SURFACE_1).corner_radius(8).inner_margin(Margin::symmetric(18, 16));
             egui::Window::new("打开失败").open(&mut open).collapsible(false).resizable(false).frame(frame).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 ui.set_width(430.0);
                 ui.label(RichText::new(err).size(12.0).color(TEXT_SOFT));
@@ -1122,7 +1443,7 @@ impl GpStudio {
         if self.plugins.report_open {
             let mut open = true;
             if let Some(report) = &self.plugins.report {
-                let frame = Frame::NONE.fill(SURFACE_1).corner_radius(16).inner_margin(Margin::symmetric(18, 16));
+                let frame = Frame::NONE.fill(SURFACE_1).corner_radius(8).inner_margin(Margin::symmetric(18, 16));
                 egui::Window::new(report.title.as_str()).open(&mut open).collapsible(false).resizable(true).frame(frame).default_width(460.0).show(ctx, |ui| {
                     ui.label(RichText::new(&report.subtitle).size(11.5).color(MUTED));
                     ui.add_space(6.0);
@@ -1148,16 +1469,16 @@ impl GpStudio {
 
 fn welcome_feature(ui: &mut egui::Ui, width: f32, icon: Icon, title: &str) {
     Frame::NONE
-        .fill(SURFACE_1)
-        .corner_radius(14)
+        .fill(SURFACE_2)
+        .corner_radius(8)
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(width - 24.0);
             ui.vertical(|ui| {
                 ui.set_width(width - 24.0);
                 let (tile, _) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::hover());
-                ui.painter().rect_filled(tile, 7.0, ACCENT_SOFT);
-                paint_icon(ui.painter(), tile.center(), 16.0, icon, ACCENT, 1.7);
+                ui.painter().rect_filled(tile, 5.0, ACCENT_SOFT);
+                paint_icon(ui.painter(), tile.center(), 16.0, icon, ACCENT_HOVER, 1.7);
                 ui.add_space(6.0);
                 ui.label(bold(title, 13.5, TEXT));
             });
@@ -1167,12 +1488,12 @@ fn welcome_feature(ui: &mut egui::Ui, width: f32, icon: Icon, title: &str) {
 fn recent_row(ui: &mut egui::Ui, width: f32, title: &str, artist: &str, bars: usize, format: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 50.0), Sense::click());
     let hovered = resp.hovered();
-    let fill = if hovered { SURFACE_3 } else { SURFACE_1 };
-    ui.painter().rect_filled(rect, 12.0, fill);
+    let fill = if hovered { SURFACE_3 } else { SURFACE_2 };
+    ui.painter().rect_filled(rect, 8.0, fill);
     let badge = Rect::from_center_size(Pos2::new(rect.left() + 35.0, rect.center().y), Vec2::new(46.0, 24.0));
-    ui.painter().rect_filled(badge, 6.0, ACCENT_SOFT);
-    let bg = ui.painter().layout_no_wrap(format.to_uppercase(), bold_font(9.5), ACCENT);
-    ui.painter().galley((badge.center() - bg.size() * 0.5).round(), bg, ACCENT);
+    ui.painter().rect_filled(badge, 4.0, ACCENT_SOFT);
+    let bg = ui.painter().layout_no_wrap(format.to_uppercase(), bold_font(9.5), ACCENT_HOVER);
+    ui.painter().galley((badge.center() - bg.size() * 0.5).round(), bg, ACCENT_HOVER);
     let right = ui.painter().layout_no_wrap("打开  ›".to_owned(), FontId::new(11.5, FontFamily::Proportional), if hovered { ACCENT } else { MUTED });
     let rw = right.size().x;
     let rh = right.size().y;

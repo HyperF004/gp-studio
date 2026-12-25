@@ -56,24 +56,12 @@ impl Meters {
                     ui.label(bold(
                         name,
                         12.,
-                        if volume.is_some() {
-                            TEXT_SOFT
-                        } else {
-                            MUTED
-                        },
+                        TRACK_CONTROL,
                     ));
                     if let Some(v) = volume {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add_sized(
-                                [36., 22.],
-                                egui::Label::new(mono(
-                                    format!("{:.0}%", *v * 100.),
-                                    11.,
-                                    TEXT_SOFT,
-                                )),
-                            );
-                            flat_slider(ui, v, 126., 22., true, false);
-
+                            ui.add_space(90.);
+                            mixer_knob(ui, v, MixerKnob::Master);
                         });
                     }
                 },
@@ -102,12 +90,12 @@ impl Meters {
                 Align2::RIGHT_CENTER,
                 ["L", "R"][ch],
                 FontId::monospace(8.),
-                MUTED,
+                TRACK_CONTROL,
             );
             let bar = |a: f32, b: f32| {
                 Rect::from_min_max(Pos2::new(at(a), cy - 1.75), Pos2::new(at(b), cy + 1.75))
             };
-            p.rect_filled(bar(0., 1.), 1., SURFACE_3);
+            p.rect_filled(bar(0., 1.), 1., Color32::from_gray(46));
             let v = fraction(meter.level[ch]);
             if v > 0. {
                 p.rect_filled(bar(0., v), 1., METER_GREEN);
@@ -121,7 +109,7 @@ impl Meters {
             p.vline(
                 at(1. + db as f32 / 60.),
                 y - 7.0..=y + 7.,
-                Stroke::new(1., SURFACE_1),
+                Stroke::new(1., TRACK_DOCK),
             );
         }
         let peak = meter.hold[0].max(meter.hold[1]);
@@ -142,10 +130,10 @@ impl Meters {
             Align2::RIGHT_CENTER,
             "dBFS",
             FontId::monospace(10.),
-            MUTED,
+            TRACK_CONTROL,
         );
         let clip = Rect::from_center_size(Pos2::new(end + 8., y), Vec2::new(5., 13.));
-        p.rect_filled(clip, 1., if meter.overload { RED } else { SURFACE_3 });
+        p.rect_filled(clip, 1., if meter.overload { RED } else { Color32::from_gray(46) });
         let reset = response.clicked()
             && response
                 .interact_pointer_pos()
@@ -175,7 +163,7 @@ pub(crate) fn scale(ui: &mut egui::Ui) {
             Align2::CENTER_CENTER,
             db.to_string(),
             FontId::monospace(10.),
-            MUTED,
+            TRACK_CONTROL,
         );
     }
     p.text(
@@ -183,7 +171,7 @@ pub(crate) fn scale(ui: &mut egui::Ui) {
         Align2::RIGHT_CENTER,
         "峰值  /  dBFS",
         FontId::proportional(10.),
-        MUTED,
+        TRACK_CONTROL,
     );
 }
 
@@ -209,11 +197,11 @@ impl GpStudio {
             .on_hover_text("上下拖动调整混音台高度 · 向下收起 · 双击恢复默认");
         let center = rect.center();
         let active = response.hovered() || response.dragged();
-        let tint = if active { ACCENT } else { LINE_STRONG };
+        let tint = if active { ACCENT } else { TRACK_CONTROL };
         ui.painter().hline(
             rect.x_range(),
             center.y,
-            Stroke::new(1., if active { ACCENT_PRESSED } else { LINE }),
+            Stroke::new(1., if active { ACCENT_PRESSED } else { Color32::from_gray(55) }),
         );
         ui.painter()
             .rect_filled(Rect::from_center_size(center, Vec2::new(58., 4.)), 2., tint);

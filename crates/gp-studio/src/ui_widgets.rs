@@ -22,6 +22,7 @@ pub enum Icon {
     Close,
     Trash,
     Reset,
+    Metronome,
     Gear,
 }
 
@@ -114,15 +115,24 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, 
             }
             painter.add(egui::Shape::line(pts, stroke));
         }
+        Icon::Metronome => {
+            // Flat metronome: trapezoid case, pendulum arm and sliding weight.
+            line(painter, &[p(-3.2, -8.5), p(-8.6, 9.0), p(8.6, 9.0), p(3.2, -8.5), p(-3.2, -8.5)], stroke);
+            painter.line_segment([p(0.0, 8.2), p(4.4, -6.8)], stroke);
+            painter.circle_filled(p(3.15, -2.5), 2.1 * s, color);
+        }
         Icon::Gear => {
-            // ring + eight teeth + hub
-            painter.circle_stroke(center, 6.4 * s, stroke);
+            // Flat cog: outlined ring, eight solid teeth and a hub.
             for i in 0..8 {
-                let a = i as f32 * PI / 4.0 + PI / 8.0;
-                let dir = Vec2::new(a.cos(), a.sin());
-                painter.line_segment([center + dir * 6.4 * s, center + dir * 9.6 * s], stroke);
+                let a = i as f32 * PI / 4.0;
+                let d = Vec2::new(a.cos(), a.sin());
+                let n = Vec2::new(-d.y, d.x);
+                let base = center + d * 5.8 * s;
+                let tip = center + d * 9.4 * s;
+                fill_poly(painter, &[base + n * 2.1 * s, tip + n * 1.35 * s, tip - n * 1.35 * s, base - n * 2.1 * s], color);
             }
-            painter.circle_filled(center, 2.2 * s, color);
+            painter.circle_stroke(center, 6.0 * s, stroke);
+            painter.circle_filled(center, 2.3 * s, color);
         }
     }
 }
@@ -171,8 +181,8 @@ pub fn text_button(ui: &mut Ui, label: &str, size: Vec2, font_size: f32, tone: B
     let hovered = enabled && resp.hovered();
     let pressed = enabled && resp.is_pointer_button_down_on();
     let bf = bold_font(font_size);
-    // Flat: fill only, no outline. The accent button is a solid tinted pill
-    // with white text; the soft button is a neutral filled pill.
+    // Flat: fill only, no outline. The accent button is a solid azure block
+    // with dark ink; the soft button is a neutral filled block.
     let (fill, text_color) = match tone {
         ButtonTone::Accent => {
             if !enabled {
@@ -197,7 +207,7 @@ pub fn text_button(ui: &mut Ui, label: &str, size: Vec2, font_size: f32, tone: B
             }
         }
     };
-    let radius = 10.0;
+    let radius = 6.0;
     if fill != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, radius, fill);
     }
@@ -218,8 +228,8 @@ pub fn soft_button(ui: &mut Ui, label: &str, size: Vec2, font_size: f32, enabled
     text_button(ui, label, size, font_size, ButtonTone::Soft, enabled)
 }
 
-/// Switch used for transport / practice toggles: a capsule track with a
-/// sliding knob, tinted blue when on — the modern system switch, not a chip.
+/// Flat switch used for practice settings: a compact rectangular track with a
+/// square knob, azure when on and graphite when off.
 pub fn toggle_chip(ui: &mut Ui, label: &str, on: &mut bool, enabled: bool) -> bool {
     let font = FontId::new(12.0, FontFamily::Proportional);
     let color = if !enabled { FAINT } else if *on { TEXT } else { TEXT_SOFT };
@@ -234,34 +244,87 @@ pub fn toggle_chip(ui: &mut Ui, label: &str, on: &mut bool, enabled: bool) -> bo
     if changed {
         *on = !*on;
     }
-    // Label on the left, switch on the right (iOS settings-row idiom). The
-    // knob position is stateless (snaps to the state), matching egui's
-    // immediate-mode repaint; the fill colour carries the state.
     ui.painter().galley(Pos2::new(rect.left(), rect.center().y - galley.size().y * 0.5), galley, color);
     let track = egui::Rect::from_min_max(
-        Pos2::new(rect.right() - 36.0, rect.center().y - 10.0),
-        Pos2::new(rect.right(), rect.center().y + 10.0),
+        Pos2::new(rect.right() - 36.0, rect.center().y - 9.0),
+        Pos2::new(rect.right(), rect.center().y + 9.0),
     );
     let (track_fill, knob_fill) = if !enabled {
-        (SURFACE_2, SURFACE_4)
+        (SURFACE_2, FAINT)
     } else if *on {
         (ACCENT, ACCENT_DARK)
     } else if hovered {
-        (SURFACE_4, Color32::WHITE)
+        (SURFACE_4, TEXT)
     } else {
-        (SURFACE_3, Color32::WHITE)
+        (SURFACE_3, TEXT_SOFT)
     };
-    ui.painter().rect_filled(track, 10.0, track_fill);
-    let knob_cx = if *on {
-        track.right() - 11.0
-    } else {
-        track.left() + 11.0
-    };
-    ui.painter().circle_filled(Pos2::new(knob_cx, track.center().y), 8.0, knob_fill);
+    ui.painter().rect_filled(track, 3.0, track_fill);
+    let knob_x = if *on { track.right() - 15.0 } else { track.left() + 3.0 };
+    let knob = egui::Rect::from_min_size(Pos2::new(knob_x, track.top() + 3.0), Vec2::splat(12.0));
+    ui.painter().rect_filled(knob, 2.5, knob_fill);
     if hovered && enabled {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     changed
+}
+
+#[derive(Clone, Copy)]
+pub enum MixerKnob {
+    Volume,
+    Pan,
+    Master,
+}
+
+pub fn mixer_knob(ui: &mut Ui, value: &mut f32, kind: MixerKnob) -> Response {
+    let (name, reset) = match kind {
+        MixerKnob::Volume => ("音量", 0.8),
+        MixerKnob::Pan => ("声像", 0.5),
+        MixerKnob::Master => ("总音量", 0.68),
+    };
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(84., 30.), Sense::click_and_drag());
+    let old = *value;
+    if response.double_clicked() {
+        *value = reset;
+    } else if response.dragged() {
+        let delta = response.drag_delta();
+        let range = if ui.input(|i| i.modifiers.shift) { 800. } else { 160. };
+        *value = (old + (delta.x - delta.y) / range).clamp(0., 1.);
+    }
+    if old != *value { response.mark_changed(); }
+    let pan = matches!(kind, MixerKnob::Pan);
+    let readout = if pan {
+        match ((*value - 0.5) * 200.).round() as i32 {
+            0 => "C".to_owned(),
+            n if n < 0 => format!("L{}", -n),
+            n => format!("R{n}"),
+        }
+    } else {
+        format!("{:.0}%", *value * 100.)
+    };
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let c = Pos2::new(rect.left() + 16., rect.center().y);
+        let hot = response.hovered() || response.dragged();
+        let angle = |v: f32| Vec2::angled((v * 1.5 - 1.25) * PI);
+        // Flat dial: plain scale marks, one solid disc and a rotating pointer.
+        for i in 0..=12 {
+            let d = angle(i as f32 / 12.);
+            let center = pan && i == 6;
+            let ink = if center || i % 3 == 0 { TRACK_CONTROL } else { Color32::from_gray(135) };
+            let width = if center { 2. } else if i % 3 == 0 { 1.4 } else { 1. };
+            p.line_segment([c + d * 12.2, c + d * 14.6], Stroke::new(width, ink));
+        }
+        let face = if hot { Color32::from_gray(0xDC) } else { TRACK_CONTROL };
+        p.circle_filled(c, 10.5, face);
+        p.circle_stroke(c, 10.5, Stroke::new(1., Color32::from_gray(40)));
+        let d = angle(*value);
+        p.line_segment([c + d * 2.5, c + d * 8.6], Stroke::new(2.4, Color32::from_gray(28)));
+        p.text(Pos2::new(rect.left() + 37., c.y), egui::Align2::LEFT_CENTER,
+            &readout, FontId::monospace(11.), if hot { Color32::WHITE } else { TRACK_CONTROL });
+    }
+    let hint = if pan { "双击回中".to_owned() } else { format!("双击恢复 {:.0}%", reset * 100.) };
+    response.on_hover_cursor(egui::CursorIcon::ResizeVertical)
+        .on_hover_text(format!("{name}  {readout} · 上下拖动 · Shift 微调 · {hint}"))
 }
 
 /// Compact horizontal slider: thin neutral track, tinted fill, plain white
