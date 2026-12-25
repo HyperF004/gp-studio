@@ -2,22 +2,23 @@
 
 **把乐谱读清，把音乐听见。**
 
-GP Studio 是一个在 Windows 上本地运行的 Guitar Pro 乐谱阅读与多轨练习播放器。它用 Rust 写成，界面和谱面都由原生代码绘制：打开 `.gp`、`.gpx` 或 `.gpif`，就可以看谱、听整支乐队演奏，或者把速度慢下来，跟着某一条音轨练。
+GP Studio 是一个在 Windows 和 macOS 上本地运行的 Guitar Pro 乐谱阅读与多轨练习播放器。它用 Rust 写成，界面和谱面都由原生代码绘制：打开 `.gp`、`.gpx` 或 `.gpif`，就可以看谱、听整支乐队演奏，或者把速度慢下来，跟着某一条音轨练。
 
 没有浏览器套壳，没有本地服务器，也不需要联网下载音色。安装包自带完整的 GeneralUser GS SoundFont，双击就能用。
 
-![GP Studio 双轨回放与混音台](docs/screenshot.png)
+![GP Studio 五线谱与 TAB 同屏练习](docs/screenshot.png)
 
-<p align="center"><sub>主音和节奏吉他同屏回放，蓝色指针标出每条音轨当前弹到的位置。截图来自 GP Studio v0.2.0。</sub></p>
+<p align="center"><sub>GP Studio v0.2.1 · 五线谱与 TAB 逐拍对齐，底部可直接调节音量、声像和练习速度。</sub></p>
 
 ## 下载
 
 到 [Releases](https://github.com/HyperF004/gp-studio/releases/latest) 下载最新版：
 
-- **安装版** `GPStudio-0.2.0-win64-setup.exe`：推荐。按当前用户安装，可以创建快捷方式，也可以关联 Guitar Pro 谱面文件。
-- **便携版** `GPStudio-0.2.0-win64-portable.zip`：解压后运行 `GPStudio.exe`。最近打开的谱子和混音设置仍保存在本机用户目录。
+- **安装版** `GPStudio-0.2.1-win64-setup.exe`：推荐。按当前用户安装，可以创建快捷方式，也可以关联 Guitar Pro 谱面文件。
+- **便携版** `GPStudio-0.2.1-win64-portable.zip`：解压后运行 `GPStudio.exe`。最近打开的谱子和混音设置仍保存在本机用户目录。
+- **macOS 通用版** `GPStudio-0.2.1-macOS-universal.zip` 支持 macOS 12 及以上的 Intel 和 Apple Silicon 设备。使用临时签名，未经 Apple 公证，不支持 Windows DLL 效果器。[对应源码](https://github.com/HyperF004/gp-studio/tree/3beb8248309e6c4389817cddb18bc5f57a2c1e48)
 
-需要 Windows 10 / 11 x64。安装包没有购买商业代码签名证书，首次运行时 Windows 可能提示“未知发布者”；文件校验值见对应的 Release 说明。
+Windows 版需要 Windows 10 / 11 x64。安装包没有购买商业代码签名证书，首次运行时 Windows 可能提示“未知发布者”；文件校验值见对应的 Release 说明。
 
 ## 你能用它做什么
 
@@ -25,7 +26,7 @@ GP Studio 是一个在 Windows 上本地运行的 Guitar Pro 乐谱阅读与多�
 
 乐谱是这里的主角。视图可以在五线谱和 TAB 之间切换，缩放范围是 50%–400%。改变窗口大小或缩放比例时，小节和谱行会按可用宽度重新安排：密集的乐句得到更多位置，空小节收紧，不会只是把整页生硬地放大。
 
-页面按实际显示像素重新光栅化，高倍缩放和高分屏上依然清楚。默认的自动视图会根据当前谱面选择合适的谱式，也可以自己指定 TAB 或五线谱。
+页面按实际显示像素重新光栅化，高倍缩放和高分屏上依然清楚。每条音轨都能独立选择谱式。吉他和贝斯默认用 TAB，人声与键盘默认用五线谱，鼓组使用专用鼓谱。点击音轨旁的「⋯」，选择「五线谱 + TAB」即可对照音高和指法。
 
 钢琴声部会用完整的**大谱表**显示：右手在高音谱表，左手在低音谱表，两边有各自的谱号、调号与拍号，小节的纵线上下贯通，左侧用花括号连在一起。左手不是装饰，它和右手一样参与回放。
 
@@ -37,7 +38,7 @@ GP Studio 是一个在 Windows 上本地运行的 Guitar Pro 乐谱阅读与多�
 
 回放不只数拍子。连音线会合成一个持续的音；推弦通过独立的弯音通道送出曲线，不把同轨的伴奏音一起拉跑；击勾弦和点弦的落点更轻，掌根闷音更短更闷；还可以打开自动扫弦，让和弦按设定的方向和 8–25 ms 的弦间间隔依次响起。三连音等连音组按真实比例计时。
 
-电吉他音轨还可启用 **SONFORM: Facet 物理建模音源**：按实际弦与品位为每条音轨分配音符，由琴弦物理模型实时合成声音。设置页可切换拟真音源并调整 Facet 增益与延音释放；关闭后或引擎不可用时，该轨会回到内置 SoundFont 发声。
+电吉他音轨可以在 **SONFORM: Facet 物理建模** 和 **Geoff's Guitar DI 实录采样** 之间切换。连续击弦、勾弦和点弦时，引擎会减小相邻音符的音量落差，保留触弦瞬间的细节。箱体提供三种预设，也支持加载自定义 IR WAV 和调节七段均衡器。
 
 ### 对照与混音：一支乐队，也可以只留一条声部
 
@@ -45,13 +46,13 @@ GP Studio 是一个在 Windows 上本地运行的 Guitar Pro 乐谱阅读与多�
 
 需要对照指法时，可以把几个声部叠加成多轨总谱。整组谱表由左侧一条闭合线连在一起，共享小节线；回放时每个声部都有自己的指针，落在各自节奏的位置上。
 
-电吉他音轨还有独立的 **WT-Duskboard Pedal Pack 效果器链**：在混音卡片里打开效果器窗口，可从效果器库添加单块、调整顺序、旁通开关、恢复默认参数并保存到本机。把环境变量 `GP_STUDIO_PEDAL_DIR` 指向本机 WT-Duskboard 的 `Pedal Pack` 目录即可加载；效果器包不随 GP Studio 安装包分发，没有安装时 Facet 干声和 SoundFont 仍可正常使用。
+电吉他音轨还有独立的 **WT-Duskboard Pedal Pack 效果器链**：在音轨的「⋯」菜单里打开效果器窗口，可从效果器库添加单块、调整顺序、旁通开关、恢复默认参数并保存到本机。把环境变量 `GP_STUDIO_PEDAL_DIR` 指向本机 WT-Duskboard 的 `Pedal Pack` 目录即可加载；效果器包不随 GP Studio 安装包分发，没有安装时 Facet 干声和 SoundFont 仍可正常使用。
 
 ### 练习：慢一点，再来一遍
 
-播放速度可以在 0.5× 到 2× 之间调整；遇到难句就圈出几个小节循环，或者打开跟随滚动，让谱面自己追着播放指针走。点击谱面任意位置可以直接定位，键盘上的空格、方向键、Home、End 也都能控制播放。
+底部标尺显示小节位置，拖动播放指针即可定位。点击速度表可在 30% 到 170% 之间调整，双击表盘恢复原速。遇到难句就圈出几个小节循环，或者打开跟随滚动，让谱面自己追着播放指针走。点击谱面任意位置可以直接定位，键盘上的空格、方向键、Home、End 也都能控制播放。
 
-内置节拍器使用木鱼声，重音、细分和音量独立可调，不占音轨。LINE-IN 页还能接麦克风或乐器接口，带输入增益、噪声门、限幅、输入/输出电平表和监听；监听默认关闭，接音箱练习时不怕啸叫。
+左键点击节拍器开关，右键单独调节节拍器音量。拖动音轨区上沿可以调整混音台高度。LINE-IN 页还能接麦克风或乐器接口，带输入增益、噪声门、限幅、输入/输出电平表和监听；监听默认关闭，接音箱练习时不怕啸叫。
 
 ### 本地优先，也留了扩展的门
 
@@ -62,14 +63,15 @@ GP Studio 是一个在 Windows 上本地运行的 Guitar Pro 乐谱阅读与多�
 
 ## 再看几张实际界面
 
-| 吉他 TAB | 主音吉他效果链 |
+| 吉他 TAB | 电吉他效果链 |
 | :---: | :---: |
-| ![节奏吉他的 TAB 谱面](docs/screenshots/lead-guitar-tab.png) | ![效果链和效果器库](docs/screenshots/effects.png) |
+| ![和弦练习的 TAB 谱面](docs/screenshots/lead-guitar-tab.png) | ![效果链和效果器库](docs/screenshots/effects.png) |
 | 放大六线谱，跟着指针看清每一拍的指法。 | 从右侧效果器库挑选单块，调整顺序和参数。 |
 
-<p align="center"><img src="docs/screenshots/home.png" alt="GP Studio 首页" width="88%"></p>
-
-<p align="center"><sub>首页：打开新乐谱、继续最近练过的曲子，或者去混音台和 LINE-IN。</sub></p>
+| 首页 | 音源与音色 |
+| :---: | :---: |
+| ![首页与最近练习](docs/screenshots/home.png) | ![音源与音色设置](docs/screenshots/settings.png) |
+| 打开新乐谱，或继续最近的练习。 | 调整吉他增益、起音和指法细节。 |
 
 ## 从源码运行
 
@@ -141,6 +143,7 @@ cargo test --workspace
 - GP Studio 整体以 **GNU AGPL-3.0-only** 发布。完整许可原文见 [LICENSE](LICENSE)，本项目版权声明与上游署名见 [NOTICE](NOTICE)。
 - **SONFORM: Facet**：WTdusk 的物理建模电吉他引擎，采用 **GNU AGPL-3.0-only**。上游：<https://github.com/WTdusk/sonform-facet>。引擎源码随本仓库保留在其原始许可下，C ABI 适配层编译并链接进发布程序；原版权与许可声明未被移除。
 - **WT-Duskboard（Pedal Pack）**：WTdusk 的原生单块效果器项目。上游：<https://github.com/WTdusk/WT-Duskboard>。WT-Duskboard 主项目采用 **GNU AGPL-3.0-or-later**；各独立 Pedal Pack 的版权、算法署名和许可写在各自目录的 `LICENSE` 与 `Description.txt` 中。本仓库包含效果器宿主、界面与对接代码，不内置 Pedal Pack 的 DLL、美术或模型；运行时从本机安装位置加载，分发这些包时须随对应包遵守其自身许可。
+- **Geoff's Guitar DI** 由 Geoffrey Waggott 制作，详见 [采样许可](assets/geoffs-guitar-di/LICENSE)。
 - **RustySynth 1.3.8**：Sinshu 的纯 Rust SoundFont 合成器，MIT 许可。上游：<https://github.com/sinshu/rustysynth>
 - **GeneralUser GS 2.0.3**：S. Christian Collins 制作的 SoundFont，可按作者许可随软件分发。上游：<https://github.com/mrbumpy409/GeneralUser-GS>；许可原文在 `assets/GeneralUser-GS-LICENSE.txt`。
 - 其他随源或随包的第三方组件（例如 Bravura 字体的 `assets/Bravura-OFL.txt`）继续适用各自许可。`AGPL-3.0-only` 是对本项目组合作品的整体许可，不取代第三方组件各自的许可声明。
