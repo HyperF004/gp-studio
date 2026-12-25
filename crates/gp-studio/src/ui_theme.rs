@@ -83,8 +83,8 @@ fn studio_fonts() -> FontDefinitions {
     for (name, file, strong) in [
         ("pingfang", "PingFangSC-Regular.otf", false),
         ("pingfang-semibold", "PingFangSC-Semibold.otf", true),
-        ("yahei", "msyh.ttc", false),
-        ("yahei-bold", "msyhbd.ttc", true),
+        ("heiti", "/System/Library/Fonts/STHeiti Light.ttc", false),
+        ("heiti-bold", "/System/Library/Fonts/STHeiti Medium.ttc", true),
     ] {
         let Some(bytes) = user.iter().chain([&system]).find_map(|dir| std::fs::read(dir.join(file)).ok()) else {
             continue;

@@ -74,7 +74,7 @@ fn fmt_time(secs: f64) -> String {
 }
 
 fn library_file() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("GPStudio").join("library.json"))
+    std::env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Application Support/GPStudio").join("library.json"))
 }
 
 fn load_library() -> Vec<DocInfo> {

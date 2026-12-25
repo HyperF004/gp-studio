@@ -1,0 +1,66 @@
+name: GP Studio macOS
+on:
+  push:
+    branches: [codex/macos-v0.2.1]
+permissions:
+  contents: read
+env:
+  MACOSX_DEPLOYMENT_TARGET: '12.0'
+  CARGO_PROFILE_RELEASE_LTO: 'off'
+jobs:
+  build:
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [aarch64, x86_64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - run: rustup target add ${{ matrix.arch }}-apple-darwin --toolchain stable
+      - run: cargo +stable build --locked --release -p gp-studio --target ${{ matrix.arch }}-apple-darwin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.arch }}
+          path: target/${{ matrix.arch }}-apple-darwin/release/gp-studio
+          retention-days: 2
+  package:
+    needs: build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: binaries
+      - run: |
+          app="GP Studio.app"
+          bin="$app/Contents/MacOS/gp-studio"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp LICENSE NOTICE assets/*.txt "$app/Contents/Resources/"
+          mkdir -p "$app/Contents/Resources/assets/geoffs-guitar-di"
+          cp assets/geoffs-guitar-di/LICENSE "$app/Contents/Resources/assets/geoffs-guitar-di/"
+          cp scripts/macos.plist "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+          lipo -create binaries/*/gp-studio -output "$bin"
+          chmod +x "$bin"
+          lipo "$bin" -verify_arch arm64 x86_64
+          otool -L "$bin"
+          codesign --force --sign - "$app"
+          codesign --verify --strict --verbose "$app"
+          "$bin" --help
+          "$bin" crates/gp-studio/tests/fixtures/Empty.gp &
+          pid=$!
+          sleep 8
+          kill -0 "$pid"
+          kill "$pid"
+          ditto -c -k --keepParent "$app" GPStudio-0.2.1-macOS-universal.zip
+          shasum -a 256 GPStudio-0.2.1-macOS-universal.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GPStudio-macOS
+          path: GPStudio-0.2.1-macOS-universal.zip
+          compression-level: 0
