@@ -33,8 +33,12 @@ mod ffi {
             note: c_int,
             velocity: c_float,
             target: c_int,
+            join: c_int,
+            slide_ms: c_float,
+            tapped: c_int,
+            muted: c_int,
         ) -> c_int;
-        pub fn facet_off(h: *mut FacetHandle, channel: c_int, note: c_int, release_velocity: c_float);
+        pub fn facet_off(h: *mut FacetHandle, channel: c_int, note: c_int, release_velocity: c_float, target: c_int);
         pub fn facet_pitch_wheel(h: *mut FacetHandle, channel: c_int, value: c_int);
         pub fn facet_silence(h: *mut FacetHandle, channel: c_int);
         pub fn facet_render(h: *mut FacetHandle, out: *mut c_float, frames: c_int);
@@ -208,15 +212,16 @@ impl FacetSource {
         // Facet channels are 1-based; gp-sound channels are 0-based.
         unsafe {
             match *message {
-                MidiMessage::NoteOn { channel, key, velocity, .. } => {
-                    if velocity == 0 {
-                        ffi::facet_off(self.handle, channel as i32 + 1, key as i32, 0.0);
-                    } else {
-                        ffi::facet_on(self.handle, channel as i32 + 1, key as i32, velocity as f32 / 127.0, -1);
-                    }
+                MidiMessage::NoteOn { channel, key, velocity, note_id } if velocity > 0 => {
+                    let art = crate::geoff::Articulation::from_tag(note_id.unwrap_or_default());
+                    ffi::facet_on(self.handle, channel as i32 + 1, key as i32, velocity as f32 / 127.0,
+                        art.facet_string(), art.is_legato() as i32, art.slide_ms(),
+                        art.is_tapped() as i32, art.is_mute() as i32);
                 }
-                MidiMessage::NoteOff { channel, key, velocity, .. } => {
-                    ffi::facet_off(self.handle, channel as i32 + 1, key as i32, velocity as f32 / 127.0);
+                MidiMessage::NoteOff { channel, key, velocity, note_id }
+                | MidiMessage::NoteOn { channel, key, velocity, note_id } => {
+                    let art = crate::geoff::Articulation::from_tag(note_id.unwrap_or_default());
+                    ffi::facet_off(self.handle, channel as i32 + 1, key as i32, velocity as f32 / 127.0, art.facet_string());
                 }
                 MidiMessage::PitchBend { channel, value } => {
                     ffi::facet_pitch_wheel(self.handle, channel as i32 + 1, value as i32);
@@ -799,6 +804,38 @@ mod tests {
         for p in [24u8, 25, 26, 31, 32, 0, 9] {
             assert!(!is_electric_guitar_program(p), "GM {p} stays on the SoundFont");
         }
+    }
+
+    #[cfg(facet_linked)]
+    #[test]
+    fn fret_change_survives_block_boundary_but_not_a_rest() {
+        use crate::geoff::Articulation;
+        let render = |join: bool, gap: usize, slide_ms: f32| {
+            let mut src = FacetSource::new(48_000).unwrap();
+            let ctx = ProcessContext { sample_rate: 48_000, transport_secs: 0., playing: true };
+            let mut block = |frames, events: &[MidiEvent]| {
+                let mut left = vec![0.; frames];
+                let mut right = vec![0.; frames];
+                src.process(events, &mut AudioBuffer { left: &mut left, right: &mut right }, &ctx).unwrap();
+                left
+            };
+            let first = Some(Articulation::new(0, false, false, false).tag(1));
+            let next = Some(Articulation::new(0, false, join, false).with_contact(false, slide_ms).tag(2));
+            block(4096, &[MidiEvent::new(0, MidiMessage::NoteOn {
+                channel: 0, key: 45, velocity: 100, note_id: first,
+            })]);
+            let out = block(1024 + gap, &[
+                MidiEvent::new(0, MidiMessage::NoteOff { channel: 0, key: 45, velocity: 0, note_id: first }),
+                MidiEvent::new(gap as u32, MidiMessage::NoteOn { channel: 0, key: 47, velocity: 68, note_id: next }),
+            ]);
+            assert!(out.iter().all(|s| s.is_finite()));
+            assert!(rms_level(&out[gap..]) > 1e-5);
+            out
+        };
+        let connected = render(true, 0, 0.);
+        assert_ne!(connected, render(false, 0, 0.));
+        assert_ne!(connected, render(true, 0, 48.));
+        assert_eq!(render(true, 2048, 0.), render(false, 2048, 0.));
     }
 
     #[cfg(facet_linked)]

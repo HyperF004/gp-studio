@@ -13,25 +13,43 @@ use serde::{Deserialize, Serialize};
 #[allow(dead_code)]
 const RASTER_PX_PER_MM: f32 = 5.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StaffView {
+    #[default]
     Auto,
     Tab,
     Notation,
+    Dual,
+    Drums,
 }
 
 impl StaffView {
     pub fn label(self) -> &'static str {
-        match self { StaffView::Auto => "自动", StaffView::Tab => "TAB", StaffView::Notation => "五线谱" }
+        match self { StaffView::Auto => "自动", StaffView::Tab => "TAB", StaffView::Notation => "五线谱", StaffView::Dual => "五线谱 + TAB", StaffView::Drums => "鼓谱" }
     }
-    pub fn from_index(i: usize) -> Self {
-        match i { 1 => StaffView::Tab, 2 => StaffView::Notation, _ => StaffView::Auto }
+    pub fn instrument(name: &str, program: u8, drum: bool, kind: &str) -> Self {
+        let lower = name.to_lowercase();
+        let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+        if drum || kind == "drumkit" || has(&["drum", "percussion", "鼓组", "架子鼓", "ドラム"]) {
+            Self::Drums
+        } else if has(&["vocal", "voice", "choir", "piano", "keyboard", "keys", "钢琴", "键盘",
+                       "主唱", "人声", "ボーカル", "ピアノ", "キーボード"]) {
+            Self::Notation
+        } else if kind.contains("piano") || kind.contains("keyboard") || kind.contains("voice") || kind.contains("vocal") {
+            Self::Notation
+        } else if kind.contains("guitar") || kind.ends_with("bass") || kind.contains("gtr") || has(&["guitar", "bass", "吉他", "贝斯", "贝司", "ギター", "ベース"])
+            || (kind.is_empty() && matches!(program, 24..=39)) {
+            Self::Tab
+        } else {
+            Self::Notation
+        }
     }
+
     pub fn choice(self) -> StaffChoice {
         match self {
             StaffView::Auto => StaffChoice::Auto,
             StaffView::Tab => StaffChoice::Tab,
-            StaffView::Notation => StaffChoice::Notation,
+            StaffView::Notation | StaffView::Dual | StaffView::Drums => StaffChoice::Notation,
         }
     }
 }
@@ -271,35 +289,6 @@ fn default_track_instrument(name: &str, tab: bool) -> (u8, bool) {
 
 const STEP_SEMITONES: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
 
-/// GP6/GP7/GP8 percussion element id -> GM drum note, indexed by Variation.
-/// Mapping derived from the community GPIF reverse-engineering work in alphaTab
-/// (PercussionMapper._gp6ElementAndVariationToArticulation).
-const DRUM_ELEMENTS: &[&[i32]] = &[
-    &[35, 35, 35],       // 0  Kick
-    &[38, 91, 37],       // 1  Snare: hit, rim shot, side stick
-    &[99, 100, 99],      // 2  Cowbell low
-    &[56, 100, 56],      // 3  Cowbell medium
-    &[102, 103, 102],    // 4  Cowbell high
-    &[43, 43, 43],       // 5  Tom very low
-    &[45, 45, 45],       // 6  Tom low
-    &[47, 47, 47],       // 7  Tom medium
-    &[48, 48, 48],       // 8  Tom high
-    &[50, 50, 50],       // 9  Tom very high
-    &[42, 92, 46],       // 10 Hi-Hat: closed, half, open
-    &[44, 44, 44],       // 11 Pedal Hi-Hat
-    &[57, 98, 57],       // 12 Crash medium
-    &[49, 97, 49],       // 13 Crash high
-    &[55, 95, 55],       // 14 Splash
-    &[51, 93, 53],       // 15 Ride: middle, edge, bell
-    &[52, 96, 52],       // 16 China
-];
-
-fn drum_note(element: Option<i32>, variation: Option<i32>) -> Option<i32> {
-    let row = DRUM_ELEMENTS.get(element? as usize)?;
-    let var = variation.unwrap_or(0).max(0) as usize;
-    Some(row[var.min(row.len() - 1)])
-}
-
 /// Resolve a sounding pitch from whichever representation a GPIF flavour uses:
 /// explicit Midi (GP8 .gp), string+fret with the track tuning (GPX guitars and
 /// basses), Tone+Octave (GPX synth/voice/piano), or TransposedPitch (older GPIF).
@@ -327,7 +316,7 @@ fn note_sounding_midi(n: &model::NoteModel, tuning: &[i32], transposition: i32, 
         return Some(m);
     }
     if drum {
-        if let Some(gm) = drum_note(n.element, n.variation) {
+        if let Some(gm) = model::drum_note(n.element, n.variation) {
             return Some(gm);
         }
     }
@@ -343,6 +332,20 @@ fn note_sounding_midi(n: &model::NoteModel, tuning: &[i32], transposition: i32, 
         return Some(12 * (octave + 1) + STEP_SEMITONES[step.rem_euclid(7) as usize] + acc + transposition);
     }
     None
+}
+
+// Keep the usual MF level and leave headroom for accents.
+fn guitar_dynamic(mark: Option<&str>) -> f32 {
+    match mark.map(str::trim) {
+        Some("PPP") => 0.40,
+        Some("PP") => 0.55,
+        Some("P") => 0.70,
+        Some("MP") => 0.83,
+        Some("F") => 1.06,
+        Some("FF") => 1.13,
+        Some("FFF") => 1.20,
+        _ => 1.0,
+    }
 }
 
 fn build_track_audio(
@@ -381,6 +384,8 @@ fn build_track_audio(
           // One active tie map per voice index, persistent across performed bars.
           // Ties must stay independent for each hand, so start a fresh map per staff.
           let mut ties: Vec<std::collections::HashMap<i32, usize>> = Vec::new();
+          // The source and destination can straddle a barline.
+          let mut slides = std::collections::HashMap::new();
           for (instance, step) in timeline.order.iter().enumerate() {
             let Some(clock) = timeline.bars.get(instance) else { continue; };
             if !(clock.bpm > 0.0) { continue; }
@@ -391,10 +396,6 @@ fn build_track_audio(
                 ties.resize(bar.voices.len(), std::collections::HashMap::new());
             }
             for (vi, voice) in bar.voices.iter().enumerate() {
-                // A legato slide's destination is joined without a fresh pick.
-                // Remember the previous note's slide flag per string as beats
-                // advance; chords and other strings stay independent.
-                let mut legato_slide_pending: std::collections::HashMap<i32, bool> = std::collections::HashMap::new();
                 // Beat offsets in seconds relative to the start of this bar.
                 let mut offsets: Vec<f64> = Vec::with_capacity(voice.len());
                 let mut relative = 0.0f64;
@@ -427,14 +428,16 @@ fn build_track_audio(
                         }
                     }
                     for n in &beat.notes {
-                        let from_legato_slide = legato_slide_pending
-                            .insert(n.string, n.slide.is_some_and(|s| s.legato))
-                            .unwrap_or(false);
                         let Some(pitch) = note_sounding_midi(n, &tuning, transposition, drum)
                             .filter(|m| (0..=127).contains(m))
                         else {
                             continue;
                         };
+                        let slide_from = slides.remove(&(vi, n.string))
+                            .filter(|&(_, end): &(i32, f64)| (end - beat_start).abs() < 0.001);
+                        if !drum && !n.dead && n.slide.is_some_and(|s| s.legato) {
+                            slides.insert((vi, n.string), (pitch, beat_start + dur_sec));
+                        }
                         // Dead / muted (x-notehead) guitar notes are unpitched
                         // percussive hits, not open strings and not silence. Keep
                         // the original string's pitch as the trigger key and emit
@@ -496,7 +499,8 @@ fn build_track_audio(
                         // Technique-sensitive attack and lifetime. These are
                         // applied to each pitch independently so bends/taps can
                         // coexist with normal notes in a chord.
-                        let mut velocity = 1.0f32;
+                        let guitar_track = !drum && matches!(program, 24..=31);
+                        let mut velocity = if guitar_track { guitar_dynamic(beat.dynamic.as_deref()) } else { 1.0 };
                         if n.ghost {
                             // Ghost note: audible pitch, very soft attack.
                             velocity *= 0.32;
@@ -505,16 +509,23 @@ fn build_track_audio(
                         let tapped = n.tapped && !drum;
                         let hopo_destination = n.hopo_destination && !drum;
                         let beat_legato = beat.legato_destination && !drum;
+                        let slide_ms = slide_from.map_or(0., |(from, _)| {
+                            (32. + 6. * pitch.abs_diff(from) as f32).min(96.).min(dur_sec as f32 * 450.)
+                        });
                         if palm_muted {
                             // P.M.: softer, damped chug rather than full ringing sustain.
                             velocity *= 0.58;
                             dur = (dur * 0.70).max(0.06);
                         } else if tapped {
                             velocity *= 0.90;
+                        } else if slide_ms > 0. {
+                            velocity *= 0.82;
                         } else if hopo_destination || beat_legato {
                             // Hammer-on/pull-off is not a fresh pick attack: use a
                             // softer legato attack over the previous note's release.
                             velocity *= 0.68;
+                        } else if guitar_track && beat.pick_stroke == Some(model::PickStroke::Up) {
+                            velocity *= 0.94;
                         }
                         // Expressive note articulations. Staccato shortens the
                         // held lifetime; accents shape attack weight; tenuto keeps
@@ -541,7 +552,8 @@ fn build_track_audio(
                             bend: if drum { None } else { n.bend },
                             beat_sec: dur_sec,
                             dead: false,
-                            guitar: crate::geoff::Articulation::new(n.string as i32, palm_muted, hopo_destination || beat_legato || from_legato_slide, false)
+                            guitar: crate::geoff::Articulation::new(n.string as i32, palm_muted, hopo_destination || beat_legato || tapped || slide_ms > 0., false)
+                                .with_contact(tapped, slide_ms)
                                 .with_harmonic(if drum { None } else { n.harmonic.map(|h| h.kind) }),
                             vibrato,
                             trill,
@@ -661,7 +673,7 @@ pub fn load_document(ctx: &egui::Context, path: &Path, track: usize, voice: usiz
     // stretching the paper to 324 mm (which shrinks the staff on screen).
     let notation_view = match staff {
         StaffView::Tab => false,
-        StaffView::Notation => true,
+        StaffView::Notation | StaffView::Dual | StaffView::Drums => true,
         StaffView::Auto => !model.tracks.get(track).map(|t| t.tab).unwrap_or(false),
     };
     opts.stretch = if notation_view { 1.0 } else { PLAYER_DEFAULT_STRETCH };
@@ -799,6 +811,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn staff_defaults_follow_the_instrument_even_with_placeholder_tuning() {
+        for (name, program, kind, expected) in [
+            ("Vocal", 27, "leadsynthesizer", StaffView::Notation),
+            ("Keys", 27, "electricpiano", StaffView::Notation),
+            ("Piano", 0, "", StaffView::Notation),
+            ("主音", 30, "electricguitar", StaffView::Tab),
+            ("Bass", 33, "", StaffView::Tab),
+            ("Clap", 0, "drumkit", StaffView::Drums),
+        ] {
+            assert_eq!(StaffView::instrument(name, program, false, kind), expected);
+        }
+    }
+
+    #[test]
+    fn written_guitar_dynamics_keep_mf_and_follow_the_score() {
+        assert_eq!(guitar_dynamic(None), guitar_dynamic(Some("MF")));
+        let levels = ["PPP", "PP", "P", "MP", "MF", "F", "FF", "FFF"].map(|s| guitar_dynamic(Some(s)));
+        assert!(levels.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
     fn real_gp8_triplet_hopo_notes_reach_audio_events_with_triplet_timing() {
         let path = Path::new(r"E:\re-guitarpro\out\export\MIDI\revalidate\dot_tuplet.gp");
         if !path.exists() {
@@ -812,7 +845,8 @@ mod tests {
         for w in track.notes.windows(3) {
             let p: Vec<i32> = w.iter().map(|n| n.pitches[0].midi).collect();
             let v: Vec<f32> = w.iter().map(|n| n.pitches[0].velocity).collect();
-            if p == [66, 68, 66] && (v[0] - 1.0).abs() < 1e-4 && (v[1] - 0.68).abs() < 1e-4 && (v[2] - 0.68).abs() < 1e-4 {
+            if p == [66, 68, 66] && w[1..].iter().all(|n| n.pitches[0].guitar.is_legato()) {
+                assert!(v[1] < v[0] && v[2] < v[0], "both finger attacks are softer than the pick");
                 // Hammer-on 66->68 and pull-off 68->66: the destination notes are
                 // present and marked as soft legato attacks (not dropped).
                 let d1 = w[1].start - w[0].start;

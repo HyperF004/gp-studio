@@ -4,7 +4,6 @@ pub(crate) mod dock;
 use eframe::egui::{self, Align, Align2, Color32, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect, Response, RichText, Sense, Stroke, Vec2};
 use gp_render::timeline::{Stop, Timeline};
 
-use crate::score::StaffView;
 mod fx;
 mod cabinet_panel;
 use crate::ui_theme::studio::*;
@@ -170,14 +169,14 @@ fn stacked_staff_span(visible: &[usize], spans: &[&Vec<Option<(f64, f64)>>], row
 
 /// Paint the playhead on its own track strip. `stop` already carries
 /// the staff's vertical extent in paper millimetres.
-fn paint_playhead(painter: &egui::Painter, stop: &Stop, strip_top: f32, paper_x: f32, paper_w: f32, total_width_mm: f64, height_mm: f64, strip_h: f32) {
+fn paint_playhead(painter: &egui::Painter, stop: &Stop, strip_top: f32, paper_x: f32, paper_w: f32, total_width_mm: f64, scale: f32) {
     use crate::ui_theme::ACCENT;
     let sx = if stop.center { (stop.x_mm + stop.x_end_mm) * 0.5 } else { stop.x_mm };
     let x = paper_x + (sx as f32 / total_width_mm as f32) * paper_w;
     let x1 = paper_x + (stop.x_mm as f32 / total_width_mm as f32) * paper_w;
     let x2 = paper_x + (stop.x_end_mm as f32 / total_width_mm as f32) * paper_w;
-    let y1 = strip_top + (stop.y_top_mm as f32 / height_mm as f32) * strip_h;
-    let y2 = strip_top + (stop.y_bottom_mm as f32 / height_mm as f32) * strip_h;
+    let y1 = strip_top + stop.y_top_mm as f32 * scale;
+    let y2 = strip_top + stop.y_bottom_mm as f32 * scale;
     painter.rect_filled(Rect::from_min_max(Pos2::new(x1, y1), Pos2::new(x2.max(x1 + 2.0), y2)), 2.0, Color32::from_rgba_unmultiplied(10, 132, 255, 36));
     painter.line_segment([Pos2::new(x, y1), Pos2::new(x, y2)], Stroke::new(2.0, ACCENT));
     painter.circle_filled(Pos2::new(x, y1), 3.2, ACCENT);
@@ -186,11 +185,11 @@ fn paint_playhead(painter: &egui::Painter, stop: &Stop, strip_top: f32, paper_x:
 /// In a stacked multi-track card, one closing barline runs down the left of
 /// the whole group. Individual rows already end at their own staff lines; this
 /// bridge fills the spaces between them so the system reads as one closed block.
-fn paint_group_spine(painter: &egui::Painter, span: StackedSpan, block_top: f32, strip_h: f32, paper_x: f32, paper_w: f32, total_width_mm: f64, height_mm: f64) {
+fn paint_group_spine(painter: &egui::Painter, span: StackedSpan, block_top: f32, offsets: &[f32], paper_x: f32, paper_w: f32, total_width_mm: f64) {
     let x1 = paper_x + (crate::view::MARGIN_X_MM as f32 / total_width_mm as f32) * paper_w;
     let x2 = paper_x + ((crate::view::MARGIN_X_MM + gp_render::BARLINE_W_MM) as f32 / total_width_mm as f32) * paper_w;
-    let y1 = block_top + span.top_strip as f32 * strip_h + (span.top_mm as f32 / height_mm as f32) * strip_h;
-    let y2 = block_top + span.bottom_strip as f32 * strip_h + (span.bottom_mm as f32 / height_mm as f32) * strip_h;
+    let y1 = block_top + offsets[span.top_strip] + span.top_mm as f32 * paper_w / total_width_mm as f32;
+    let y2 = block_top + offsets[span.bottom_strip] + span.bottom_mm as f32 * paper_w / total_width_mm as f32;
     painter.rect_filled(Rect::from_min_max(Pos2::new(x1, y1), Pos2::new(x2, y2)), 0.0, Color32::BLACK);
 }
 
@@ -294,12 +293,12 @@ impl GpStudio {
                             }
                             ui.label(mono(crate::fmt_time(total), 12., TRANSPORT_INK));
                             tool_divider(ui);
-                            if ui
-                                .selectable_label(self.metro, if self.metro { "节拍器 · 开" } else { "节拍器 · 关" })
-                                .clicked()
-                            {
+                            let metro = ui.selectable_label(self.metro, if self.metro { "节拍器 · 开" } else { "节拍器 · 关" })
+                                .on_hover_text(format!("音量 {:.0}% · 右键调节", self.prefs.app.metro_volume * 100.));
+                            metro.context_menu(|ui| self.metro_level_control(ui));
+                            if metro.clicked() {
                                 self.metro = !self.metro;
-                                self.resync_mix();
+                                self.audio.set_click_level(self.metro, self.prefs.app.metro_volume);
                             }
                             let mut speed_changed = false;
 
@@ -376,7 +375,7 @@ impl GpStudio {
             let cache_key = (
                 std::sync::Arc::as_ptr(&doc.layout) as usize,
                 self.voice,
-                crate::view::staff_index(self.staff) as usize,
+                self.mix.iter().map(crate::MixTrack::display_staff).collect::<Vec<_>>(),
                 focus,
                 raw_w.to_bits(),
                 self.zoom.to_bits(),
@@ -390,7 +389,7 @@ impl GpStudio {
             match hit {
                 Some(cached) => cached,
                 None => {
-                    let fresh = crate::view::plan_layout(&doc.layout, &doc.score_model, self.voice, self.staff, raw_w, self.zoom, dpr, focus);
+                    let fresh = crate::view::plan_layout(&doc.layout, &doc.score_model, self.voice, &cache_key.2, raw_w, self.zoom, dpr, focus);
                     self.plan_cache = Some((cache_key, fresh.clone()));
                     fresh
                 }
@@ -434,7 +433,6 @@ impl GpStudio {
                 track_count: self.mix.len(),
                 priority,
                 voice: self.voice,
-                staff: self.staff.choice(),
                 slices: plan.slices.clone(),
                 weights: plan.weights.clone(),
                 width_px: plan.width_px,
@@ -454,7 +452,6 @@ impl GpStudio {
                 key: plan.key.clone(),
                 paper_width_pt: plan.paper_width_pt,
                 total_width_mm: plan.total_width_mm,
-                height_mm: plan.height_mm,
                 rows_count: plan.slices.len(),
                 tracks: (0..self.mix.len()).map(|_| None).collect(),
                 errors: vec![None; self.mix.len()],
@@ -504,8 +501,15 @@ impl GpStudio {
             // at the left and zooming out does not slide the preview sideways.
             let anchor_block_w = base_paper_w + gutter;
             let top_pad = 16.0f32;
-            let strip_h = paper_w * (view.height_mm / view.total_width_mm) as f32;
-            let block_h = strip_h * visible.len() as f32;
+            // Mixed systems can contain a one-staff drum kit, piano and paired TAB.
+            let scale = paper_w / view.total_width_mm as f32;
+            let mut offsets = vec![0.0];
+            for &ti in &visible {
+                let mm = view.tracks[ti].as_ref().map_or(crate::view::STRIP_HEIGHT_MM, |t| t.height_mm);
+                offsets.push(offsets.last().unwrap() + mm as f32 * scale);
+            }
+            let block_h = *offsets.last().unwrap();
+            let strip_at = |y: f32| offsets.partition_point(|&v| v <= y).saturating_sub(1);
             let total_h = top_pad + rows_n as f32 * block_h + 28.0;
             let Some(active_view) = view.tracks.get(self.track).and_then(|t| t.as_ref()) else { return; };
             let timeline = &active_view.timeline;
@@ -544,10 +548,10 @@ impl GpStudio {
                         let y = ptr.y - canvas.top() - top_pad;
                         if y < 0.0 || !clip.contains(ptr) { return None; }
                         let row = (y / block_h) as usize;
-                        let k = ((y % block_h) / strip_h) as usize;
+                        let k = strip_at(y % block_h);
                         let track = view.tracks.get(*visible.get(k)?)?.as_ref()?;
                         let local = egui::pos2((ptr.x - paper_x) / paper_w * view.total_width_mm as f32,
-                            (y % strip_h) / strip_h * view.height_mm as f32);
+                            (y % block_h - offsets[k]) / scale);
                         let (mb, _) = track.bars.get(row)?.iter().find(|(_, rect)| rect.expand2(Vec2::new(0.0, 2.0)).contains(local))?;
                         Some((*mb, row, k, local.x))
                     };
@@ -579,7 +583,7 @@ impl GpStudio {
                                 .min_by(|a,b| distance(a).total_cmp(&distance(b))).map(|s| s.t_sec)
                                 .or_else(|| track.timeline.bars.iter().find(|b| b.mb == mb).map(|b| b.start_sec));
                         } else if multi && (x0..paper_x).contains(&ptr.x) && (top_pad..top_pad + rows_n as f32 * block_h).contains(&(ptr.y - canvas.top())) {
-                            let k = (((ptr.y - canvas.top() - top_pad) % block_h) / strip_h) as usize;
+                            let k = strip_at((ptr.y - canvas.top() - top_pad) % block_h);
                             switch_request = visible.get(k).copied();
                         } else {
                             cancel_loop = true;
@@ -599,7 +603,8 @@ impl GpStudio {
                         painter.rect_filled(paper_rect, 4.0, Color32::WHITE);
 
                         for (k, &ti) in visible.iter().enumerate() {
-                            let strip_top = block_top + k as f32 * strip_h;
+                            let strip_top = block_top + offsets[k];
+                            let strip_h = offsets[k + 1] - offsets[k];
                             let strip_rect = Rect::from_min_size(Pos2::new(paper_x, strip_top), Vec2::new(paper_w, strip_h));
                             let ready = view.tracks.get(ti).and_then(|t| t.as_ref()).is_some();
                             let track_view = view.tracks.get(ti).and_then(|t| t.as_ref());
@@ -644,13 +649,13 @@ impl GpStudio {
                         // Quiet rules separate stacked staves without breaking
                         // the single white system card.
                         for k in 1..visible.len() {
-                            let y = block_top + k as f32 * strip_h;
+                            let y = block_top + offsets[k];
                             painter.line_segment([Pos2::new(paper_x, y), Pos2::new(paper_x + paper_w, y)], Stroke::new(1.0, Color32::from_black_alpha(24)));
                         }
 
                         if multi {
                             if let Some(span) = stacked_staff_span(&visible, &staff_spans, row) {
-                                paint_group_spine(&painter, span, block_top, strip_h, paper_x, paper_w, view.total_width_mm, view.height_mm);
+                                paint_group_spine(&painter, span, block_top, &offsets, paper_x, paper_w, view.total_width_mm);
                             }
                         }
 
@@ -658,16 +663,16 @@ impl GpStudio {
                         // current-beat highlight on its own strip.
                         for (k, &ti) in visible.iter().enumerate() {
                             let Some(stop) = playheads.get(ti).and_then(|stop| *stop).filter(|stop| stop.page == row) else { continue; };
-                            let strip_top = block_top + k as f32 * strip_h;
-                            paint_playhead(&painter, stop, strip_top, paper_x, paper_w, view.total_width_mm, view.height_mm, strip_h);
+                            let strip_top = block_top + offsets[k];
+                            paint_playhead(&painter, stop, strip_top, paper_x, paper_w, view.total_width_mm, scale);
                         }
 
                         if let Some((a,b)) = range {
                             for (k, &ti) in visible.iter().enumerate() {
                                 let Some(bars) = view.tracks[ti].as_ref().and_then(|t| t.bars.get(row)) else { continue };
-                                let top = block_top + k as f32 * strip_h;
+                                let top = block_top + offsets[k];
                                 let map = |p: Pos2| Pos2::new(paper_x + p.x * paper_w / view.total_width_mm as f32,
-                                    top + p.y * strip_h / view.height_mm as f32);
+                                    top + p.y * scale);
                                 for &(mb, rect) in bars {
                                     if !(a.min(b)..=a.max(b)).contains(&mb) { continue; }
                                     let box_rect = Rect::from_min_max(map(rect.min), map(rect.max)).expand2(Vec2::new(0.0, 5.0));
@@ -820,18 +825,7 @@ impl GpStudio {
                                 ui.add_space(10.);
                                 let mut reload = false;
                                 ui.horizontal(|ui| {
-                                    tool_label(ui, "视图");
-                                    egui::ComboBox::from_id_salt("top-staff")
-                                        .width(78.0)
-                                        .selected_text(self.staff.label())
-                                        .show_ui(ui, |ui| {
-                                            for i in 0..3 {
-                                                let v = StaffView::from_index(i);
-                                                if ui.selectable_value(&mut self.staff, v, v.label()).changed() {
-                                                    reload = true;
-                                                }
-                                            }
-                                        });
+                                    tool_label(ui, "声部");
                                     egui::ComboBox::from_id_salt("top-voice")
                                         .width(70.0)
                                         .selected_text(format!("声部 {}", self.voice + 1))
@@ -880,6 +874,18 @@ impl GpStudio {
         self.settings_open &= open && !ctx.input(|i| i.key_pressed(egui::Key::Escape));
     }
 
+    fn metro_level_control(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            tool_label(ui, "节拍器音量");
+            let level = &mut self.prefs.app.metro_volume;
+            if flat_slider(ui, level, 172., 22., true, false).changed() {
+                self.audio.set_click_level(self.metro, *level);
+                self.prefs_dirty_at = Some(std::time::Instant::now());
+            }
+            ui.label(mono(format!("{:.0}%", *level * 100.), 12., TEXT));
+        });
+    }
+
     fn practice_settings(&mut self, ui: &mut egui::Ui) {
         let old = (self.sound, self.strum, self.strum_mode, self.strum_ms);
         ui.label(bold("播放与练习", 16., TEXT));
@@ -915,6 +921,7 @@ impl GpStudio {
         }
 
         ui.separator();
+        self.metro_level_control(ui);
         ui.horizontal(|ui| {
             tool_label(ui, "节拍器细分");
             egui::ComboBox::from_id_salt("subdiv")
@@ -941,7 +948,6 @@ impl GpStudio {
         }
         if self.clicks_subdiv != self.subdiv {
             self.rebuild_clicks();
-            self.reset_scheduling();
         }
     }
 

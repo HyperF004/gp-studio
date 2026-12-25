@@ -529,9 +529,36 @@ impl AudioEngine {
         self.lane_arc(lane).is_some()
     }
 
-    /// Stop all sounding and queued notes immediately.
-    pub fn clear(&self) {
-        self.with_state(|s| s.clear());
+    pub fn set_click_grid(&self, beats: Vec<(f64, &'static str)>) {
+        let grid = beats.into_iter().map(|(t, kind)| {
+            (t, match kind { "accent" => 0, "beat" => 1, _ => 2 })
+        }).collect();
+        self.with_state(|s| s.clicks.grid = grid);
+    }
+
+    pub fn set_click_end(&self, end: f64) {
+        self.with_state(|s| {
+            if let Some((_, _, stop)) = &mut s.clicks.transport { *stop = end; }
+        });
+    }
+
+    pub fn set_click_level(&self, enabled: bool, volume: f32) {
+        self.with_state(|s| {
+            if enabled && !s.clicks.enabled {
+                s.clicks.enabled_at = s.rendered_frames - s.epoch_frame;
+            }
+            s.clicks.enabled = enabled;
+            s.clicks.volume = volume.clamp(0., 1.);
+        });
+    }
+
+    pub fn restart_transport(&self, running: Option<(f64, f64, f64)>, enabled: bool, volume: f32) {
+        self.with_state(|s| {
+            s.clear();
+            s.clicks.transport = running;
+            s.clicks.enabled = enabled;
+            s.clicks.volume = volume.clamp(0., 1.);
+        });
     }
 
     /// Seconds elapsed on the audio clock since the last transport reset. The UI
@@ -1140,6 +1167,7 @@ struct AudioState {
     out_right: Vec<f32>,
     /// LINE-IN DSP state. Lock order: AudioState (caller) then linein.
     linein: Arc<Mutex<LineInShared>>,
+    clicks: ClickBus,
     master_volume: f32,
     /// Total frames rendered by the output callback since the engine started.
     rendered_frames: u64,
@@ -1180,6 +1208,70 @@ struct AudioState {
     linein_feed: Vec<f32>,
 }
 
+// Cache the existing bank's three percussion hits off the audio thread.
+// Playback then has no shared MIDI owners or expiring note-off deadlines.
+#[derive(Default)]
+struct ClickBus {
+    samples: [Vec<f32>; 3],
+    grid: Vec<(f64, usize)>,
+    transport: Option<(f64, f64, f64)>, // score origin, playback speed, exclusive end
+    enabled: bool,
+    enabled_at: u64,
+    volume: f32,
+}
+
+impl ClickBus {
+    fn prepare(source: &mut SoundFontSource, rate: u32) -> Result<Self, String> {
+        let mut bus = Self::default();
+        let frames = (rate as usize / 8).min(16384);
+        let mut right = vec![0.; frames];
+        let ctx = ProcessContext { sample_rate: rate, transport_secs: 0., playing: false };
+        // Calibrate the quiet SF2 percussion once, before the click and master faders.
+        // Keep the subdivision below the beat and leave room for the backing tracks.
+        let hits = [(76, 118, 0.60_f32), (77, 94, 0.45), (37, 58, 0.30)];
+        for (sample, (key, velocity, target_peak)) in bus.samples.iter_mut().zip(hits) {
+            source.reset();
+            sample.resize(frames, 0.);
+            let events = [MidiEvent::new(0, MidiMessage::NoteOn {
+                channel: 9, key, velocity, note_id: Some(1),
+            })];
+            source.process(&events, &mut AudioBuffer { left: sample, right: &mut right }, &ctx)
+                .map_err(|e| e.to_string())?;
+            let fade = (rate as usize / 100).max(1);
+            for (i, (l, r)) in sample.iter_mut().zip(&right).enumerate() {
+                *l = (*l + *r) * 0.5 * ((frames - i) as f32 / fade as f32).min(1.);
+            }
+            let peak = sample.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+            if peak > 1e-5 {
+                let trim = target_peak / peak;
+                for value in sample { *value *= trim; }
+            }
+        }
+        source.reset();
+        Ok(bus)
+    }
+
+    fn mix(&self, frame: u64, rate: u32, master: f32, left: &mut [f32], right: &mut [f32]) {
+        let Some((origin, speed, end)) = self.transport else { return };
+        if !self.enabled || self.volume <= 0. || master <= 0. { return; }
+        let scale = rate as f64 / speed;
+        let first = frame.saturating_sub(self.samples[0].len() as u64).max(self.enabled_at);
+        let index = self.grid.partition_point(|&(t, _)| (t - origin) * scale < first as f64 - 0.5);
+        for &(t, kind) in &self.grid[index..] {
+            let onset = ((t - origin) * scale).round() as u64;
+            if t >= end || onset >= frame + left.len() as u64 { break; }
+            let offset = onset.saturating_sub(frame) as usize;
+            let skip = frame.saturating_sub(onset) as usize;
+            let gain = master * self.volume;
+            for ((l, r), value) in left[offset..].iter_mut().zip(&mut right[offset..])
+                .zip(self.samples[kind].iter().skip(skip)) {
+                *l += gain * value;
+                *r += gain * value;
+            }
+        }
+    }
+}
+
 impl AudioState {
     fn empty() -> Self {
         Self {
@@ -1197,6 +1289,7 @@ impl AudioState {
             meters: Arc::default(),
             out_right: Vec::new(),
             linein: Arc::new(Mutex::new(LineInShared::new(48_000))),
+            clicks: ClickBus::default(),
             master_volume: 1.0,
             rendered_frames: 0,
             epoch_frame: 0,
@@ -1229,6 +1322,7 @@ impl AudioState {
         let mut state = Self::empty();
         *state.pedal_packs.lock().unwrap_or_else(|p| p.into_inner()) = packs;
         state.pedal_sample_rate = sample_rate;
+        state.clicks = ClickBus::prepare(&mut soundfont, sample_rate)?;
         state.source = Some(Box::new(soundfont));
         state.sample_rate = sample_rate;
         state.limiter = MasterLimiter::new(sample_rate);
@@ -1482,6 +1576,8 @@ impl AudioState {
 
     fn clear(&mut self) {
         self.queue.clear();
+        self.clicks.transport = None;
+        self.clicks.enabled_at = 0;
         self.limiter.reset();
         self.auto_mix.reset();
         if let Some(source) = &mut self.source {
@@ -1662,6 +1758,8 @@ impl AudioState {
                 }
                 pos += chunk;
             }
+            self.clicks.mix(block_start - self.epoch_frame, self.sample_rate, gain,
+                &mut self.out_left, &mut self.out_right);
             if let [.., sf, _] = self.meters.as_ref() {
                 sf.publish(&self.out_left[..total_frames], &self.out_right[..total_frames]);
             }
@@ -1869,6 +1967,41 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use rustysynth::SoundFont;
+
+    #[test]
+    fn metronome_survives_empty_midi_queue_and_tracks_audio_clock() {
+        let mut s = AudioState::new(48_000).unwrap();
+        s.clicks.grid = vec![(0., 0), (1., 1), (1.5, 2), (2., 0)];
+        s.clicks.transport = Some((1., 2., 2.));
+        s.clicks.enabled = true;
+        s.clicks.volume = 1.;
+        for (sample, target) in s.clicks.samples.iter().zip([0.60, 0.45, 0.30]) {
+            let peak = sample.iter().map(|v| v.abs()).fold(0f32, f32::max);
+            assert!((peak - target).abs() < 1e-5);
+        }
+        let mut out = vec![0f32; 30_000];
+        for block in out.chunks_mut(257) { s.fill(block, 1); }
+        let peak = |v: &[f32]| v.iter().map(|x| x.abs()).fold(0., f32::max);
+        // The output limiter delays all sources by its lookahead.
+        let delayed = &out[s.limiter.delay.len()..];
+        assert!((peak(&delayed[..6000]) - 0.45).abs() < 1e-4);
+        assert_eq!(peak(&delayed[6000..12000]), 0.);
+        assert!((peak(&delayed[12000..18000]) - 0.30).abs() < 1e-4);
+        assert_eq!(peak(&delayed[18000..]), 0.);
+        let mut left = vec![0.; 6000];
+        let mut right = left.clone();
+        s.clicks.volume = 0.5;
+        s.clicks.mix(0, 48_000, 1., &mut left, &mut right);
+        assert!((peak(&left) - peak(&s.clicks.samples[1]) * 0.5).abs() < 1e-6);
+        s.clicks.transport = Some((1., 2., 3.));
+        left.fill(0.);
+        right.fill(0.);
+        s.clicks.mix(24000, 48_000, 1., &mut left, &mut right);
+        assert!(peak(&left) > 0.001);
+        s.clear();
+        s.fill(&mut out, 1);
+        assert_eq!(peak(&out), 0.);
+    }
 
     #[test]
     fn embedded_soundfont_loads_and_has_guitar_presets() {

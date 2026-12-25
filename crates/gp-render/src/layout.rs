@@ -45,6 +45,10 @@ pub struct RenderOptions {
     /// Render only this system (index inside the whole score).
     pub only_system: Option<usize>,
     pub staff: StaffChoice,
+    /// Render the same string part as vertically aligned notation and TAB.
+    pub paired_tab: bool,
+    /// Force unpitched engraving for kits identified by the host.
+    pub drum_staff: bool,
     /// Tablature line spacing [观测: 2.25 mm = 8.504 px on in#1.svg].
     pub tab_spacing_mm: f64,
     /// Notation staff line spacing [观测: 1.5 mm from out/mbv/pdf_rows.json].
@@ -117,6 +121,8 @@ impl Default for RenderOptions {
             page: 0,
             only_system: None,
             staff: StaffChoice::Auto,
+            paired_tab: false,
+            drum_staff: false,
             tab_spacing_mm: 2.25,
             notation_spacing_mm: 1.5,
             system_gap_mm: 18.254,
@@ -348,7 +354,14 @@ pub fn render_page(
     let track_model = model.tracks.get(opts.track);
     let tuning: &[i32] = track_model.map(|t| t.tuning.as_slice()).unwrap_or(&[]);
     let transposition = track_model.map(|t| t.transposition).unwrap_or(0);
-    let is_drum = track_model.map(|t| t.percussion).unwrap_or(false);
+    // TAB-only imports can retain the preceding piano hand's clef on
+    // otherwise hidden guitar staves. Keep one clef throughout a string part.
+    let string_clef = track_model.and_then(|track| {
+        if track.instrument_type.contains("guitar") { Some("G2") }
+        else if track.instrument_type.ends_with("bass") { Some("F4") }
+        else { None }
+    });
+    let is_drum = opts.drum_staff || track_model.map(|t| t.percussion).unwrap_or(false);
 
     // 1. systems. For TAB, exactly as the file stores them (for the selected
     // track: a multi-track score carries one layout per track). For standard
@@ -463,16 +476,18 @@ pub fn render_page(
             // 4.041 mm fallback was measured for a compact single-line TAB
             // head and makes notation glyphs collide. Widen only the header
             // (never the glyph size) for notation; TAB keeps its geometry.
-            if !staff.tab && hdr.system_start {
+            if (!staff.tab || opts.paired_tab) && hdr.system_start {
+                let space = opts.notation_spacing_mm;
                 let voice = model.bar_of(mb, slot).and_then(|b| b.voices.get(opts.voice));
                 let master = model.master_bars.get(mb);
                 let time = master.and_then(|m| m.time.as_deref());
-                let key = master.map(|m| m.accidentals).unwrap_or(0);
+                let key = if is_drum { 0 } else { master.map(|m| m.accidentals).unwrap_or(0) };
                 let clef = model
                     .bar_of(mb, slot)
                     .and_then(|b| b.clef.clone())
                     .or_else(|| hdr.clef.clone())
                     .unwrap_or_else(|| "G2".to_string());
+                let clef = string_clef.map(str::to_owned).unwrap_or(clef);
                 let metrics = voice
                     .map(|v| notation_bar_metrics(v, time, &clef, tuning, transposition, is_drum, key, space, opts))
                     .unwrap_or_default();
@@ -642,7 +657,8 @@ pub fn render_page(
                     .and_then(|b| b.clef.clone())
                     .or_else(|| hdr.clef.clone())
                     .unwrap_or_else(|| "G2".to_string());
-                let (clef_code, clef_line) = clef_details(&first_clef);
+                let first_clef = string_clef.map(str::to_owned).unwrap_or(first_clef);
+                let (clef_code, clef_line) = if is_drum { (GlyphCode::PercussionClef, 4.) } else { clef_details(&first_clef) };
                 let clef_x = bar_left + NOTATION_CLEF_PAD * space;
                 let clef_y = bottom_y - clef_line * space / 2.0;
                 let clef_adv = glyphs::glyph(clef_code).advance;
@@ -656,7 +672,7 @@ pub fn render_page(
                     data: vec![("system", s.to_string())],
                 });
                 let mut cursor = clef_x + (clef_adv + NOTATION_CLEF_GAP) * space;
-                if mb.accidentals != 0 {
+                if !is_drum && mb.accidentals != 0 {
                     let key_code = if mb.accidentals > 0 { GlyphCode::Sharp } else { GlyphCode::Flat };
                     let key_adv = glyphs::glyph(key_code).advance;
                     let key_step = key_adv * 0.95 * space;
@@ -776,6 +792,7 @@ pub fn render_page(
                         .clone()
                         .or_else(|| hdrs.get(k).and_then(|h| h.clef.clone()))
                         .unwrap_or_else(|| "G2".to_string());
+                    let bar_clef = string_clef.map(str::to_owned).unwrap_or(bar_clef);
                     let key_alters = model.master_bars.get(mb).map(|m| m.accidentals).unwrap_or(0);
                     // Chromatic spelling/accidental state is scoped to this bar.
                     let mut accidental_state: std::collections::HashMap<(i32, i32), i32> =
@@ -799,7 +816,8 @@ pub fn render_page(
                     // at least fits its glyphs (accidentals, flags, dots, rests),
                     // with any surplus spread by duration. The old fixed share
                     // law could allot a 32nd note or rest only 0.6 staff spaces.
-                    if !staff.tab {
+                    if !staff.tab || opts.paired_tab {
+                        let space = opts.notation_spacing_mm;
                         let time_ctx = model.master_bars.get(mb).and_then(|m| m.time.as_deref());
                         let metrics = notation_bar_metrics(
                             voice, time_ctx, &bar_clef, tuning, transposition, is_drum,
@@ -825,7 +843,7 @@ pub fn render_page(
                     for (bi, beat) in voice.iter().enumerate() {
                         // TAB finds its slot on the exact onset grid. Notation
                         // indexes the engraved widths computed above directly.
-                        let slot = if !staff.tab {
+                        let slot = if !staff.tab || opts.paired_tab {
                             beat_x.get(bi).copied().map(|p| (p, p + widths.get(bi).copied().unwrap_or(0.0)))
                         } else {
                             slots
@@ -857,7 +875,7 @@ pub fn render_page(
                             beat: bi,
                             x_mm: x,
                             x_end_mm: x_end,
-                            centered: staff.tab,
+                            centered: staff.tab || opts.paired_tab,
                             onset,
                             duration: beat.duration,
                             rest: beat.rest || beat.notes.is_empty(),
@@ -1036,7 +1054,11 @@ pub fn render_grand_page(
     style: &PageStyle,
     opts: &RenderOptions,
 ) -> Result<Page> {
-    let slots = staff_slots_of_track(layout, opts.track);
+    let mut slots = staff_slots_of_track(layout, opts.track);
+    if opts.paired_tab {
+        let slot = slots[0];
+        slots = vec![slot, slot];
+    }
     if slots.len() <= 1 || opts.staff == StaffChoice::Tab { return render_page(layout, model, style, opts); }
     anyhow::ensure!(opts.system_slices.is_some(), "grand-staff rendering needs caller-owned system slices");
     anyhow::ensure!(opts.only_system.is_some(), "grand-staff rendering lays out one requested system row at a time");
@@ -1061,7 +1083,10 @@ pub fn render_grand_page(
     }
     // First pass calibrates each hand's notation header independently.
     let mut parts: Vec<Page> = Vec::with_capacity(slots.len());
-    for &slot in &slots {
+    for (k, &slot) in slots.iter().enumerate() {
+        if opts.paired_tab {
+            part_opts.staff = if k == 0 { StaffChoice::Notation } else { StaffChoice::Tab };
+        }
         part_opts.staff_slot = Some(slot);
         part_opts.notation_header_floor_mm = None;
         parts.push(render_page(layout, model, &part_style, &part_opts)?);
@@ -1076,7 +1101,7 @@ pub fn render_grand_page(
             floor = floor.max(first.header_mm - extra);
         }
     }
-    if floor > 0.0 {
+    if floor > 0.0 && !opts.paired_tab {
         part_opts.notation_header_floor_mm = Some(floor);
         for (k, &slot) in slots.iter().enumerate() {
             part_opts.staff_slot = Some(slot);
@@ -1222,6 +1247,17 @@ fn technique_label(n: &NoteModel) -> Option<&'static str> {
     }
 }
 
+// Render detached notes as real ink, independent of font punctuation metrics.
+fn staccato_dot(items: &mut Vec<Item>, cx: f64, cy: f64, space: f64,
+                system: usize, mb: usize, beat: usize, string: i32) {
+    let radius = 0.19 * space;
+    items.push(Item::Ellipse {
+        cx, cy, rx: radius, ry: radius, filled: true, class: "staccato-dot",
+        data: vec![("system", system.to_string()), ("mb", mb.to_string()),
+                   ("beat", beat.to_string()), ("string", string.to_string())],
+    });
+}
+
 /// Overhead text combines the main technique with engraving accents. GPIF's
 /// `<Accent>` uses a dot for staccato, wedge for staccatissimo, >/^ accents and
 /// a tenuto dash; these plain-text equivalents avoid missing music-font glyphs.
@@ -1232,7 +1268,6 @@ fn overhead_label(n: &NoteModel) -> Option<String> {
     if !accent.is_empty() {
         let mut mark = String::new();
         if accent.is_staccatissimo() { mark.push_str("''"); }
-        else if accent.is_staccato() { mark.push('.'); }
         if accent.is_strong() { mark.push('^'); }
         else if accent.is_accent() { mark.push('>'); }
         if accent.is_tenuto() { mark.push('-'); }
@@ -1777,6 +1812,9 @@ fn draw_beat(
     // Written value (tuplet scaling removed): glyph, stem and flag choices
     // follow what the composer wrote, not the shortened performed length.
     let nominal = beat.nominal_quarters();
+    let x = if opts.paired_tab && (!staff.tab || beat.rest || beat.notes.is_empty()) {
+        (x + x_end) * 0.5
+    } else { x };
     let slot_end = x_end;
     let baseline_shift = if staff.tab { opts.tab_baseline_mm } else { 0.0 };
 
@@ -1881,6 +1919,10 @@ fn draw_beat(
             class: "slash-notehead",
             data: data.clone(),
         });
+        // Each rhythmic slash is one visible head, even for a full chord.
+        if beat.notes.iter().any(|n| n.accent.is_staccato()) {
+            staccato_dot(items, slash_x, line_ys[0] - 0.85 * space, space, system, mb, beat_index, -1);
+        }
         // Playback/pitch tracking still sees every real note behind the slash.
         for n in &beat.notes {
             anchors.push(NoteAnchor {
@@ -1963,7 +2005,7 @@ fn draw_beat(
             let Some(y) = line_ys.get(line).copied() else {
                 continue;
             };
-            let (text_x, _, _) = tab_block
+            let (text_x, block_width, _) = tab_block
                 .unwrap_or((x, fret_width(n, space), line_ys.last().copied().unwrap_or(y)));
             items.push(Item::Text {
                 x: text_x,
@@ -1980,6 +2022,15 @@ fn draw_beat(
                 ],
             });
             let top_line = line_ys.first().copied().unwrap_or(y);
+            if n.accent.is_staccato() {
+                // A shared overhead position would collapse every chord dot into one.
+                let (cx, cy) = if beat.notes.len() > 1 {
+                    (text_x - block_width * 0.5 - 0.29 * space, y - 0.39 * space)
+                } else {
+                    (text_x, top_line - 0.85 * space)
+                };
+                staccato_dot(items, cx, cy, space, system, mb, beat_index, n.string);
+            }
             if let Some(mark) = overhead_label(n) {
                 let arc_base = y + baseline_shift - space * 1.34;
                 let label_y = tab_technique_lane(top_line, arc_base, tab_slur_bulge(space), space);
@@ -2087,8 +2138,8 @@ fn draw_beat(
                 system,
                 beat: beat_index,
                 // The oracle matches GP8 glyphs by the beat slot, not by the
-                // centred display position, so the anchor stays on the slot.
-                x_mm: x,
+                // centred display position. Paired staves share the actual centre.
+                x_mm: if opts.paired_tab { text_x } else { x },
                 y_mm: y,
                 string: n.string,
                 fret: n.fret,
@@ -2116,11 +2167,7 @@ fn draw_beat(
             let bottom_y = line_ys[line_ys.len() - 1];
             let y = bottom_y - index * space / 2.0;
             let natural_harmonic = !dead && n.harmonic.is_some_and(|h| h.kind == HarmonicType::Natural);
-            let head = if dead {
-                GlyphCode::NoteX
-            } else {
-                glyphs::notehead_for_quarters(nominal, beat.dots)
-            };
+            let head = note_head(n, drum, glyphs::notehead_for_quarters(nominal, beat.dots));
             let head_adv = glyphs::glyph(head).advance;
 
             // Ledger lines: every line outside the five-line staff that the
@@ -2237,6 +2284,15 @@ fn draw_beat(
                 });
             }
 
+            if n.accent.is_staccato() {
+                let (cx, cy) = if beat.notes.len() > 1 {
+                    (x + (0.5 * head_adv + 0.36) * space, y + 0.26 * space)
+                } else {
+                    let sign = if notation_dir == Some(stems::StemDirection::Up) { 1. } else { -1. };
+                    (x, y + sign * space * if on_line { 1.5 } else { 1. })
+                };
+                staccato_dot(items, cx, cy, space, system, mb, beat_index, n.string);
+            }
             if let Some(mark) = overhead_label(n) {
                 items.push(Item::Text {
                     x: x + space * 0.86,
@@ -2326,11 +2382,7 @@ fn draw_beat(
             let y = bottom_y - sp.staff_index * space / 2.0;
             min_y = min_y.min(y);
             max_y = max_y.max(y);
-            let head = if n.dead {
-                GlyphCode::NoteX
-            } else {
-                glyphs::notehead_for_quarters(nominal, beat.dots)
-            };
+            let head = note_head(n, drum, glyphs::notehead_for_quarters(nominal, beat.dots));
             max_half = max_half.max(glyphs::glyph(head).advance * 0.5);
         }
         if min_y.is_finite() {
@@ -3013,6 +3065,9 @@ fn notation_spelling(
     key_alters: i64,
     drum: bool,
 ) -> NoteSpelling {
+    if drum {
+        return NoteSpelling { staff_index: drum_position(n).0, step: -1, octave: 0, alter: 0 };
+    }
     let base = clef_bottom_diatonic(clef);
     if dead {
         return NoteSpelling { staff_index: 4.0, step: -1, octave: 0, alter: 0 };
@@ -3043,8 +3098,39 @@ fn notation_spelling(
     }
     // No pitch (e.g. a percussion slot without Element): keep it on the middle
     // line, never pretend it is an open string.
-    let _ = drum;
     NoteSpelling { staff_index: 4.0, step: -1, octave: 0, alter: 0 }
+}
+
+// GP percussion fallback conventions (alphaTab PercussionMapper):
+// https://github.com/CoderLine/alphaTab/blob/develop/packages/alphatab/src/model/PercussionMapper.ts
+// GPIF StaffLine is measured down from the top. Layout measures up from the bottom.
+fn drum_position(n: &NoteModel) -> (f64, Option<GlyphCode>) {
+    use GlyphCode::*;
+    let key = n.midi.or_else(|| crate::model::drum_note(n.element, n.variation))
+        .or_else(|| n.tone.zip(n.octave).map(|(tone, oct)| 12 * (oct + 1) + tone))
+        .or(n.fret);
+    let (line, head) = match key.unwrap_or(-1) {
+        35 => (8, None), 36 => (7, None),
+        37 => (3, Some(NoteX)), 38 | 40 => (3, None), 91 => (3, Some(DiamondWhite)),
+        41 | 43 => (6, None), 45 => (5, None), 47 => (4, None), 48 => (2, None), 50 => (1, None),
+        44 => (9, Some(NoteX)), 42 => (-1, Some(NoteX)),
+        46 => (-1, Some(CircleX)), 92 => (-1, Some(CircleSlash)),
+        51 | 59 | 93 | 94 => (0, Some(NoteX)), 53 => (0, Some(DiamondWhite)),
+        49 | 97 => (-2, Some(HeavyX)), 57 | 98 => (-1, Some(HeavyX)),
+        52 | 96 => (-3, Some(HeavyXHat)), 55 | 95 => (-2, Some(NoteX)),
+        99 => (1, Some(TriangleUpBlack)), 100 => (1, Some(NoteX)),
+        56 => (0, Some(TriangleUpBlack)), 101 => (0, Some(NoteX)),
+        102 => (-1, Some(TriangleUpBlack)), 103 => (-1, Some(NoteX)),
+        _ => (4, None),
+    };
+    (8. - n.drum_mark.map_or(line, |mark| mark.line) as f64, head)
+}
+
+fn note_head(n: &NoteModel, drum: bool, base: GlyphCode) -> GlyphCode {
+    if n.dead { return GlyphCode::NoteX; }
+    if !drum { return base; }
+    let index = match base { GlyphCode::NoteWhole => 2, GlyphCode::NoteHalf => 1, _ => 0 };
+    n.drum_mark.and_then(|m| m.heads[index]).or_else(|| drum_position(n).1).unwrap_or(base)
 }
 
 fn spell_pitch_class(pc: i32, flats: bool) -> (i32, i32) {
@@ -3065,15 +3151,15 @@ fn chord_average_index(
     clef: &str,
     tuning: &[i32],
     transposition: i32,
-    dead: bool,
+    drum: bool,
 ) -> Option<f64> {
     let mut sum = 0.0;
     let mut count = 0usize;
     for n in &beat.notes {
-        if n.dead || dead {
+        if n.dead {
             continue;
         }
-        let sp = notation_spelling(n, clef, tuning, transposition, n.dead, 0, false);
+        let sp = notation_spelling(n, clef, tuning, transposition, n.dead, 0, drum);
         sum += sp.staff_index;
         count += 1;
     }
@@ -3093,7 +3179,7 @@ fn notation_stem_directions(
     tuning: &[i32],
     transposition: i32,
     clef: &str,
-    _drum: bool,
+    drum: bool,
     _key_alters: i64,
     _space: f64,
     opts: &RenderOptions,
@@ -3115,7 +3201,7 @@ fn notation_stem_directions(
         let mut sum = 0.0;
         let mut count = 0usize;
         for &k in indices {
-            if let Some(avg) = chord_average_index(&voice[k], clef, tuning, transposition, false) {
+            if let Some(avg) = chord_average_index(&voice[k], clef, tuning, transposition, drum) {
                 sum += avg;
                 count += 1;
             }
@@ -3201,7 +3287,7 @@ fn notation_beat_extents(
     let mut right = 0.0_f64;
     let mut max_half = 0.0_f64;
     for n in &beat.notes {
-        let head_adv = glyphs::glyph(if n.dead { GlyphCode::NoteX } else { base_head }).advance;
+        let head_adv = glyphs::glyph(note_head(n, drum, base_head)).advance;
         let half = head_adv * 0.5;
         max_half = max_half.max(half);
         let mut nl = half;
@@ -3486,6 +3572,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kit_uses_gp_staff_lines_and_articulation_specific_heads() {
+        use GlyphCode::*;
+        for (key, position, head) in [
+            (36, 1., NoteBlack), (38, 5., NoteBlack), (42, 9., NoteX),
+            (46, 9., CircleX), (92, 9., CircleSlash), (49, 10., HeavyX),
+            (53, 8., DiamondWhite), (52, 11., HeavyXHat), (44, -1., NoteX),
+        ] {
+            let n = NoteModel { midi: Some(key), ..Default::default() };
+            assert_eq!(drum_position(&n).0, position);
+            assert_eq!(note_head(&n, true, NoteBlack), head);
+        }
+        let mut n = NoteModel { element: Some(10), variation: Some(2), ..Default::default() };
+        assert_eq!(note_head(&n, true, NoteBlack), CircleX);
+        n.drum_mark = Some(crate::model::DrumMark { line: 2, heads: [Some(HeavyX), None, None] });
+        assert_eq!(drum_position(&n).0, 6.);
+        assert_eq!(note_head(&n, true, NoteBlack), HeavyX);
+    }
+
+    #[test]
     fn notation_spelling_resolves_written_pitch_and_dead_notes() {
         let tuning = [40, 45, 50, 55, 59, 64];
         let mut n = NoteModel::default();
@@ -3541,7 +3646,7 @@ mod tests {
         let mut expressive = NoteModel::default();
         expressive.vibrato = crate::model::Vibrato::Wide;
         expressive.accent = crate::model::AccentFlags(9);
-        assert_eq!(overhead_label(&expressive).as_deref(), Some("vib. .>"));
+        assert_eq!(overhead_label(&expressive).as_deref(), Some("vib. >"));
         expressive.vibrato = crate::model::Vibrato::None;
         expressive.trill = Some(73);
         expressive.accent = crate::model::AccentFlags(4 | 16);
@@ -3695,6 +3800,37 @@ mod tests {
             if matches!(code, GlyphCode::RestWhole | GlyphCode::RestHalf | GlyphCode::RestQuarter)
                 && data.iter().any(|(k, v)| *k == "mb" && v == "81")));
         assert!(!rests_inside_simile, "a simile bar must show its repeat mark, not a rest");
+    }
+
+    #[test]
+    fn staccato_dots_follow_each_marked_fret_and_rhythm_slash() {
+        let mut beat = BeatModel::default();
+        beat.notes = (1..=3).map(|string| NoteModel {
+            string, fret: Some(6), accent: crate::model::AccentFlags(1), ..Default::default()
+        }).collect();
+        let draw = |beat: &BeatModel| {
+            let mut items = Vec::new();
+            draw_beat(&mut items, &mut vec![], beat, 1, 0, 0, 10., 18., 0.,
+                &[10., 12., 14., 16., 18., 20.], 2., Side {tab:true, lines:6, space_mm:2.},
+                &RenderOptions::default(), 0, "G2", &[], 0, false, 0, None,
+                &mut Default::default(), &mut vec![], &mut vec![], &mut vec![], &mut vec![]);
+            items.into_iter().filter_map(|item| match item {
+                Item::Ellipse { class: "staccato-dot", cx, cy, rx, ry, filled, .. } => {
+                    assert!(filled && rx == ry && rx >= 0.35);
+                    Some((cx, cy))
+                }
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let dots = draw(&beat);
+        assert_eq!(dots.len(), 3);
+        assert!(dots.windows(2).all(|w| w[0].1 != w[1].1));
+        beat.notes[1].accent = Default::default();
+        assert_eq!(draw(&beat).len(), 2);
+        beat.slashed = true;
+        assert_eq!(draw(&beat).len(), 1);
+        for note in &mut beat.notes { note.accent = Default::default(); }
+        assert!(draw(&beat).is_empty());
     }
 
     #[test]

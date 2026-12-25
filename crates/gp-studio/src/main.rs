@@ -94,16 +94,6 @@ pub(crate) fn db_to_linear(db: f32) -> f32 {
     (10.0f32).powf(db / 20.0)
 }
 
-fn lower_bound(values: &[f64], t: f64) -> usize {
-    let mut lo = 0usize;
-    let mut hi = values.len();
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        if values[mid] < t - 1e-6 { lo = mid + 1; } else { hi = mid; }
-    }
-    lo
-}
-
 fn lower_note(notes: &[TrackNote], t: f64) -> usize {
     let mut lo = 0usize;
     let mut hi = notes.len();
@@ -267,7 +257,10 @@ fn schedule_vibrato_curve(batch: &mut Vec<audio::MidiBatchEvent>, ch: i32, vibra
     let mut t = 0.0;
     let mut emitted = 0usize;
     while t < span - dt * 0.25 && emitted < 4096 {
-        let percent = (semitones * 50.0 * (std::f64::consts::TAU * t / period).sin()) as f32;
+        // Let the attack settle, then ease finger pressure in and out.
+        let ramp = (t / (period * 0.85)).min((span - t) / (period * 0.24)).clamp(0., 1.);
+        let depth = ramp * ramp * (3. - 2. * ramp);
+        let percent = (depth * semitones * 50.0 * (std::f64::consts::TAU * t / period).sin()) as f32;
         push_pitch_bend(batch, ch, percent, start_at + t, lane);
         t += dt;
         emitted += 1;
@@ -301,6 +294,8 @@ fn assign_bend_channels(mix: &mut [MixTrack]) {
 
 #[derive(Clone)]
 struct MixTrack {
+    staff: StaffView,
+    default_staff: StaffView,
     name: String,
     notes: Vec<TrackNote>,
     program: u8,
@@ -317,8 +312,17 @@ struct MixTrack {
 }
 
 impl MixTrack {
+    fn display_staff(&self) -> StaffView {
+        match (self.default_staff, self.staff) {
+            (StaffView::Tab, s @ (StaffView::Tab | StaffView::Notation | StaffView::Dual)) => s,
+            (default, _) => default,
+        }
+    }
+
     fn from_audio(audio: &TrackAudio, old: Option<&MixTrack>) -> Self {
         let mut track = Self {
+            staff: old.map_or(StaffView::Auto, |t| t.staff),
+            default_staff: StaffView::instrument("", audio.program, audio.drum, ""),
             name: String::new(),
             notes: audio.notes.clone(),
             program: audio.program,
@@ -350,6 +354,7 @@ impl MixTrack {
 }
 
 struct PreparedTrack {
+    height_mm: f64,
     bars: Vec<Vec<(usize, egui::Rect)>>,
     /// One slot per engraved row; `None` until that row's pixels have been
     /// uploaded (`poll_render` budgets uploads per frame, and the paint
@@ -378,7 +383,6 @@ struct PreparedView {
     key: view::ViewKey,
     paper_width_pt: f32,
     total_width_mm: f64,
-    height_mm: f64,
     rows_count: usize,
     tracks: Vec<Option<PreparedTrack>>,
     errors: Vec<Option<String>>,
@@ -427,7 +431,6 @@ struct GpStudio {
     mix: Vec<MixTrack>,
     track: usize,
     voice: usize,
-    staff: StaffView,
     playing: bool,
     pos: f64,
     speed: f32,
@@ -457,8 +460,6 @@ struct GpStudio {
     /// in `strum_ordinal_for`. Recomputed only when a cursor is reset.
     strum_ordinals: Vec<usize>,
     strum_ordinal_for: Vec<usize>,
-    next_click: usize,
-    clicks: Vec<(f64, u8)>,
     clicks_subdiv: u32,
     last_tick: Instant,
     audio: audio::AudioEngine,
@@ -503,7 +504,7 @@ struct GpStudio {
     /// frame was the largest steady-state UI-thread cost. The key carries
     /// the score's layout `Arc` pointer plus the exact input bits, so a new
     /// score or any visible parameter change is always a miss.
-    plan_cache: Option<((usize, usize, usize, Option<usize>, u32, u32, u32), view::LayoutPlan)>,
+    plan_cache: Option<((usize, usize, Vec<StaffView>, Option<usize>, u32, u32, u32), view::LayoutPlan)>,
     requested_layout: Option<view::ViewKey>,
     layout_changed_at: Option<Instant>,
     /// (layout revision, track) whose geometry currently drives the playhead.
@@ -533,7 +534,6 @@ impl GpStudio {
             mix: Vec::new(),
             track: 0,
             voice: 0,
-            staff: StaffView::Auto,
             playing: false,
             pos: 0.0,
             speed: 1.0,
@@ -558,8 +558,6 @@ impl GpStudio {
             next_note: Vec::new(),
             strum_ordinals: Vec::new(),
             strum_ordinal_for: Vec::new(),
-            next_click: 0,
-            clicks: Vec::new(),
             clicks_subdiv: 1,
             last_tick: Instant::now(),
             audio,
@@ -660,7 +658,6 @@ impl GpStudio {
                 Ok(doc) => {
                     self.track = 0;
                     self.voice = 0;
-                    self.staff = StaffView::Auto;
                     self.zoom = 1.0;
                     self.settings_open = false;
                     self.install_doc(ctx, doc);
@@ -686,6 +683,8 @@ impl GpStudio {
         self.mix = doc.tracks_audio.iter().enumerate().map(|(i, a)| {
             let mut m = MixTrack::from_audio(a, None);
             m.name = names.get(i).cloned().unwrap_or_else(|| format!("轨道 {}", i + 1));
+            let kind = doc.score_model.tracks.get(i).map_or("", |t| t.instrument_type.as_str());
+            m.default_staff = StaffView::instrument(&m.name, a.program, a.drum, kind);
             m
         }).collect();
         if let Some(first) = self.mix.first_mut() { first.visible = true; }
@@ -700,7 +699,6 @@ impl GpStudio {
         self.next_note = vec![0; self.mix.len()];
         self.strum_ordinals = vec![0; self.mix.len()];
         self.strum_ordinal_for = vec![0; self.mix.len()];
-        self.next_click = 0;
         self.last_tick = Instant::now();
         self.follow_key = None;
         // A new document invalidates every pending/old texture revision.
@@ -734,6 +732,7 @@ impl GpStudio {
                         ts.instrument.clone()
                     };
                 }
+                track.staff = ts.staff;
                 track.mute = ts.mute;
                 track.solo = ts.solo;
                 if ts.volume.is_finite() { track.volume = ts.volume.clamp(0.0, 1.0); }
@@ -744,7 +743,6 @@ impl GpStudio {
             self.track = saved.active_track.unwrap_or(0).min(self.mix.len() - 1);
         } else { self.track = 0; }
         self.voice = saved.voice.unwrap_or(0).min(1);
-        self.staff = StaffView::from_index(saved.staff.unwrap_or(0));
         if let Some(z) = saved.zoom { if z.is_finite() { self.zoom = z.clamp(view::ZOOM_MIN, view::ZOOM_MAX); } }
         // Multi-track display is deliberately session-only and OFF by default.
         // Opening a score always starts in single-track mode: only the active
@@ -782,21 +780,13 @@ impl GpStudio {
     }
 
     fn rebuild_clicks(&mut self) {
-        let Some(doc) = &self.current else { self.clicks.clear(); return; };
-        self.clicks = doc.timeline.clicks(self.subdiv).into_iter().map(|(t, kind)| {
-            let k = match kind { "accent" => 0, "beat" => 1, _ => 2 };
-            (t, k)
-        }).collect();
+        let grid = self.current.as_ref().map(|doc| doc.timeline.clicks(self.subdiv)).unwrap_or_default();
+        self.audio.set_click_grid(grid);
         self.clicks_subdiv = self.subdiv;
     }
 
     fn total(&self) -> f64 {
         self.current.as_ref().map(|d| d.timeline.total_sec).unwrap_or(0.0)
-    }
-
-    fn lower_click(&self, t: f64) -> usize {
-        let v: Vec<f64> = self.clicks.iter().map(|(t, _)| *t).collect();
-        lower_bound(&v, t)
     }
 
     fn reset_note_cursors(&mut self) {
@@ -814,7 +804,9 @@ impl GpStudio {
     fn restart_audio_epoch(&mut self) {
         self.epoch_pos = self.pos;
         self.epoch_speed = self.speed.max(0.1) as f64;
-        self.audio.clear();
+        let end = self.loop_segment(self.pos).map_or(self.total(), |i| self.loop_segments[i].1);
+        self.audio.restart_transport(self.playing.then_some((self.pos, self.epoch_speed, end)),
+            self.metro, self.prefs.app.metro_volume);
     }
 
     /// Push the current track programs, volumes and pans into the MIDI engine.
@@ -837,7 +829,7 @@ impl GpStudio {
                 lane,
             });
         };
-        // Percussion channel: shared by drum tracks and the metronome.
+        // Percussion channel for drum tracks. Clicks use a separate sample bus.
         push(&mut batch, 9, 0xC0, 0, 0, audio::LANE_NONE);
         push(&mut batch, 9, 0xB0, 7, 127, audio::LANE_NONE);
         push(&mut batch, 9, 0xB0, 10, 64, audio::LANE_NONE);
@@ -892,7 +884,6 @@ impl GpStudio {
         self.restart_audio_epoch();
         self.apply_mix();
         self.reset_note_cursors();
-        self.next_click = self.lower_click(self.pos);
         self.last_tick = Instant::now();
     }
 
@@ -904,11 +895,8 @@ impl GpStudio {
         }
         self.playing = true;
         // Pausing clears everything that was queued inside the look-ahead
-        // horizon. Rebuild both cursors from the frozen song position so those
-        // notes (and any click) are scheduled again on resume instead of being
-        // silently skipped forever.
+        // horizon. Rebuild the note cursors from the frozen position.
         self.reset_note_cursors();
-        self.next_click = self.lower_click(self.pos);
         // New epoch: the playhead resumes from exactly where it stopped and the
         // synth gets its channel state back (clear() resets it).
         self.restart_audio_epoch();
@@ -929,6 +917,7 @@ impl GpStudio {
         self.loop_on = false;
         self.loop_bars = None;
         self.loop_segments.clear();
+        self.audio.set_click_end(self.total());
         self.drag_bars = None;
     }
 
@@ -971,7 +960,6 @@ impl GpStudio {
         }
         self.pos = t.clamp(0.0, self.total());
         self.reset_note_cursors();
-        self.next_click = self.lower_click(self.pos);
         self.follow_key = None;
         self.last_tick = Instant::now();
         self.restart_audio_epoch();
@@ -980,7 +968,6 @@ impl GpStudio {
 
     fn reset_scheduling(&mut self) {
         self.reset_note_cursors();
-        self.next_click = self.lower_click(self.pos);
         self.last_tick = Instant::now();
         self.restart_audio_epoch();
         self.apply_mix();
@@ -1045,7 +1032,6 @@ impl GpStudio {
             if self.loop_on {
                 self.pos = 0.0;
                 for n in &mut self.next_note { *n = 0; }
-                self.next_click = 0;
                 self.restart_audio_epoch();
                 self.apply_mix();
             } else {
@@ -1211,7 +1197,7 @@ impl GpStudio {
                             let key = if i % 2 == 0 { pitch.midi } else { trill.alternate as i32 };
                             // After the initial pick the upper neighbour is a
                             // hammer-on and the return is a pull-off.
-                            let art = if i == 0 { pitch.guitar } else { pitch.guitar.with_legato(true) };
+                            let art = if i == 0 { pitch.guitar } else { pitch.guitar.with_legato(true).with_contact(false, 0.) };
                             self.next_note_seq = self.next_note_seq.wrapping_add(1).max(1);
                             let note_id = art.tag(self.next_note_seq);
                             let stroke_vel = if i == 0 { velocity } else { ((velocity as f32) * 0.80).round().clamp(1.0, 127.0) as i32 };
@@ -1247,23 +1233,6 @@ impl GpStudio {
                     }
                 }
             }
-        }
-        if self.metro {
-            while self.next_click < self.clicks.len() && self.clicks[self.next_click].0 < horizon {
-                let (t, kind) = self.clicks[self.next_click];
-                self.next_click += 1;
-                let at = ((t - epoch_pos) / speed).max(0.0);
-                // GM percussion: hi wood block for accents, low wood block for
-                // beats and a side stick for subdivisions.
-                let note = match kind { 0 => 76, 1 => 77, _ => 37 };
-                let velocity = match kind { 0 => 118, 1 => 94, _ => 58 };
-                self.next_note_seq = self.next_note_seq.wrapping_add(1).max(1);
-                let click_id = self.next_note_seq;
-                push(&mut batch, click_id, 9, 0x90, note, velocity, at, audio::LANE_NONE);
-                push(&mut batch, click_id, 9, 0x80, note, 0, at + 0.06, audio::LANE_NONE);
-            }
-        } else {
-            while self.next_click < self.clicks.len() && self.clicks[self.next_click].0 < horizon { self.next_click += 1; }
         }
         // One lock, one sort per UI frame instead of two locks per pitch. This
         // keeps the cpal callback from waiting behind a storm of small batches
@@ -1317,7 +1286,6 @@ impl GpStudio {
             track_count: self.mix.len(),
             priority: vec![self.track],
             voice: self.voice,
-            staff: self.staff.choice(),
             slices: plan.slices.clone(),
             weights: plan.weights.clone(),
             width_px: live_width_px,
@@ -1383,6 +1351,7 @@ impl GpStudio {
                 if atlas.iter().any(|t| t.is_none()) || atlas_rows.iter().any(|r| r.is_none()) { continue; }
                 let staff_spans = crate::ui_shell::staff_spans_by_row(&rendered.timeline, rows_count);
                 let track_view = PreparedTrack {
+                    height_mm,
                     bars: rendered.rows.iter_mut().map(|r| std::mem::take(&mut r.bars)).collect(),
                     textures: (0..rows_count).map(|_| None).collect(),
                     atlas, atlas_rows,
@@ -1392,7 +1361,7 @@ impl GpStudio {
                 let mut tracks: Vec<Option<PreparedTrack>> = (0..self.mix.len()).map(|_| None).collect();
                 tracks[track] = Some(track_view);
                 let revision = PreparedView {
-                    id, is_live: true, key, paper_width_pt, total_width_mm, height_mm, rows_count,
+                    id, is_live: true, key, paper_width_pt, total_width_mm, rows_count,
                     tracks, errors: vec![None; self.mix.len()], pending_rows: std::collections::VecDeque::new(),
                 };
                 if let Some(old) = self.prepared.replace(revision) { retire_view_textures(old, &mut self.retired_textures); }
@@ -1419,6 +1388,7 @@ impl GpStudio {
                     let staff_spans = crate::ui_shell::staff_spans_by_row(&rendered.timeline, target.rows_count);
                     let n = rendered.rows.len();
                     target.tracks[track] = Some(PreparedTrack {
+                        height_mm,
                         bars: rendered.rows.iter_mut().map(|r| std::mem::take(&mut r.bars)).collect(),
                         textures: (0..n).map(|_| None).collect(),
                         atlas: Vec::new(),
@@ -1597,6 +1567,7 @@ impl GpStudio {
         let mut tracks = std::collections::BTreeMap::new();
         for (i, t) in self.mix.iter().enumerate() {
             tracks.insert(i, preferences::TrackSettings {
+                staff: t.staff,
                 program: t.program,
                 instrument: t.instrument.clone(),
                 mute: t.mute,
@@ -1609,7 +1580,6 @@ impl GpStudio {
             tracks,
             active_track: Some(self.track),
             zoom: Some(self.zoom),
-            staff: Some(view::staff_index(self.staff) as usize),
             voice: Some(self.voice),
         };
         if self.prefs.scores.get(&key) != Some(&snapshot) {
@@ -1746,6 +1716,8 @@ mod bend_tests {
         assert!(slight.len() > 40, "smooth 5.3 Hz vibrato stream");
         assert!(slight.windows(2).all(|w| w[0].at_secs <= w[1].at_secs));
         assert!((slight[0].at_secs - 1.0).abs() < 1e-9 && (raw(&slight[0]) - 8192).abs() < 20);
+        let first_cycle_peak = slight.iter().take(10).map(|e| semitones(e).abs()).fold(0.0f32, f32::max);
+        assert!(first_cycle_peak < 0.15, "vibrato should ease in after the attack");
         let peak = slight.iter().map(|e| semitones(e).abs()).fold(0.0f32, f32::max);
         assert!((peak - 0.5).abs() < 0.02, "slight vibrato is about +/-0.5 semitone, got {peak}");
         let mut wide = Vec::new();
@@ -1760,6 +1732,7 @@ mod bend_tests {
     fn bent_track_gets_a_dedicated_channel_away_from_other_tracks() {
         let bend = gp_render::model::BendData { origin: 0.0, middle: 100.0, dest: 100.0, origin_offset: 0.0, middle_offset1: 25.0, middle_offset2: 25.0, dest_offset: 100.0 };
         let make = |name: &str, bend: Option<gp_render::model::BendData>, drum: bool| MixTrack {
+            staff: StaffView::Auto, default_staff: StaffView::Tab,
             name: name.to_string(),
             notes: vec![TrackNote { start: 0.0, dur: 0.5, pitches: vec![score::TrackPitch { guitar: Default::default(), midi: 60, velocity: 1.0, bend, beat_sec: 0.5, dead: false, vibrato: Default::default(), trill: None, tremolo: None, arpeggio: None, pick_stroke: None }] }],
             program: 30, drum, instrument: "Guitar".into(), mute: false, solo: false, volume: 0.8, pan: 0.5, visible: false, bend_channel: None,
@@ -1889,6 +1862,7 @@ mod bend_tests {
             library: Vec::new(),
             current: Some(doc),
             mix: vec![MixTrack {
+                staff: StaffView::Auto, default_staff: StaffView::Tab,
                 name: "Lead".into(),
                 notes,
                 program: 30,
@@ -1903,7 +1877,6 @@ mod bend_tests {
             }],
             track: 0,
             voice: 0,
-            staff: StaffView::Auto,
             playing: true,
             pos: 0.0,
             speed: 1.0,
@@ -1926,8 +1899,6 @@ mod bend_tests {
             next_note: vec![0],
             strum_ordinals: vec![0],
             strum_ordinal_for: vec![0],
-            next_click: 0,
-            clicks: Vec::new(),
             clicks_subdiv: 1,
             last_tick: Instant::now(),
             audio: audio::AudioEngine::new(),
@@ -1959,6 +1930,47 @@ mod bend_tests {
             uploads_this_frame: 0,
             retired_textures: std::collections::VecDeque::new(),
         }
+    }
+
+    #[test]
+    fn metro_context_menu_changes_volume_without_toggling_playback() {
+        let mut app = scheduling_fixture();
+        app.playing = false;
+        let ctx = egui::Context::default();
+        ui_theme::setup_look(&ctx);
+        let frame = |app: &mut GpStudio, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100., 650.))),
+                events, ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.shell_ui(ui));
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let label = |app: &mut GpStudio, name: &str| {
+            for _ in 0..4 { frame(app, vec![]); }
+            frame(app, vec![]).iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == name => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let click = |app: &mut GpStudio, pos, button| {
+            for pressed in [true, false] {
+                frame(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button, pressed, modifiers: Default::default(),
+                }]);
+            }
+        };
+        let button = label(&mut app, "节拍器 · 关");
+        click(&mut app, button, egui::PointerButton::Primary);
+        assert!(app.metro);
+        let button = label(&mut app, "节拍器 · 开");
+        click(&mut app, button, egui::PointerButton::Secondary);
+        let start = label(&mut app, "节拍器音量");
+        let end = label(&mut app, "75%");
+        click(&mut app, start.lerp(end, 0.5), egui::PointerButton::Primary);
+        assert!((0.3..0.7).contains(&app.prefs.app.metro_volume));
+        assert!(app.metro && !app.playing);
     }
 
     #[test]
@@ -2167,6 +2179,11 @@ mod bend_tests {
             assert_eq!(app.audio.uses_geoff(0), geoff);
             assert_eq!(app.prefs.score_pedals[&key][&0].geoff, geoff);
         }
+        click(&mut app, "TAB");
+        click(&mut app, "五线谱 + TAB");
+        assert_eq!(app.mix[0].display_staff(), StaffView::Dual);
+        app.remember_preferences();
+        assert_eq!(app.prefs.scores[&key].tracks[&0].staff, StaffView::Dual);
         click(&mut app, "···");
         assert_eq!(app.shell.track_popup, None);
     }

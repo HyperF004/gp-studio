@@ -36,10 +36,7 @@ const TAB_LINES: usize = 6;
 const STRIP_BOTTOM_MM: f64 = 10.6;
 /// Top line to bottom line plus the annotation lane above and rhythm lane below.
 pub const STRIP_HEIGHT_MM: f64 = STRIP_TOP_MM + TAB_SPACE_MM * (TAB_LINES as f64 - 1.0) + STRIP_BOTTOM_MM;
-/// Five-line notation reserves room for a piano grand staff (treble + bass).
-/// One-staff instruments simply leave the lower lane white, so every row in a
-/// notation view has one common height for overlays and multi-track stacking.
-pub const GRAND_NOTATION_HEIGHT_MM: f64 = STRIP_HEIGHT_MM + gp_render::GRAND_STAFF_SHIFT_MM;
+
 
 /// Natural millimetres of content per sqrt-of-duration weight. Dense bars get
 /// more room, empty bars compact, and changing the zoom changes line breaks.
@@ -71,7 +68,7 @@ pub fn zoom_preview_scale(rendered_zoom_milli: i32, target_zoom_milli: i32) -> f
 pub struct ViewKey {
     pub width_px: u32,
     pub zoom_milli: i32,
-    pub staff: u8,
+    pub staves: Vec<StaffView>,
     pub voice: usize,
     /// `Some(track)` reflows the single-track view around that part's rhythm;
     /// `None` is the shared, dense-aligned multi-track layout.
@@ -90,10 +87,6 @@ pub struct LayoutPlan {
     pub slices: Vec<(usize, usize)>,
     /// Shared sqrt-of-duration weights used to justify every staff alike.
     pub weights: Vec<f64>,
-}
-
-pub fn staff_index(staff: StaffView) -> u8 {
-    match staff { StaffView::Auto => 0, StaffView::Tab => 1, StaffView::Notation => 2 }
 }
 
 fn time_quarters(time: Option<&str>) -> f64 {
@@ -144,7 +137,7 @@ pub fn plan_layout(
     score: &gp_layout::Score,
     model: &ScoreModel,
     voice: usize,
-    staff: StaffView,
+    staves: &[StaffView],
     raw_paper_width_pt: f32,
     zoom: f32,
     dpr: f32,
@@ -185,11 +178,11 @@ pub fn plan_layout(
     }
     if count > 0 { slices.push((start, count)); }
     LayoutPlan {
-        key: ViewKey { width_px, zoom_milli, staff: staff_index(staff), voice, focus },
+        key: ViewKey { width_px, zoom_milli, staves: staves.to_vec(), voice, focus },
         paper_width_pt,
         width_px,
         total_width_mm,
-        height_mm: if staff == StaffView::Notation { GRAND_NOTATION_HEIGHT_MM } else { STRIP_HEIGHT_MM },
+        height_mm: STRIP_HEIGHT_MM,
         slices,
         weights,
     }
@@ -230,7 +223,6 @@ pub struct RenderRequest {
     pub track_count: usize,
     pub priority: Vec<usize>,
     pub voice: usize,
-    pub staff: StaffChoice,
     pub slices: Vec<(usize, usize)>,
     pub weights: Vec<f64>,
     pub width_px: u32,
@@ -329,7 +321,10 @@ fn render_one_track(job: &RenderRequest, track: usize, style: &PageStyle) -> Res
                     let mut opts = RenderOptions::default();
                     opts.track = track;
                     opts.voice = job.voice;
-                    opts.staff = job.staff;
+                    let mode = job.key.staves.get(track).copied().unwrap_or(StaffView::Auto);
+                    opts.staff = mode.choice();
+                    opts.paired_tab = mode == StaffView::Dual;
+                    opts.drum_staff = mode == StaffView::Drums;
                     opts.all_pages = false;
                     opts.only_system = Some(system_idx);
                     opts.page = 0;
@@ -339,7 +334,7 @@ fn render_one_track(job: &RenderRequest, track: usize, style: &PageStyle) -> Res
                     opts.stretch = 1.0;
                     opts.first_system_top_mm = STRIP_TOP_MM;
                     opts.tab_spacing_mm = TAB_SPACE_MM;
-                    let mut page = if job.staff == StaffChoice::Notation {
+                    let mut page = if opts.staff == StaffChoice::Notation && !opts.drum_staff {
                         gp_render::render_grand_page(score, model, style, &opts)
                     } else {
                         render_page(score, model, style, &opts)
@@ -429,7 +424,7 @@ fn run_job(job: RenderRequest, result_tx: &mpsc::Sender<RenderMessage>, latest: 
     style.margin_right_mm = MARGIN_X_MM;
     style.margin_top_mm = STRIP_TOP_MM;
     style.margin_bottom_mm = 0.0;
-    style.page_h_mm = if job.staff == StaffChoice::Notation { GRAND_NOTATION_HEIGHT_MM } else { STRIP_HEIGHT_MM };
+
     let order: Vec<usize> = if job.live {
         job.priority.first().copied().into_iter().collect()
     } else {
@@ -439,6 +434,12 @@ fn run_job(job: RenderRequest, result_tx: &mpsc::Sender<RenderMessage>, latest: 
     };
     for track in order {
         if !job.live && !alive() { return; }
+        let extra = match job.key.staves.get(track) {
+            Some(StaffView::Dual) => 1,
+            Some(StaffView::Notation) => job.score.tracks.get(track).map_or(0, |t| t.staves.saturating_sub(1)),
+            _ => 0,
+        };
+        style.page_h_mm = job.height_mm + extra as f64 * gp_render::GRAND_STAFF_SHIFT_MM;
         let result = render_one_track(&job, track, &style);
         if !job.live && !alive() { return; }
         let failed = result.is_err();
@@ -446,7 +447,7 @@ fn run_job(job: RenderRequest, result_tx: &mpsc::Sender<RenderMessage>, latest: 
             let chunks = if job.live { pack_live_atlas(&mut rows) } else { Vec::new() };
             RenderedTrack { rows, chunks, timeline }
         }).map_err(|e| format!("{e:#}"));
-        let _ = result_tx.send(RenderMessage::Track { id: job.id, track, live: job.live, key: job.key.clone(), paper_width_pt: job.paper_width_pt, total_width_mm: job.total_width_mm, height_mm: job.height_mm, rows_count: n_rows, result });
+        let _ = result_tx.send(RenderMessage::Track { id: job.id, track, live: job.live, key: job.key.clone(), paper_width_pt: job.paper_width_pt, total_width_mm: job.total_width_mm, height_mm: style.page_h_mm, rows_count: n_rows, result });
         job.ctx.request_repaint();
         if failed { break; }
         if job.live { return; }
@@ -489,11 +490,65 @@ mod tests {
     }
 
     #[test]
+    fn mixed_track_rows_keep_drum_heads_and_paired_beats() {
+        let Some((score, model)) = fixture() else { return; };
+        let modes = [StaffView::Notation, StaffView::Dual, StaffView::Tab,
+                     StaffView::Tab, StaffView::Tab, StaffView::Drums];
+        let plan = plan_layout(&score, &model, 0, &modes, 1300., 1.5, 1., None);
+        for track in [0, 1, 5] {
+            let mut opts = RenderOptions::default();
+            opts.track = track;
+            opts.staff = StaffChoice::Notation;
+            opts.drum_staff = track == 5;
+            opts.paired_tab = track == 1;
+            opts.system_slices = Some(plan.slices.clone());
+            opts.rhythm_weights = Some(plan.weights.clone());
+            opts.rhythm_justify = true;
+            opts.stretch = 1.;
+            opts.first_system_top_mm = STRIP_TOP_MM;
+            let slot = score.staff_slot_of_track(track);
+            let row = plan.slices.iter().position(|&(start, len)| (start..start+len).any(|mb|
+                model.bar_of(mb, slot).and_then(|b| b.voices.first())
+                    .is_some_and(|v| v.iter().any(|beat| !beat.notes.is_empty())))).unwrap();
+            opts.only_system = Some(row);
+            let mut style = PageStyle::a4_10mm();
+            style.page_w_mm = plan.total_width_mm;
+            style.page_h_mm = STRIP_HEIGHT_MM + if track == 5 {0.} else {gp_render::GRAND_STAFF_SHIFT_MM};
+            style.margin_top_mm = STRIP_TOP_MM;
+            style.margin_bottom_mm = 0.;
+            let page = gp_render::render_grand_page(&score, &model, &style, &opts).unwrap();
+            let (rgba, _, _) = rasterize_exact(&svg::to_svg(&page), 1280).unwrap();
+            assert!(rgba.chunks_exact(4).any(|pixel| pixel[0] < 20));
+            let system = &page.systems[0];
+            if track == 1 {
+                assert_eq!(system.lines_mm.len(), 11);
+                let (upper, lower) = system.notes.split_at(system.notes.len()/2);
+                assert!(!upper.is_empty());
+                assert_eq!(upper.len(), lower.len());
+                for (a,b) in upper.iter().zip(lower) {
+                    assert_eq!((a.mb, a.beat), (b.mb, b.beat));
+                    assert!((a.x_mm - b.x_mm).abs() < 1e-5);
+                }
+            } else if track == 5 {
+                assert_eq!(system.lines_mm.len(), 5);
+                assert!(model.tracks[track].percussion);
+                assert!(model.master_bars.iter().enumerate().any(|(mb,_)| model.bar_of(mb, slot)
+                    .is_some_and(|bar| bar.voices.iter().flatten().any(|b| b.notes.iter().any(|n| n.drum_mark.is_some())))));
+                assert!(page.items.iter().any(|it| matches!(it, gp_render::Item::Glyph {
+                    code: gp_render::glyphs::GlyphCode::PercussionClef, .. })));
+                assert!(!page.items.iter().any(|it| matches!(it, gp_render::Item::Glyph { class: "key-sig", .. })));
+            } else {
+                assert_eq!(system.lines_mm.len(), 10);
+            }
+        }
+    }
+
+    #[test]
     fn zoom_and_width_reflow_the_same_voice_like_guitar_pro() {
         let Some((score, model)) = fixture() else { return; };
-        let narrow = plan_layout(&score, &model, 0, StaffView::Auto, 1400.0, 1.25, 1.0, Some(2));
-        let wide = plan_layout(&score, &model, 0, StaffView::Auto, 1400.0, 2.5, 1.0, Some(2));
-        let wider_window = plan_layout(&score, &model, 0, StaffView::Auto, 1900.0, 1.25, 1.0, Some(2));
+        let narrow = plan_layout(&score, &model, 0, &[], 1400.0, 1.25, 1.0, Some(2));
+        let wide = plan_layout(&score, &model, 0, &[], 1400.0, 2.5, 1.0, Some(2));
+        let wider_window = plan_layout(&score, &model, 0, &[], 1900.0, 1.25, 1.0, Some(2));
         let bars_narrow: usize = narrow.slices.iter().map(|(_, n)| n).sum();
         let bars_wide: usize = wide.slices.iter().map(|(_, n)| n).sum();
         assert_eq!(bars_narrow, score.master_bar_count());
@@ -533,8 +588,8 @@ mod tests {
     #[test]
     fn physical_pixel_width_tracks_hidpi_and_dpr_changes_the_key() {
         let Some((score, model)) = fixture() else { return; };
-        let a = plan_layout(&score, &model, 0, StaffView::Auto, 900.0, 1.0, 1.0, None);
-        let b = plan_layout(&score, &model, 0, StaffView::Auto, 900.0, 1.0, 1.5, None);
+        let a = plan_layout(&score, &model, 0, &[], 900.0, 1.0, 1.0, None);
+        let b = plan_layout(&score, &model, 0, &[], 900.0, 1.0, 1.5, None);
         assert_eq!(a.width_px, 900);
         assert_eq!(b.width_px, 1350);
         assert_ne!(a.key, b.key);
@@ -544,7 +599,7 @@ mod tests {
     #[test]
     fn background_engraver_prefetches_every_track_at_device_resolution() {
         let Some((score, model)) = fixture() else { return; };
-        let plan = plan_layout(&score, &model, 0, StaffView::Auto, 900.0, 1.0, 1.0, Some(0));
+        let plan = plan_layout(&score, &model, 0, &[], 900.0, 1.0, 1.0, Some(0));
         let rows = plan.slices.len();
         let track_count = model.tracks.len();
         let mut service = RenderService::new();
@@ -556,7 +611,6 @@ mod tests {
             track_count,
             priority: (0..track_count).collect(),
             voice: 0,
-            staff: StaffChoice::Auto,
             slices: plan.slices.clone(),
             weights: plan.weights.clone(),
             width_px: plan.width_px,
@@ -591,12 +645,12 @@ mod tests {
     #[test]
     fn live_frame_returns_one_complete_active_track_packed_into_atlas_chunks() {
         let Some((score, model)) = fixture() else { return; };
-        let plan = plan_layout(&score, &model, 0, StaffView::Auto, 900.0, 1.0, 1.0, Some(0));
+        let plan = plan_layout(&score, &model, 0, &[], 900.0, 1.0, 1.0, Some(0));
         let rows = plan.slices.len();
         let mut service = RenderService::new();
         let id = service.submit(RenderRequest {
             id: 0, ctx: egui::Context::default(), score: score.clone(), model: model.clone(),
-            track_count: model.tracks.len(), priority: vec![0], voice: 0, staff: StaffChoice::Auto,
+            track_count: model.tracks.len(), priority: vec![0], voice: 0,
             slices: plan.slices.clone(), weights: plan.weights.clone(), width_px: plan.width_px,
             total_width_mm: plan.total_width_mm, paper_width_pt: plan.paper_width_pt, height_mm: plan.height_mm,
             key: plan.key.clone(), live: true,
@@ -633,7 +687,7 @@ mod tests {
         let Some((score, model)) = fixture() else { return; };
         // Fractional page width/height and 147 % zoom reproduce the raster
         // letterboxing bug that compressed notes and shifted the playhead.
-        let plan = plan_layout(&score, &model, 0, StaffView::Auto, 1300.0, 1.47, 1.25, Some(4));
+        let plan = plan_layout(&score, &model, 0, &[], 1300.0, 1.47, 1.25, Some(4));
         let row = plan.slices.iter().position(|&(start, len)| (start..start + len).contains(&92)).expect("bar 93 row");
         let mut style = PageStyle::a4_10mm();
         style.page_w_mm = plan.total_width_mm;

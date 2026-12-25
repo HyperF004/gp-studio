@@ -11,6 +11,13 @@ struct FacetHandle { FacetEngine engine; };
 
 static FacetHandle* as_handle(FacetHandle* h) { return h; }
 
+// Alternate tunings and extended-range scores can exceed a modelled string.
+static int playableTarget(FacetHandle* h, int target, int note) {
+    if (target < 0 || target >= 6) return -1;
+    const int fret = note - h->engine.stringOpenMidi(target);
+    return fret >= h->engine.currentCapo() && fret <= 24 ? target : -1;
+}
+
 extern "C" {
 
 FacetHandle* facet_create(double sample_rate) {
@@ -36,14 +43,15 @@ void facet_set_bend_range(FacetHandle* h, int semitones) {
     if (h) h->engine.setBendRange(semitones);
 }
 
-int facet_on(FacetHandle* h, int channel, int note, float velocity, int target) {
-    if (!h) return -1;
-    return h->engine.on(channel, note, velocity, target, /*interpretKeyswitch=*/false);
+int facet_on(FacetHandle* h, int channel, int note, float velocity, int target, int join, float slide_ms, int tapped, int muted) {
+    if (!h || channel < 1 || channel > 16) return -1;
+    return h->engine.scoreOn(channel, note, velocity, playableTarget(h, target, note),
+                             join, slide_ms, tapped, muted);
 }
 
-void facet_off(FacetHandle* h, int channel, int note, float release_velocity) {
+void facet_off(FacetHandle* h, int channel, int note, float release_velocity, int target) {
     if (!h) return;
-    h->engine.off(channel, note, release_velocity, /*interpretKeyswitch=*/false);
+    h->engine.off(channel, note, release_velocity, false, playableTarget(h, target, note));
 }
 
 void facet_pitch_wheel(FacetHandle* h, int channel, int value) {

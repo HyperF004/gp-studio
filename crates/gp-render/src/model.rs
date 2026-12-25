@@ -211,9 +211,50 @@ pub fn harmonic_interval(touch_fret: f32) -> i32 {
     else { 0 }
 }
 
+/// GP7/8 InstrumentSet uses half-spaces down from the top staff line.
+#[derive(Clone, Copy, Debug)]
+pub struct DrumMark {
+    pub line: i32,
+    pub heads: [Option<crate::glyphs::GlyphCode>; 3],
+}
+
+fn kit_marks(track: &Element) -> Vec<Option<DrumMark>> {
+    use crate::glyphs::GlyphCode::*;
+    let Some(elements) = track.child("InstrumentSet").and_then(|s| s.child("Elements")) else {
+        return Vec::new();
+    };
+    let mut marks = Vec::new();
+    for element in elements.children_named("Element") {
+        let Some(arts) = element.child("Articulations") else { continue };
+        for art in arts.children_named("Articulation") {
+            let mut heads = [None; 3];
+            for (slot, name) in heads.iter_mut().zip(art.child_text_ref("Noteheads").unwrap_or("").split_whitespace()) {
+                *slot = match name {
+                    "noteheadBlack" => Some(NoteBlack),
+                    "noteheadHalf" => Some(NoteHalf),
+                    "noteheadWhole" => Some(NoteWhole),
+                    "noteheadXBlack" | "noteheadXHalf" | "noteheadXWhole" => Some(NoteX),
+                    "noteheadCircleX" => Some(CircleX),
+                    "noteheadCircleSlash" => Some(CircleSlash),
+                    "noteheadDiamondWhite" => Some(DiamondWhite),
+                    "noteheadHeavyX" => Some(HeavyX),
+                    "noteheadHeavyXHat" => Some(HeavyXHat),
+                    "noteheadTriangleUpBlack" => Some(TriangleUpBlack),
+                    _ => None,
+                };
+            }
+            marks.push(art.child_text_ref("StaffLine").and_then(|v| v.trim().parse::<i32>().ok())
+                .filter(|v| (-64..=64).contains(v)).map(|line| DrumMark { line, heads }));
+        }
+    }
+    marks
+}
+
 /// One drawn note.
 #[derive(Clone, Debug, Default)]
 pub struct NoteModel {
+    pub articulation_index: Option<usize>,
+    pub drum_mark: Option<DrumMark>,
     /// 0-based index from the **lowest** string.
     pub string: i32,
     pub fret: Option<i32>,
@@ -303,6 +344,8 @@ pub struct BeatModel {
     pub arpeggio: Option<ArpeggioDirection>,
     /// Right-hand pick direction hint from Beat/Properties/PickStroke.
     pub pick_stroke: Option<PickStroke>,
+    /// Written beat dynamics, independent of local note accents.
+    pub dynamic: Option<String>,
     /// Unpitched dead slap / muted strum (`<DeadSlapped />`).
     pub dead_slapped: bool,
     /// Beat-level phrase legato endpoints (`<Legato origin/destination>`).
@@ -347,9 +390,39 @@ pub struct MasterBarModel {
     pub anacrusis: bool,
 }
 
+/// GP6/GP7/GP8 percussion element id -> GM drum note, indexed by Variation.
+/// Mapping derived from the community GPIF reverse-engineering work in alphaTab
+/// (PercussionMapper._gp6ElementAndVariationToArticulation).
+const DRUM_ELEMENTS: &[&[i32]] = &[
+    &[35, 35, 35],       // 0  Kick
+    &[38, 91, 37],       // 1  Snare: hit, rim shot, side stick
+    &[99, 100, 99],      // 2  Cowbell low
+    &[56, 100, 56],      // 3  Cowbell medium
+    &[102, 103, 102],    // 4  Cowbell high
+    &[43, 43, 43],       // 5  Tom very low
+    &[45, 45, 45],       // 6  Tom low
+    &[47, 47, 47],       // 7  Tom medium
+    &[48, 48, 48],       // 8  Tom high
+    &[50, 50, 50],       // 9  Tom very high
+    &[42, 92, 46],       // 10 Hi-Hat: closed, half, open
+    &[44, 44, 44],       // 11 Pedal Hi-Hat
+    &[57, 98, 57],       // 12 Crash medium
+    &[49, 97, 49],       // 13 Crash high
+    &[55, 95, 55],       // 14 Splash
+    &[51, 93, 53],       // 15 Ride: middle, edge, bell
+    &[52, 96, 52],       // 16 China
+];
+
+pub fn drum_note(element: Option<i32>, variation: Option<i32>) -> Option<i32> {
+    let row = DRUM_ELEMENTS.get(element? as usize)?;
+    let var = variation.unwrap_or(0).max(0) as usize;
+    Some(row[var.min(row.len() - 1)])
+}
+
 /// One track: display name, tuning, and whether it looks like a stringed staff.
 #[derive(Clone, Debug, Default)]
 pub struct TrackModel {
+    pub instrument_type: String,
     pub name: String,
     pub strings: usize,
     /// MIDI numbers, low to high as written by GPIF.
@@ -465,6 +538,7 @@ impl ScoreModel {
                         slashed: b.child("Slashed").is_some(),
                         palm_mute_start: false,
                         palm_mute_end: false,
+                        dynamic: b.child_text("Dynamic"),
                         tremolo, arpeggio, pick_stroke, dead_slapped, legato_origin, legato_destination,
                     },
                 );
@@ -634,6 +708,7 @@ impl ScoreModel {
         }
 
         let mut tracks = Vec::new();
+        let mut first_slot = 0;
         if let Some(container) = root.child("Tracks") {
             for t in container.children_named("Track") {
                 let (mut strings, mut tuning) = t
@@ -672,7 +747,9 @@ impl ScoreModel {
                     .and_then(|s| s.trim().parse::<i32>().ok())
                     .filter(|p| (0..=127).contains(p))
                     .map(|p| p as u8);
-                let percussion = gm
+                let instrument_type = t.child("InstrumentSet").and_then(|i| i.child_text_ref("Type"))
+                    .unwrap_or(&instrument_ref).trim().to_ascii_lowercase();
+                let percussion = instrument_type == "drumkit" || gm
                     .and_then(|g| g.attr("table"))
                     .map(|v| v.eq_ignore_ascii_case("Percussion"))
                     .unwrap_or(false);
@@ -681,7 +758,21 @@ impl ScoreModel {
                     .and_then(|p| p.child_text("TranspositionPitch"))
                     .and_then(|s| s.trim().parse::<i32>().ok())
                     .unwrap_or(0);
+                let staves = t.child("Staves").map_or(1, |s| s.children_named("Staff").count().max(1));
+                if percussion {
+                    let marks = kit_marks(t);
+                    for mb in &master_bars {
+                        for id in mb.bar_ids.iter().skip(first_slot).take(staves) {
+                            let Some(bar) = bars.get_mut(id) else { continue };
+                            for note in bar.voices.iter_mut().flatten().flat_map(|beat| &mut beat.notes) {
+                                note.drum_mark = note.articulation_index.and_then(|i| marks.get(i).copied().flatten());
+                            }
+                        }
+                    }
+                }
+                first_slot += staves;
                 tracks.push(TrackModel {
+                    instrument_type,
                     name: t.child_text("Name").unwrap_or_default().trim().to_string(),
                     strings,
                     tuning,
@@ -743,6 +834,8 @@ impl ScoreModel {
 
 fn note_from(n: &Element) -> NoteModel {
     let mut out = NoteModel::default();
+    out.articulation_index = n.child_text_ref("InstrumentArticulation").and_then(|v| v.trim().parse().ok());
+    let mut concert_midi = None;
     let mut bended = false;
     let mut harmonic_enabled = false;
     let mut harmonic_fret: Option<f32> = None;
@@ -784,7 +877,7 @@ fn note_from(n: &Element) -> NoteModel {
                         .child_text_ref("Number")
                         .and_then(|s| s.trim().parse().ok())
                 }
-                "TransposedPitch" => {
+                "ConcertPitch" | "TransposedPitch" => {
                     if let Some(pitch) = prop.child("Pitch") {
                         let step = pitch
                             .child_text_ref("Step")
@@ -795,7 +888,12 @@ fn note_from(n: &Element) -> NoteModel {
                             .and_then(|s| s.trim().parse::<i32>().ok())
                             .unwrap_or(4);
                         let acc = pitch.child_text_ref("Accidental").map(acc_from_text).unwrap_or(0);
-                        out.written = Some((step, octave, acc));
+                        if name == "ConcertPitch" {
+                            let semitones = [0, 2, 4, 5, 7, 9, 11];
+                            concert_midi = Some(12 * octave.clamp(-2, 12) + semitones[step as usize] + acc);
+                        } else {
+                            out.written = Some((step, octave, acc));
+                        }
                     }
                 }
                 "Element" => {
@@ -911,6 +1009,13 @@ fn note_from(n: &Element) -> NoteModel {
             fret: harmonic_fret.filter(|v| v.is_finite()),
         });
     }
+    // GP8 often labels middle C as C5. Only adjust the written octave
+    // when ConcertPitch and the explicit MIDI key confirm that convention.
+    if concert_midi.is_some() && concert_midi == out.midi {
+        if let Some((_, octave, _)) = &mut out.written {
+            *octave = octave.saturating_sub(1);
+        }
+    }
     let tie = n.child("Tie");
     out.tie_origin = tie
         .and_then(|t| t.attr("origin"))
@@ -984,8 +1089,8 @@ fn prop_float(prop: &Element) -> Option<f32> {
 /// Accidental text -> semitone offset.
 pub fn acc_from_text(s: &str) -> i32 {
     match s.trim() {
-        "Sharp" => 1,
-        "Flat" => -1,
+        "Sharp" | "#" | "♯" => 1,
+        "Flat" | "b" | "♭" => -1,
         _ => 0,
     }
 }
@@ -1407,7 +1512,7 @@ mod tests {
             <Vibrato>Wide</Vibrato><Accent>9</Accent><Trill>73</Trill><Duration>0.75</Duration>
             <Properties><Property name="String"><String>3</String></Property><Property name="Fret"><Fret>13</Fret></Property><Property name="Midi"><Number>72</Number></Property></Properties>
         </Note></Notes>
-        <Beats><Beat id="10"><Tremolo>1/8</Tremolo><Legato origin="true" destination="false" /><Arpeggio>Up</Arpeggio><DeadSlapped />
+        <Beats><Beat id="10"><Dynamic>MP</Dynamic><Tremolo>1/8</Tremolo><Legato origin="true" destination="false" /><Arpeggio>Up</Arpeggio><DeadSlapped />
             <Properties><Property name="PickStroke"><Direction>Up</Direction></Property></Properties><Notes>1</Notes>
         </Beat></Beats><Voices><Voice id="3"><Beats>10</Beats></Voice></Voices><Bars><Bar id="7"><Voices>3</Voices></Bar></Bars></GPIF>"#;
         let root = gp_gpif::xml::parse(xml.as_bytes()).expect("expressive fixture parses");
@@ -1422,6 +1527,7 @@ mod tests {
         assert_eq!(beat.tremolo, Some(TremoloPicking { strokes_per_quarter: 8 }));
         assert_eq!(beat.tremolo.unwrap().marks(), 3);
         assert_eq!(beat.arpeggio, Some(ArpeggioDirection::Up));
+        assert_eq!(beat.dynamic.as_deref(), Some("MP"));
         assert_eq!(beat.pick_stroke, Some(PickStroke::Up));
         assert!(beat.dead_slapped && !beat.rest);
         assert!(beat.legato_origin && !beat.legato_destination);

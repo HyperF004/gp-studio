@@ -82,7 +82,7 @@ impl PickNoise {
         let art = Articulation::from_tag(id);
         // These continuations are produced by hammer-on/pull-off or the modal
         // harmonic voice, which already supplies its own attack noise.
-        if art.is_legato() || art.harmonic().is_some() {
+        if art.is_legato() || art.is_tapped() || art.harmonic().is_some() {
             return;
         }
         let vel = (velocity as f32 / 127.0).clamp(0.02, 1.0);

@@ -276,6 +276,22 @@ impl GpStudio {
                         ui.painter().rect_filled(band, 2., ACCENT_SOFT);
                         ui.painter().rect_filled(Rect::from_min_size(band.min, Vec2::new(3., band.height())), 1., ACCENT);
                     }
+                    let display_staff = track.display_staff();
+                    let staff_control = |ui: &mut Ui, staff: &mut crate::score::StaffView| {
+                        use crate::score::StaffView;
+                        if track.default_staff == StaffView::Tab {
+                            egui::ComboBox::from_id_salt(("track-staff", dock, i))
+                                .width(178.)
+                                .selected_text(display_staff.label())
+                                .show_ui(ui, |ui| {
+                                    for mode in [StaffView::Tab, StaffView::Notation, StaffView::Dual] {
+                                        if ui.selectable_label(display_staff == mode, mode.label()).clicked() { *staff = mode; }
+                                    }
+                                });
+                        } else {
+                            ui.label(display_staff.label());
+                        }
+                    };
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.;
                         ui.spacing_mut().interact_size.y = 30.;
@@ -346,6 +362,9 @@ impl GpStudio {
                                     cell(ui, col, draw);
                                 }
                             };
+                            if dock {
+                                field(0, "谱面", &mut |ui| staff_control(ui, &mut track.staff));
+                            }
                             field(1, "音源", &mut |ui| {
                                 if track.drum {
                                     ui.label("鼓组");
@@ -459,6 +478,11 @@ impl GpStudio {
                         }
                     });
                     if !dock {
+                        ui.horizontal(|ui| {
+                            ui.add_space(28.);
+                            ui.label(RichText::new("谱面").size(11.).color(MUTED));
+                            staff_control(ui, &mut track.staff);
+                        });
                         ui.separator();
                     }
                 }

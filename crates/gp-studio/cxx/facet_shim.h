@@ -22,9 +22,9 @@ void facet_set_bend_range(FacetHandle* h, int semitones);
 // Pluck a note on an explicit string (`target` 0..5, 0 = lowest) or let the
 // engine choose (-1). `channel` is 1-based (1..16). Returns the chosen
 // string index or -1 when the note is unplayable on this tuning.
-int facet_on(FacetHandle* h, int channel, int note, float velocity, int target);
+int facet_on(FacetHandle* h, int channel, int note, float velocity, int target, int join, float slide_ms, int tapped, int muted);
 // Release a note. Note -1 releases every note on the channel.
-void facet_off(FacetHandle* h, int channel, int note, float release_velocity);
+void facet_off(FacetHandle* h, int channel, int note, float release_velocity, int target);
 // Standard 14-bit pitch wheel (8192 = centre) on a 1-based channel.
 void facet_pitch_wheel(FacetHandle* h, int channel, int value);
 // Immediately silence one channel's voices (all-notes-off semantics).

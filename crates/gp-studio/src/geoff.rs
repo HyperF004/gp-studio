@@ -8,6 +8,19 @@ pub struct Articulation(u16);
 
 impl Articulation {
     pub fn string(self) -> u8 { (self.0 & 7) as u8 }
+    pub fn facet_string(self) -> i32 {
+        match self.string() { s @ 1..=6 => 6 - i32::from(s), _ => -1 }
+    }
+
+    // Bits 10..15 carry finger contact and slide time in 4 ms units.
+    pub fn with_contact(mut self, tapped: bool, slide_ms: f32) -> Self {
+        let steps = (slide_ms / 4.).round().clamp(0., 31.) as u16;
+        self.0 = (self.0 & 0x03ff) | ((tapped as u16) << 10) | (steps << 11);
+        self
+    }
+    pub fn is_tapped(self) -> bool { self.0 & (1 << 10) != 0 }
+    pub fn slide_ms(self) -> f32 { (self.0 >> 11) as f32 * 4. }
+
     fn code(kind: HarmonicType) -> u16 {
         match kind {
             HarmonicType::Natural => 1,
@@ -104,6 +117,11 @@ struct Voice {
     sample: &'static Sample,
     pos: f64,
     step: f64,
+    glide_from: f64,
+    glide_left: f32,
+    glide_speed: f32,
+    attack: f32,
+    attack_step: f32,
     gain: f32,
     channel: usize,
     key: u8,
@@ -116,8 +134,15 @@ struct Voice {
 #[derive(Default)]
 pub struct Player {
     voices: [Option<Voice>;12],
-    previous: [u8;6],
     bend: [f64;16],
+}
+
+impl Voice {
+    fn playback_step(&self) -> f64 {
+        if self.glide_left <= 0. { return self.step; }
+        let t = self.glide_left as f64;
+        self.step + (self.glide_from - self.step) * t * t * (3. - 2. * t)
+    }
 }
 
 impl Player {
@@ -133,25 +158,45 @@ impl Player {
                 };
                 let i=(string-1) as usize;
                 let dead=art.is_dead();
+                // Only a still-ringing string can transfer energy to a new fret.
+                let previous = self.voices[i].filter(|v| !v.dead && v.fade > 0.94);
+                let connected = art.is_legato() && !art.is_mute() && !dead;
+                if let Some(mut v) = previous.filter(|v| connected && art.slide_ms() > 0.
+                    && v.key != key && v.key.abs_diff(key) <= 12) {
+                    // Carry the recording through the slide without a second pick.
+                    v.glide_from = v.playback_step();
+                    v.step *= 2f64.powf((key as f64 - v.key as f64) / 12.);
+                    v.glide_left = 1.;
+                    v.glide_speed = 1000. / (rate * art.slide_ms());
+                    v.key = key;
+                    v.channel = channel as usize;
+                    v.id = id;
+                    v.decay = 0.;
+                    self.voices[i] = Some(v);
+                    return;
+                }
                 let picked=match velocity {1..=42=>0,43..=84=>1,_=>2};
                 let kind=if dead {4} else if art.is_mute() {
                     if velocity>=50 {4} else {3}
-                } else if art.is_legato() && self.previous[i]!=0 {
-                    if key>self.previous[i] {5} else {6}
+                } else if art.is_tapped() {5}
+                else if let Some(old) = previous.filter(|v| connected && v.key != key) {
+                    if key > old.key {5} else {6}
                 } else {picked};
-                self.previous[i]=key;
                 let bank=BANK.get().expect("prepared guitar bank");
                 let nearest=|k|bank.iter().filter(|s|s.string==string && s.kind==k)
                     .min_by_key(|s|s.key.abs_diff(key));
                 let Some(sample)=nearest(kind).or_else(||nearest(picked)) else {return};
                 if let Some(mut old)=self.voices[i].take() {
-                    old.decay=1./(rate*0.005);
+                    old.decay=1./(rate * if kind >= 5 {0.009} else {0.005});
                     self.voices[i+6]=Some(old);
                 }
                 let shift=key as f32-sample.key as f32+sample.tune/100.;
-                let amp=(velocity as f32/95.).min(1.);
+                // Compress louder attacks gently so accents still differ above 95.
+                let amp = (velocity.min(95) as f32 / 95.) + velocity.saturating_sub(95) as f32 * 0.004;
                 self.voices[i]=Some(Voice {
                     sample,pos:0.,step:48000./rate as f64*2f64.powf(shift as f64/12.),
+                    glide_from:0., glide_left:0., glide_speed:0.,
+                    attack:if kind >= 5 {0.} else {1.}, attack_step:1./(rate*0.002),
                     gain:sample.gain*0.20*(0.0397+0.9603*amp),channel:channel as usize,
                     key,id,fade:1.,decay:0.,dead
                 });
@@ -183,8 +228,10 @@ impl Player {
                 let pcm=&v.sample.pcm;
                 let i=v.pos as usize;
                 if i+1>=pcm.len() || v.fade<=0. { *slot=None; continue; }
-                sum+=(pcm[i]+(pcm[i+1]-pcm[i])*v.pos.fract() as f32)*v.gain*v.fade;
-                v.pos+=v.step*(1.+self.bend[v.channel]);
+                sum+=(pcm[i]+(pcm[i+1]-pcm[i])*v.pos.fract() as f32)*v.gain*v.fade*v.attack;
+                v.attack = (v.attack + v.attack_step).min(1.);
+                v.pos+=v.playback_step()*(1.+self.bend[v.channel]);
+                if v.glide_left > 0. { v.glide_left = (v.glide_left - v.glide_speed).max(0.); }
                 if v.dead && v.pos>960. {v.decay=v.decay.max(1./(rate*0.03));}
                 v.fade-=v.decay;
             }
@@ -197,6 +244,35 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slide_keeps_phase_and_does_not_reuse_a_released_string() {
+        prepare();
+        let mut player = Player::default();
+        let trigger = |key, art: Articulation, id| MidiMessage::NoteOn {
+            channel: 0, key, velocity: 86, note_id: Some(art.tag(id)),
+        };
+        let pick = Articulation::new(0, false, false, false);
+        let slide = pick.with_legato(true).with_contact(false, 48.);
+        let mut l = [0.; 4096];
+        let mut r = [0.; 4096];
+        player.event(trigger(44, pick, 1), 48000.);
+        player.process(&[], &mut l, &mut r, 48000.);
+        let before = player.voices[5].unwrap();
+        player.event(trigger(47, slide, 2), 48000.);
+        let start = player.voices[5].unwrap();
+        assert_eq!(start.pos, before.pos);
+        assert!((start.playback_step() - before.step).abs() < 1e-8);
+        player.process(&[], &mut l, &mut r, 48000.);
+        let end = player.voices[5].unwrap();
+        assert!((end.playback_step() / before.step - 2f64.powf(3. / 12.)).abs() < 1e-8);
+        player.event(MidiMessage::NoteOff {
+            channel: 0, key: 47, velocity: 0, note_id: Some(slide.tag(2)),
+        }, 48000.);
+        player.process(&[], &mut l, &mut r, 48000.);
+        player.event(trigger(44, slide, 3), 48000.);
+        assert_eq!(player.voices[5].unwrap().sample.kind, 2);
+    }
+
     #[test]
     fn recorded_strings_and_articulations() {
         prepare();

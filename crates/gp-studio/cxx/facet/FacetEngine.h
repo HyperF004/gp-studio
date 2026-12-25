@@ -68,6 +68,7 @@ private:
         int contactSamples = 0;
         double contactProgress = 0, contactStep = 0;
         int note = -1, channel = 0;
+        uint64_t releasedAt = ~uint64_t(0);
         int transitionChannel = 0;
         float nextSlideMs = 0; // Zero requests a hammer/pull, positive requests a slide.
         bool dedicated = false;
@@ -968,7 +969,7 @@ public:
             }
     }
 
-    void off(int channel, int note, float releaseVelocity = 0, bool interpretKeyswitch = true)
+    void off(int channel, int note, float releaseVelocity = 0, bool interpretKeyswitch = true, int target = -1)
     {
         const bool validChannel = channel >= 1 && channel <= lastInputChannel;
         if (note < 0)
@@ -992,6 +993,7 @@ public:
         for (int s = 0; s < 6; ++s)
         {
             auto& v = voices[s];
+            if (target >= 0 && s != target) continue;
             if (note < 0 && v.transitionChannel == channel) v.transitionChannel = 0;
             if (v.channel != channel) continue;
             if (note < 0) v.pedalHeld = false;
@@ -1042,6 +1044,7 @@ public:
                 v.pedalHeld = true;
                 continue;
             }
+            if (v.held && note >= 0 && !returnedToHeldFret) v.releasedAt = sampleClock;
             v.held = returnedToHeldFret;
         }
     }
@@ -1122,6 +1125,35 @@ public:
             return -1;
         }
         return on(channel, note, velocity, target, interpretKeyswitch);
+    }
+
+    // GP Studio schedules the old note-off before the new note-on. At a
+    // contiguous fret change the string is still ringing, even across blocks.
+    int scoreOn(int channel, int note, float velocity, int target, bool join,
+                float slideMs, bool tapped, bool muted)
+    {
+        const auto saved = selected;
+        const auto mode = legato;
+        selected = muted ? Articulation::palmMute : tapped ? Articulation::tapping
+                                                          : Articulation::hostControl;
+        legato = LegatoMode::off;
+        if (target >= 0)
+        {
+            auto& v = voices[target];
+            if (join && !muted && v.note >= 0 && v.note != note && !v.pedalHeld &&
+                (v.held || v.releasedAt == sampleClock))
+            {
+                v.held = true;
+                v.channel = channel;
+                v.transitionChannel = channel;
+                v.nextSlideMs = slideMs;
+            }
+            v.releasedAt = ~uint64_t(0);
+        }
+        const int result = on(channel, note, velocity, target, false);
+        selected = saved;
+        legato = mode;
+        return result;
     }
 
     int on(int channel, int note, float velocity, int target = -2, bool interpretKeyswitch = true)

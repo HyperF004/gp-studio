@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TrackSettings {
+    pub staff: crate::score::StaffView,
     pub program: u8,
     pub instrument: String,
     pub mute: bool,
@@ -18,7 +19,7 @@ pub struct TrackSettings {
 
 impl Default for TrackSettings {
     fn default() -> Self {
-        Self { program: 0, instrument: String::new(), mute: false, solo: false, volume: 0.8, pan: 0.5 }
+        Self { staff: Default::default(), program: 0, instrument: String::new(), mute: false, solo: false, volume: 0.8, pan: 0.5 }
     }
 }
 
@@ -28,8 +29,6 @@ pub struct ScoreSettings {
     pub tracks: BTreeMap<usize, TrackSettings>,
     pub active_track: Option<usize>,
     pub zoom: Option<f32>,
-    /// 0 auto, 1 tab, 2 notation.
-    pub staff: Option<usize>,
     pub voice: Option<usize>,
 }
 
@@ -56,6 +55,7 @@ impl Default for PedalSettings {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
+    pub metro_volume: f32,
     /// Master switch for the vendored Facet physical-modeling engine.
     /// Off: every track, electric guitars included, plays through the
     /// SoundFont (the original behavior).
@@ -96,6 +96,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            metro_volume: 0.75,
             facet_enabled: true,
             auto_mix: true,
             overtone_amount: 0.55,
@@ -191,8 +192,8 @@ mod tests {
     #[test]
     fn score_settings_roundtrip_keeps_mixer_and_view_state() {
         let mut prefs = Preferences::default();
-        let mut score = ScoreSettings { active_track: Some(2), zoom: Some(1.25), staff: Some(1), voice: Some(0), ..Default::default() };
-        score.tracks.insert(2, TrackSettings { program: 30, instrument: "Distortion Guitar".into(), mute: true, solo: false, volume: 0.63, pan: 0.42 });
+        let mut score = ScoreSettings { active_track: Some(2), zoom: Some(1.25), voice: Some(0), ..Default::default() };
+        score.tracks.insert(2, TrackSettings { staff: crate::score::StaffView::Dual, program: 30, instrument: "Distortion Guitar".into(), mute: true, solo: false, volume: 0.63, pan: 0.42 });
         prefs.scores.insert(score_key(Path::new(r"F:\tabs\demo.gp")), score.clone());
         let json = serde_json::to_string(&prefs).unwrap();
         let back: Preferences = serde_json::from_str(&json).unwrap();
@@ -209,6 +210,7 @@ mod tests {
     fn app_settings_roundtrip_and_old_files_default() {
         // New shape: facet switch + pedal chain state survive a round-trip.
         let mut prefs = Preferences::default();
+        prefs.app.metro_volume = 0.32;
         prefs.app.facet_enabled = false;
         prefs.app.auto_mix = false;
         prefs.app.overtone_amount = 0.8;
@@ -225,6 +227,9 @@ mod tests {
         assert_eq!(back, prefs);
         // Old files (no `app` field) load with Facet enabled and defaults.
         let old: Preferences = serde_json::from_str(r#"{"scores":{}}"#).unwrap();
+        assert_eq!(old.app.metro_volume, 0.75);
+        let legacy: ScoreSettings = serde_json::from_str(r#"{"staff":1,"tracks":{"0":{"program":0}}}"#).unwrap();
+        assert_eq!(legacy.tracks[&0].staff, crate::score::StaffView::Auto);
         assert!(old.app.facet_enabled);
         assert!(old.app.auto_mix, "smart mix defaults on for legacy preferences");
         assert!((old.app.overtone_amount - 0.55).abs() < 1e-6, "legacy preferences get the default overtone richness");
