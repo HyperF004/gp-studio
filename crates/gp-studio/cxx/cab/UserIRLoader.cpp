@@ -270,11 +270,14 @@ void UserIRLoader::loadPreset(int model) {
     };
     filter.setHighPass(open ? 105 : 70, deviceRate);
     apply();
-    peak(stack ? 108 : 145, 1.8, stack ? 4 : 1);
-    peak(open ? 430 : 310, 0.85, stack ? -3 : -4.5);
-    peak(stack ? 1650 : 2300, 1.1, open ? 2 : 3);
-    peak(3600, 2.8, stack ? -4 : -2);
-    filter.setLowPass(open ? 6100 : stack ? 4400 : 5300, deviceRate);
+    // Keep each cabinet's character, but avoid the old double low-pass at
+    // 4.4–6.1 kHz that removed too much bite and air (8–10 kHz fell by
+    // 20–35 dB). These voicings stay warm while retaining string attack.
+    peak(stack ? 108 : 145, 1.8, stack ? 3.2 : 1);
+    peak(open ? 430 : 310, 0.85, stack ? -2.7 : -3.2);
+    peak(stack ? 1650 : 2300, 1.1, stack ? 2.2 : open ? 2.2 : 2.8);
+    peak(3600, 2.8, stack ? -1 : open ? 0 : -0.5);
+    filter.setLowPass(open ? 9200 : stack ? 7200 : 8400, deviceRate);
     apply();
     apply();
     prepare({ir}, deviceRate);

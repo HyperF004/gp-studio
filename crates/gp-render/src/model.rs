@@ -83,6 +83,134 @@ impl SlideData {
     }
 }
 
+/// Guitar Pro's harmonic families (GPIF `HarmonicType/HType`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HarmonicType {
+    Natural,
+    Artificial,
+    Pinch,
+    Tap,
+    Semi,
+    Feedback,
+}
+
+impl HarmonicType {
+    /// Parse the spelling GP8 writes into `Property name="HarmonicType"`.
+    pub fn from_gpif(text: &str) -> Option<Option<Self>> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "noharmonic" | "none" | "" => Some(None),
+            "natural" => Some(Some(Self::Natural)),
+            "artificial" => Some(Some(Self::Artificial)),
+            "pinch" => Some(Some(Self::Pinch)),
+            "tap" | "tapped" => Some(Some(Self::Tap)),
+            "semi" => Some(Some(Self::Semi)),
+            "feedback" => Some(Some(Self::Feedback)),
+            _ => None,
+        }
+    }
+
+    /// Conventional label printed above the note.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Natural => "N.H.",
+            Self::Artificial => "A.H.",
+            Self::Pinch => "P.H.",
+            Self::Tap => "T.H.",
+            Self::Semi => "S.H.",
+            Self::Feedback => "Fdbk.",
+        }
+    }
+}
+
+/// A note played as a harmonic and the touch point that selects its overtone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HarmonicData {
+    pub kind: HarmonicType,
+    /// GPIF `HarmonicFret/HFret`: the node / touch fret used for the overtone.
+    pub fret: Option<f32>,
+}
+
+/// Note-level left-hand vibrato (GPIF `<Vibrato>` child).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Vibrato {
+    #[default]
+    None,
+    Slight,
+    Wide,
+}
+
+/// GPIF `<Accent>` is a bitmask, not an enum: 1 staccato, 2 staccatissimo,
+/// 4 strong accent, 8 normal accent, 16 tenuto. Bits 1/2 and 4/8 are exclusive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AccentFlags(pub u8);
+
+impl AccentFlags {
+    pub fn is_staccato(self) -> bool { self.0 & 1 != 0 }
+    pub fn is_staccatissimo(self) -> bool { self.0 & 2 != 0 }
+    pub fn is_strong(self) -> bool { self.0 & 4 != 0 }
+    pub fn is_accent(self) -> bool { self.0 & 8 != 0 }
+    pub fn is_tenuto(self) -> bool { self.0 & 16 != 0 }
+    pub fn is_empty(self) -> bool { self.0 & 0x1f == 0 }
+}
+
+/// Beat-level tremolo picking. GPIF names the stroke value `1/4` (four
+/// strokes per quarter) or `1/8` (eight), etc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TremoloPicking {
+    pub strokes_per_quarter: u8,
+}
+
+impl TremoloPicking {
+    pub fn from_gpif(text: &str) -> Option<Self> {
+        let (num, den) = text.trim().split_once('/')?;
+        if num.trim() != "1" { return None; }
+        let den: u8 = den.trim().parse().ok()?;
+        (2..=32).contains(&den).then_some(Self { strokes_per_quarter: den })
+    }
+    pub fn marks(self) -> u8 {
+        match self.strokes_per_quarter { 2 => 1, 4 => 2, 8 => 3, 16 => 4, _ => 5 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArpeggioDirection { Up, Down }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickStroke { Up, Down }
+
+/// Interval in semitones a harmonic sounds above the open string (natural)
+/// or above the stopped note (artificial/pinch/etc.). Guitar Pro stores the
+/// node as a (sometimes fractional) touch fret; these thresholds mirror its
+/// GPIF playback mapping. Unknown touch positions fall back to the stopped
+/// fret instead of silently becoming an octave harmonic.
+pub fn harmonic_interval(touch_fret: f32) -> i32 {
+    let v = touch_fret;
+    if !v.is_finite() { return 0; }
+    if (v - 2.4).abs() < 0.05 { return 36; }
+    if (v - 2.7).abs() < 0.05 { return 34; }
+    if v < 3.0 { return 0; }
+    if v <= 3.5 { 31 }
+    else if v <= 4.0 { 28 }
+    else if v <= 5.0 { 24 }
+    else if v <= 6.0 { 34 }
+    else if v <= 7.0 { 19 }
+    else if v <= 8.5 { 36 }
+    else if v <= 9.0 { 28 }
+    else if v <= 10.0 { 34 }
+    else if v <= 11.0 { 0 }
+    else if v <= 12.0 { 12 }
+    else if v < 14.0 { 0 }
+    else if v <= 15.0 { 34 }
+    else if v <= 16.0 { 28 }
+    else if v <= 17.0 { 36 }
+    else if v <= 18.0 { 0 }
+    else if v <= 19.0 { 19 }
+    else if v <= 21.0 { 0 }
+    else if v <= 22.0 { 36 }
+    else if v <= 24.0 { 24 }
+    else { 0 }
+}
+
 /// One drawn note.
 #[derive(Clone, Debug, Default)]
 pub struct NoteModel {
@@ -127,6 +255,18 @@ pub struct NoteModel {
     pub hopo_mark: Option<&'static str>,
     /// Palm-muted (P.M.) note: GPIF PalmMuted property.
     pub palm_muted: bool,
+    /// Harmonic type and touch fret, when this note is played as an overtone.
+    /// GPIF stores these as Harmonic/HarmonicType/HarmonicFret properties;
+    /// the written fret is the stopped position, not necessarily the sound.
+    pub harmonic: Option<HarmonicData>,
+    /// Left-hand vibrato child (`None` is represented by `Vibrato::None`).
+    pub vibrato: Vibrato,
+    /// Staccato / accents / tenuto bitmask from the note's `<Accent>` child.
+    pub accent: AccentFlags,
+    /// Alternate MIDI pitch for `<Trill>`, if this note is a trill.
+    pub trill: Option<u8>,
+    /// Per-note relative sounding duration (`<Duration>` child, usually absent).
+    pub relative_duration: Option<f32>,
     /// Bend curve, present when GPIF Bended is enabled.
     pub bend: Option<BendData>,
     /// Sliding techniques from GPIF's `Slide/Flags` bitmask (None = no slide).
@@ -157,6 +297,17 @@ pub struct BeatModel {
     pub palm_mute_start: bool,
     /// Last beat of a continuous palm-mute run.
     pub palm_mute_end: bool,
+    /// Beat-level tremolo picking density.
+    pub tremolo: Option<TremoloPicking>,
+    /// Explicit arpeggiated chord (`<Arpeggio>Up/Down</Arpeggio>`).
+    pub arpeggio: Option<ArpeggioDirection>,
+    /// Right-hand pick direction hint from Beat/Properties/PickStroke.
+    pub pick_stroke: Option<PickStroke>,
+    /// Unpitched dead slap / muted strum (`<DeadSlapped />`).
+    pub dead_slapped: bool,
+    /// Beat-level phrase legato endpoints (`<Legato origin/destination>`).
+    pub legato_origin: bool,
+    pub legato_destination: bool,
 }
 
 impl BeatModel {
@@ -282,6 +433,21 @@ impl ScoreModel {
                     .filter(|n| *n >= 0)
                     .filter_map(|n| note_map.get(&n).cloned())
                     .collect();
+                let dead_slapped = b.child("DeadSlapped").is_some();
+                let legato = b.child("Legato");
+                let legato_origin = legato.and_then(|l| l.attr("origin")).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                let legato_destination = legato.and_then(|l| l.attr("destination")).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                let tremolo = b.child_text("Tremolo").and_then(|s| TremoloPicking::from_gpif(&s));
+                let arpeggio = b.child_text("Arpeggio").and_then(|s| match s.trim() {
+                    "Up" => Some(ArpeggioDirection::Up),
+                    "Down" => Some(ArpeggioDirection::Down),
+                    _ => None,
+                });
+                let pick_stroke = b.child("Properties").and_then(|p| {
+                    p.children_named("Property").find(|pr| pr.attr("name") == Some("PickStroke"))
+                        .and_then(|pr| pr.child_text_ref("Direction"))
+                        .and_then(|s| match s.trim() { "Up" => Some(PickStroke::Up), "Down" => Some(PickStroke::Down), _ => None })
+                });
                 beat_index.insert(
                     id,
                     BeatModel {
@@ -289,7 +455,7 @@ impl ScoreModel {
                         duration,
                         dots,
                         tuplet,
-                        rest: notes.is_empty(),
+                        rest: notes.is_empty() && !dead_slapped,
                         notes,
                         beam: b.child_text("Beam").map(|s| s.trim().to_string()),
                         stem_orientation: b
@@ -299,6 +465,7 @@ impl ScoreModel {
                         slashed: b.child("Slashed").is_some(),
                         palm_mute_start: false,
                         palm_mute_end: false,
+                        tremolo, arpeggio, pick_stroke, dead_slapped, legato_origin, legato_destination,
                     },
                 );
             }
@@ -577,6 +744,9 @@ impl ScoreModel {
 fn note_from(n: &Element) -> NoteModel {
     let mut out = NoteModel::default();
     let mut bended = false;
+    let mut harmonic_enabled = false;
+    let mut harmonic_fret: Option<f32> = None;
+    let mut harmonic_type: Option<String> = None;
     let mut bend_origin_value: Option<f32> = None;
     let mut bend_middle_value: Option<f32> = None;
     let mut bend_dest_value: Option<f32> = None;
@@ -659,6 +829,22 @@ fn note_from(n: &Element) -> NoteModel {
                         out.palm_muted = true;
                     }
                 }
+                // GP8 harmonic notes keep the stopped Fret plus three extra
+                // properties. Midi is the stopped string pitch, not the audible
+                // overtone: the touch fret decides how far it rises.
+                "Harmonic" => {
+                    harmonic_enabled = prop.child("Enable").is_some()
+                        || prop.children.is_empty()
+                        || !prop.text.trim().is_empty();
+                }
+                "HarmonicFret" => {
+                    harmonic_fret = prop
+                        .child_text_ref("HFret")
+                        .and_then(|s| s.trim().parse::<f32>().ok());
+                }
+                "HarmonicType" => {
+                    harmonic_type = prop.child_text_ref("HType").map(|s| s.trim().to_string());
+                }
                 // Ghost: soft, pitched note. Dead/muted: unpitched "x" hit.
                 // Both were previously missed because GP8 stores them as
                 // properties / AntiAccent instead of <Ghost>/<Dead> children.
@@ -709,6 +895,22 @@ fn note_from(n: &Element) -> NoteModel {
             }
         }
     }
+    // Guitar Pro marks a harmonic with both Harmonic/Enable and a typed HType.
+    // Tolerate files that only carry the latter; NoHarmonic explicitly cancels
+    // an otherwise enabled property. A missing type on an enabled Harmonic is
+    // the legacy natural-harmonic form.
+    let parsed_type = harmonic_type.as_deref().map(HarmonicType::from_gpif);
+    let harmonic_kind = match parsed_type {
+        Some(Some(Some(kind))) => Some(kind),
+        None if harmonic_enabled => Some(HarmonicType::Natural),
+        _ => None,
+    };
+    if let Some(kind) = harmonic_kind {
+        out.harmonic = Some(HarmonicData {
+            kind,
+            fret: harmonic_fret.filter(|v| v.is_finite()),
+        });
+    }
     let tie = n.child("Tie");
     out.tie_origin = tie
         .and_then(|t| t.attr("origin"))
@@ -719,6 +921,24 @@ fn note_from(n: &Element) -> NoteModel {
         .map(|v| v == "true")
         .unwrap_or(false);
     // GPIF ghost notes are written by Guitar Pro as <AntiAccent>normal</AntiAccent>.
+    // Expressive children: vibrato depth, accent/staccato bitmask, trill target
+    // (absolute MIDI, not a fret), and the rare fine-duration percentage.
+    if let Some(v) = n.child_text_ref("Vibrato") {
+        out.vibrato = match v.trim().to_ascii_lowercase().as_str() {
+            "slight" => Vibrato::Slight,
+            "wide" => Vibrato::Wide,
+            _ => Vibrato::None,
+        };
+    }
+    if let Some(accent) = n.child_text_ref("Accent").and_then(|s| s.trim().parse::<u8>().ok()) {
+        out.accent = AccentFlags(accent & 0x1f);
+    }
+    if let Some(trill) = n.child_text_ref("Trill").and_then(|s| s.trim().parse::<i32>().ok()) {
+        if (0..=127).contains(&trill) { out.trill = Some(trill as u8); }
+    }
+    if let Some(relative) = n.child_text_ref("Duration").and_then(|s| s.trim().parse::<f32>().ok()) {
+        if relative.is_finite() && relative > 0.0 { out.relative_duration = Some(relative.clamp(0.01, 4.0)); }
+    }
     if let Some(anti) = n.child("AntiAccent") {
         if anti.text.trim().eq_ignore_ascii_case("normal") {
             out.ghost = true;
@@ -1141,6 +1361,72 @@ mod tests {
         assert_eq!((parsed[2].tone, parsed[2].octave), (Some(11), Some(4)), "omitted Tone + Flat = B/C-flat pitch class");
         assert_eq!((parsed[3].tone, parsed[3].octave), (Some(0), Some(6)), "unknown accidental still defaults to C");
         assert_eq!(parsed[4].tone, Some(11), "an explicit Tone is already chromatic and must not be altered again");
+    }
+
+    #[test]
+    fn parses_every_harmonic_family_touch_fret_and_playback_interval() {
+        let xml = r#"<GPIF><Notes>
+            <Note id="1"><Properties>
+                <Property name="Harmonic"><Enable /></Property>
+                <Property name="HarmonicFret"><HFret>7.000000</HFret></Property>
+                <Property name="HarmonicType"><HType>Natural</HType></Property>
+            </Properties></Note>
+            <Note id="2"><Properties>
+                <Property name="Harmonic"><Enable /></Property>
+                <Property name="HarmonicFret"><HFret>24.0</HFret></Property>
+                <Property name="HarmonicType"><HType>Pinch</HType></Property>
+            </Properties></Note>
+            <Note id="3"><Properties>
+                <Property name="Harmonic"><Enable /></Property>
+                <Property name="HarmonicType"><HType>Artificial</HType></Property>
+            </Properties></Note>
+            <Note id="4"><Properties>
+                <Property name="Harmonic"><Enable /></Property>
+                <Property name="HarmonicType"><HType>NoHarmonic</HType></Property>
+            </Properties></Note>
+        </Notes></GPIF>"#;
+        let root = gp_gpif::xml::parse(xml.as_bytes()).expect("harmonic fixture parses");
+        let notes: Vec<NoteModel> = root.child("Notes").unwrap().children_named("Note").map(note_from).collect();
+        assert_eq!(notes[0].harmonic, Some(HarmonicData { kind: HarmonicType::Natural, fret: Some(7.0) }));
+        assert_eq!(notes[1].harmonic, Some(HarmonicData { kind: HarmonicType::Pinch, fret: Some(24.0) }));
+        assert_eq!(notes[2].harmonic, Some(HarmonicData { kind: HarmonicType::Artificial, fret: None }));
+        assert_eq!(notes[3].harmonic, None, "NoHarmonic cancels the Harmonic property");
+        // Node-to-overtone table, as used by Guitar Pro's GPIF semantics.
+        for (touch, semitones) in [(2.4, 36), (2.7, 34), (3.2, 31), (4.0, 28), (5.0, 24), (6.0, 34), (7.0, 19), (8.5, 36), (12.0, 12), (24.0, 24)] {
+            assert_eq!(harmonic_interval(touch), semitones, "touch fret {touch}");
+        }
+        assert_eq!(harmonic_interval(-1.0), 0);
+        assert_eq!(harmonic_interval(f32::NAN), 0);
+        assert_eq!(HarmonicType::Natural.label(), "N.H.");
+        assert_eq!(HarmonicType::Pinch.label(), "P.H.");
+    }
+
+    #[test]
+    fn parses_vibrato_accents_trill_tremolo_arpeggio_pickstroke_and_dead_slap() {
+        let xml = r#"<GPIF><Notes><Note id="1">
+            <Vibrato>Wide</Vibrato><Accent>9</Accent><Trill>73</Trill><Duration>0.75</Duration>
+            <Properties><Property name="String"><String>3</String></Property><Property name="Fret"><Fret>13</Fret></Property><Property name="Midi"><Number>72</Number></Property></Properties>
+        </Note></Notes>
+        <Beats><Beat id="10"><Tremolo>1/8</Tremolo><Legato origin="true" destination="false" /><Arpeggio>Up</Arpeggio><DeadSlapped />
+            <Properties><Property name="PickStroke"><Direction>Up</Direction></Property></Properties><Notes>1</Notes>
+        </Beat></Beats><Voices><Voice id="3"><Beats>10</Beats></Voice></Voices><Bars><Bar id="7"><Voices>3</Voices></Bar></Bars></GPIF>"#;
+        let root = gp_gpif::xml::parse(xml.as_bytes()).expect("expressive fixture parses");
+        let model = ScoreModel::from_dom(&root).expect("expressive model parses");
+        let beat = &model.bars.get(&7).expect("bar").voices[0][0];
+        let note = &beat.notes[0];
+        assert_eq!(note.vibrato, Vibrato::Wide);
+        assert_eq!(note.accent, AccentFlags(9));
+        assert!(note.accent.is_staccato() && note.accent.is_accent() && !note.accent.is_strong());
+        assert_eq!(note.trill, Some(73));
+        assert!((note.relative_duration.unwrap() - 0.75).abs() < 1e-6);
+        assert_eq!(beat.tremolo, Some(TremoloPicking { strokes_per_quarter: 8 }));
+        assert_eq!(beat.tremolo.unwrap().marks(), 3);
+        assert_eq!(beat.arpeggio, Some(ArpeggioDirection::Up));
+        assert_eq!(beat.pick_stroke, Some(PickStroke::Up));
+        assert!(beat.dead_slapped && !beat.rest);
+        assert!(beat.legato_origin && !beat.legato_destination);
+        assert_eq!(TremoloPicking::from_gpif("1/16"), Some(TremoloPicking { strokes_per_quarter: 16 }));
+        assert_eq!(TremoloPicking::from_gpif("junk"), None);
     }
 
     #[test]

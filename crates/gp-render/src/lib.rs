@@ -31,7 +31,7 @@ pub use layout::{
     StaffChoice, SystemGeom, BARLINE_W_MM, GRAND_STAFF_SHIFT_MM, PX_PER_MM,
 };
 pub use timeline::{PlayStep, Playback};
-pub use model::{BeatModel, NoteModel, ScoreModel, TrackModel};
+pub use model::{AccentFlags, ArpeggioDirection, BeatModel, HarmonicData, HarmonicType, NoteModel, PickStroke, ScoreModel, TrackModel, TremoloPicking, Vibrato};
 
 /// Render one page of a score.
 pub fn render(path: &Path, opts: &RenderOptions) -> Result<(Page, String)> {

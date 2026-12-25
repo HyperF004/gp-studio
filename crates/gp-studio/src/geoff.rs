@@ -1,21 +1,76 @@
 //! Geoff's Guitar DI, per-string playback of the bundled CC BY 4.0 samples.
+use gp_render::model::HarmonicType;
 use gp_sound::{MidiEvent, MidiMessage};
 use std::sync::OnceLock;
 
-#[derive(Clone, Copy, Default, Debug)]
-pub struct Articulation(u8);
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
+pub struct Articulation(u16);
 
 impl Articulation {
-    pub fn string(self) -> u8 { self.0 & 7 }
+    pub fn string(self) -> u8 { (self.0 & 7) as u8 }
+    fn code(kind: HarmonicType) -> u16 {
+        match kind {
+            HarmonicType::Natural => 1,
+            HarmonicType::Artificial => 2,
+            HarmonicType::Pinch => 3,
+            HarmonicType::Tap => 4,
+            HarmonicType::Semi => 5,
+            HarmonicType::Feedback => 6,
+        }
+    }
     pub fn new(string: i32, mute: bool, legato: bool, dead: bool) -> Self {
         // GPIF counts up from the lowest string; the SFZ uses guitar numbering.
-        let s = if (0..6).contains(&string) { (6-string) as u8 } else { 0 };
-        Self(s | (mute as u8)<<3 | (legato as u8)<<4 | (dead as u8)<<5)
+        let s = if (0..6).contains(&string) { (6-string) as u16 } else { 0 };
+        Self(s | (mute as u16)<<3 | (legato as u16)<<4 | (dead as u16)<<5)
     }
 
-    // Reserve the top byte for articulation; the low 56 bits identify the attack.
+    /// Tag the harmonic family alongside the string/legato flags. The harmonic
+    /// renderer reads this from the note id on the audio thread; Facet and the
+    /// sampled guitar ignore harmonic events and leave them to that renderer.
+    pub fn with_harmonic(mut self, kind: Option<HarmonicType>) -> Self {
+        self.0 = (self.0 & !(0x0f << 6)) | (kind.map(Self::code).unwrap_or(0) << 6);
+        self
+    }
+
+    pub fn harmonic(self) -> Option<HarmonicType> {
+        match (self.0 >> 6) & 0x0f {
+            1 => Some(HarmonicType::Natural),
+            2 => Some(HarmonicType::Artificial),
+            3 => Some(HarmonicType::Pinch),
+            4 => Some(HarmonicType::Tap),
+            5 => Some(HarmonicType::Semi),
+            6 => Some(HarmonicType::Feedback),
+            _ => None,
+        }
+    }
+
+    pub fn is_mute(self) -> bool { self.0 & 8 != 0 }
+    pub fn is_legato(self) -> bool { self.0 & 16 != 0 }
+    pub fn is_dead(self) -> bool { self.0 & 32 != 0 }
+    /// Mark a generated continuation (trill return, legato slide) as a
+    /// hammer-on/pull-off rather than a fresh pick.
+    pub fn with_legato(mut self, legato: bool) -> Self {
+        self.0 = (self.0 & !16) | ((legato as u16) << 4);
+        self
+    }
+
+    // Reserve the top 16 bits for performance articulation; low 48 identify attack.
     pub fn tag(self, id: u64) -> u64 {
-        (id & 0x00ff_ffff_ffff_ffff) | (self.0 as u64)<<56
+        (id & 0x0000_ffff_ffff_ffff) | ((self.0 as u64) << 48)
+    }
+
+    pub fn from_tag(id: u64) -> Self {
+        Self(((id >> 48) & 0xffff) as u16)
+    }
+}
+
+/// True for a harmonic attack/release (both carry the same tagged note id).
+pub fn event_is_harmonic(message: &MidiMessage) -> bool {
+    match message {
+        MidiMessage::NoteOn { note_id: Some(id), .. } | MidiMessage::NoteOff { note_id: Some(id), .. } => {
+            Articulation::from_tag(*id).harmonic().is_some()
+        }
+        _ => false,
     }
 }
 
@@ -70,17 +125,18 @@ impl Player {
         match message {
             MidiMessage::NoteOn { channel,key,velocity,note_id } if velocity>0 => {
                 let id=note_id.unwrap_or_default();
-                let flags=(id>>56) as u8;
-                let string=match flags&7 {
+                let art=Articulation::from_tag(id);
+                if art.harmonic().is_some() { return; }
+                let string=match art.string() {
                     s @ 1..=6=>s,
                     _=>[64,59,55,50,45,40].iter().position(|&k|key>=k).unwrap_or(5) as u8+1,
                 };
                 let i=(string-1) as usize;
-                let dead=flags&32!=0;
+                let dead=art.is_dead();
                 let picked=match velocity {1..=42=>0,43..=84=>1,_=>2};
-                let kind=if dead {4} else if flags&8!=0 {
+                let kind=if dead {4} else if art.is_mute() {
                     if velocity>=50 {4} else {3}
-                } else if flags&16!=0 && self.previous[i]!=0 {
+                } else if art.is_legato() && self.previous[i]!=0 {
                     if key>self.previous[i] {5} else {6}
                 } else {picked};
                 self.previous[i]=key;

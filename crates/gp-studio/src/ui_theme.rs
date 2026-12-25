@@ -173,6 +173,83 @@ pub fn setup_look(ctx: &egui::Context) {
     });
 }
 
+/// Workspace and effect editor colours. Pedal artwork uses the pack palette.
+pub(crate) mod studio {
+    pub use super::*;
+    pub const STAGE: Color32 = Color32::from_rgb(17, 25, 35);
+    pub const SURFACE_0: Color32 = Color32::from_rgb(20, 34, 53);
+    pub const SURFACE_1: Color32 = Color32::from_rgb(25, 43, 66);
+    pub const SURFACE_2: Color32 = Color32::from_rgb(32, 52, 77);
+    pub const SURFACE_3: Color32 = Color32::from_rgb(48, 69, 96);
+    pub const SURFACE_4: Color32 = Color32::from_rgb(67, 92, 118);
+    pub const LINE: Color32 = Color32::from_rgb(41, 62, 88);
+    pub const LINE_STRONG: Color32 = Color32::from_rgb(82, 108, 134);
+    pub const TEXT: Color32 = Color32::from_rgb(205, 215, 225);
+    pub const TEXT_SOFT: Color32 = Color32::from_rgb(182, 197, 212);
+    pub const MUTED: Color32 = Color32::from_rgb(153, 174, 195);
+    pub const MUTED_2: Color32 = Color32::from_rgb(137, 159, 181);
+    pub const ACCENT: Color32 = Color32::from_rgb(199, 158, 103);
+    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(215, 184, 136);
+    pub const ACCENT_PRESSED: Color32 = Color32::from_rgb(128, 101, 72);
+    pub const ACCENT_SOFT: Color32 = Color32::from_rgb(38, 62, 89);
+    pub const ACCENT_DARK: Color32 = Color32::from_rgb(23, 32, 43);
+    pub const RED: Color32 = Color32::from_rgb(220, 130, 121);
+    pub const AMBER: Color32 = Color32::from_rgb(199, 158, 103);
+
+    pub const METER_GREEN: Color32 = Color32::from_rgb(64, 175, 107);
+    pub const SAND: Color32 = Color32::from_rgb(173, 159, 137);
+    pub const TRANSPORT_INK: Color32 = Color32::from_rgb(25, 30, 37);
+    pub const COPPER: Color32 = Color32::from_rgb(100, 51, 31);
+    pub const SAND_RAIL: Color32 = Color32::from_rgb(136, 122, 102);
+
+    pub fn transport_style(ui: &mut egui::Ui) {
+        let v = ui.visuals_mut();
+        *v = egui::Visuals::light();
+        v.override_text_color = Some(TRANSPORT_INK);
+        v.panel_fill = SAND;
+        v.window_fill = SAND;
+        v.selection.bg_fill = Color32::from_rgb(153, 135, 110);
+        v.selection.stroke = Stroke::new(1., COPPER);
+        let w = &mut v.widgets;
+        for (widget, fill) in [
+            (&mut w.inactive, SAND),
+            (&mut w.hovered, Color32::from_rgb(187, 174, 153)),
+            (&mut w.active, Color32::from_rgb(160, 143, 119)),
+            (&mut w.open, Color32::from_rgb(160, 143, 119)),
+        ] {
+            widget.bg_fill = fill;
+            widget.weak_bg_fill = fill;
+            widget.bg_stroke = Stroke::NONE;
+            widget.fg_stroke = Stroke::new(1., TRANSPORT_INK);
+            widget.corner_radius = egui::CornerRadius::same(4);
+        }
+    }
+
+    pub fn workspace_style(ui: &mut egui::Ui) {
+        let v = ui.visuals_mut();
+        v.override_text_color = Some(TEXT);
+        v.panel_fill = SURFACE_1;
+        v.window_fill = SURFACE_1;
+        v.window_stroke = Stroke::new(1., LINE_STRONG);
+        v.selection.bg_fill = ACCENT_SOFT;
+        v.selection.stroke = Stroke::new(1., ACCENT);
+        v.hyperlink_color = ACCENT;
+        let w = &mut v.widgets;
+        for (widget, fill) in [
+            (&mut w.noninteractive, SURFACE_1),
+            (&mut w.inactive, SURFACE_2),
+            (&mut w.hovered, SURFACE_3),
+            (&mut w.active, SURFACE_4),
+            (&mut w.open, ACCENT_SOFT),
+        ] {
+            widget.bg_fill = fill;
+            widget.weak_bg_fill = fill;
+            widget.corner_radius = egui::CornerRadius::same(5);
+        }
+        w.noninteractive.bg_stroke = Stroke::new(1., LINE);
+    }
+}
+
 /// Real bold font (YaHei Bold) for titles, buttons and key values.
 pub fn bold(text: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(text.into()).font(FontId::new(size, FontFamily::Name(FAMILY_BOLD.into()))).color(color)

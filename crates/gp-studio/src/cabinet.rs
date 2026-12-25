@@ -75,6 +75,33 @@ mod tests {
     }
 
     #[test]
+    fn builtin_presets_retain_presence_and_air() {
+        for preset in 0..3 {
+            let mut cab = Cabinet::new(48000, Settings {
+                preset, low: 20., high: 20000., mix: 100., ..Default::default()
+            }).unwrap();
+            let mut left = vec![0.; 4096];
+            let mut right = left.clone();
+            left[0] = 1.;
+            cab.process(&mut left, &mut right);
+            let gain = |hz: f32| -> f64 {
+                let (mut re, mut im) = (0., 0.);
+                for (i, &x) in left.iter().enumerate() {
+                    let a = 2. * std::f32::consts::PI * hz * i as f32 / 48000.;
+                    re += x * a.cos();
+                    im += x * a.sin();
+                }
+                f64::from(re).hypot(f64::from(im))
+            };
+            let db = |hz: f32| 20.0 * (gain(hz) / gain(1000.)).log10();
+            let presence = db(6000.);
+            let air = db(10000.);
+            assert!(presence > -8.0, "preset {preset} loses its 6 kHz bite: {presence:.1} dB");
+            assert!(air > -20.0, "preset {preset} loses too much 10 kHz air: {air:.1} dB");
+        }
+    }
+
+    #[test]
     fn load_wav_and_resample() {
         let path = std::env::temp_dir().join(format!("箱体-{}.wav", std::process::id()));
         let mut wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();

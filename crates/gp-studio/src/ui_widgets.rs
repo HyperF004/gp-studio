@@ -5,7 +5,7 @@
 use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Response, Sense, Stroke, Ui, Vec2};
 use std::f32::consts::PI;
 
-use crate::ui_theme::*;
+use crate::ui_theme::studio::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
@@ -178,11 +178,11 @@ pub fn text_button(ui: &mut Ui, label: &str, size: Vec2, font_size: f32, tone: B
             if !enabled {
                 (SURFACE_2, MUTED_2)
             } else if pressed {
-                (ACCENT_PRESSED, Color32::WHITE)
+                (ACCENT_PRESSED, ACCENT_DARK)
             } else if hovered {
-                (ACCENT_HOVER, Color32::WHITE)
+                (ACCENT_HOVER, ACCENT_DARK)
             } else {
-                (ACCENT, Color32::WHITE)
+                (ACCENT, ACCENT_DARK)
             }
         }
         ButtonTone::Soft => {
@@ -245,7 +245,7 @@ pub fn toggle_chip(ui: &mut Ui, label: &str, on: &mut bool, enabled: bool) -> bo
     let (track_fill, knob_fill) = if !enabled {
         (SURFACE_2, SURFACE_4)
     } else if *on {
-        (ACCENT, Color32::WHITE)
+        (ACCENT, ACCENT_DARK)
     } else if hovered {
         (SURFACE_4, Color32::WHITE)
     } else {
@@ -287,15 +287,15 @@ pub fn flat_slider(ui: &mut Ui, value: &mut f32, width: f32, height: f32, enable
     ui.painter().rect_filled(track, 2.0, base);
     if v > 0.0 {
         let fill = egui::Rect::from_min_max(track.min, Pos2::new(track.left() + track.width() * v, track.max.y));
-        ui.painter().rect_filled(fill, 2.0, if enabled { if dim { ACCENT_PRESSED } else { ACCENT } } else { LINE_STRONG });
+        ui.painter().rect_filled(fill, 2.0, if enabled { if dim { MUTED_2 } else { MUTED } } else { LINE_STRONG });
     }
     let hx = track.left() + track.width() * v;
     let hovered = enabled && resp.hovered();
-    let r = if hovered || resp.dragged() { 7.0 } else { 6.0 };
+    let r = if hovered || resp.dragged() { 5.5 } else { 4.0 };
     let center = Pos2::new(hx, rect.center().y);
     // White thumb with a soft shadow edge only (flat, no tinted halo).
     ui.painter().circle_filled(center + Vec2::new(0.0, 0.8), r, Color32::from_black_alpha(70));
-    ui.painter().circle_filled(center, r, if enabled { Color32::WHITE } else { MUTED_2 });
+    ui.painter().circle_filled(center, r, if enabled { TEXT_SOFT } else { MUTED_2 });
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

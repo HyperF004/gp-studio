@@ -49,7 +49,8 @@ impl Default for PedalSettings {
 }
 
 /// Global app settings (not per-score): the physical-modeling guitar
-/// (SONFORM: Facet) on/off switch and the WT-Duskboard pedal chain state.
+/// (SONFORM: Facet) on/off switch, master smart-mix processor and the
+/// WT-Duskboard pedal chain state.
 /// Lives next to `scores` in the same preferences file; old files without
 /// these fields load with defaults (Facet on, chain defaults).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -59,6 +60,19 @@ pub struct AppSettings {
     /// Off: every track, electric guitars included, plays through the
     /// SoundFont (the original behavior).
     pub facet_enabled: bool,
+    /// Master bus smart-mix assistant (adaptive loudness, tonal balance and
+    /// gentle bass focus). Defaults on for a controlled, clear first listen.
+    pub auto_mix: bool,
+    /// Parallel tube-style overtone richness on the guitar DI, 0..=1.
+    /// Default 0.55 adds audible upper partials without changing pitch/notation.
+    pub overtone_amount: f32,
+    /// Short plectrum/finger-contact noise on explicit guitar attacks, 0..=1.
+    /// Default 0.4 adds a controlled click before pedals and cabinet.
+    pub pick_noise_amount: f32,
+    /// Bright steel-string upper partials on the guitar DI, 0..=1.
+    /// Default 0.5: clearly more shimmer than the warm physical model, with
+    /// headroom to darken completely (0) or push the hardness further.
+    pub steel_string_amount: f32,
     /// Facet bus gain compensation (the DI signal is quieter than SF2).
     pub facet_gain_db: f32,
     /// Post-note-off fade time in milliseconds. The engine lets released
@@ -83,6 +97,10 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             facet_enabled: true,
+            auto_mix: true,
+            overtone_amount: 0.55,
+            pick_noise_amount: 0.4,
+            steel_string_amount: 0.5,
             facet_gain_db: 0.0,
             facet_release_ms: 90.0,
             pedals: BTreeMap::new(),
@@ -109,6 +127,9 @@ pub type ScorePedals = BTreeMap<usize, TrackPedals>;
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Preferences {
+    /// Height of the scrollable track list in logical points. None fits up to four rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mixer_height: Option<f32>,
     // Independent of the bounded recent mixer/view history.
     pub score_pedals: BTreeMap<String, ScorePedals>,
     pub scores: BTreeMap<String, ScoreSettings>,
@@ -189,6 +210,10 @@ mod tests {
         // New shape: facet switch + pedal chain state survive a round-trip.
         let mut prefs = Preferences::default();
         prefs.app.facet_enabled = false;
+        prefs.app.auto_mix = false;
+        prefs.app.overtone_amount = 0.8;
+        prefs.app.pick_noise_amount = 0.25;
+        prefs.app.steel_string_amount = 0.65;
         prefs.app.facet_gain_db = 3.5;
         prefs.app.facet_release_ms = 40.0;
         prefs.app.pedals.insert(
@@ -201,6 +226,10 @@ mod tests {
         // Old files (no `app` field) load with Facet enabled and defaults.
         let old: Preferences = serde_json::from_str(r#"{"scores":{}}"#).unwrap();
         assert!(old.app.facet_enabled);
+        assert!(old.app.auto_mix, "smart mix defaults on for legacy preferences");
+        assert!((old.app.overtone_amount - 0.55).abs() < 1e-6, "legacy preferences get the default overtone richness");
+        assert!((old.app.pick_noise_amount - 0.4).abs() < 1e-6, "legacy preferences get the default pick noise");
+        assert!((old.app.steel_string_amount - 0.5).abs() < 1e-6, "legacy preferences get the default steel-string sheen");
         assert_eq!(old.app.facet_release_ms, 90.0);
         assert!(old.app.pedals.is_empty());
     }

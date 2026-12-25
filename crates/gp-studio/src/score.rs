@@ -69,7 +69,21 @@ pub struct TrackPitch {
     /// Dead / muted (x-notehead) guitar hit: unpitched percussive string attack.
     /// It is routed to the GM Muted Guitar channel as a short, soft sound.
     pub dead: bool,
+    pub vibrato: model::Vibrato,
+    pub trill: Option<TrillPlay>,
+    pub tremolo: Option<TremoloPlay>,
+    pub arpeggio: Option<model::ArpeggioDirection>,
+    pub pick_stroke: Option<model::PickStroke>,
 }
+
+/// Rapid upper-neighbour alternation for a trill. `step_sec` is measured in
+/// original score seconds; the scheduler divides it by playback speed.
+#[derive(Clone, Copy, Debug)]
+pub struct TrillPlay { pub alternate: u8, pub step_sec: f64 }
+
+/// Repeated plucks for beat-level tremolo picking.
+#[derive(Clone, Copy, Debug)]
+pub struct TremoloPlay { pub step_sec: f64 }
 
 #[derive(Clone, Debug)]
 pub struct TrackNote {
@@ -88,6 +102,11 @@ struct PitchEvent {
     bend: Option<model::BendData>,
     beat_sec: f64,
     dead: bool,
+    vibrato: model::Vibrato,
+    trill: Option<TrillPlay>,
+    tremolo: Option<TremoloPlay>,
+    arpeggio: Option<model::ArpeggioDirection>,
+    pick_stroke: Option<model::PickStroke>,
 }
 
 #[derive(Clone, Debug)]
@@ -285,6 +304,25 @@ fn drum_note(element: Option<i32>, variation: Option<i32>) -> Option<i32> {
 /// explicit Midi (GP8 .gp), string+fret with the track tuning (GPX guitars and
 /// basses), Tone+Octave (GPX synth/voice/piano), or TransposedPitch (older GPIF).
 fn note_sounding_midi(n: &model::NoteModel, tuning: &[i32], transposition: i32, drum: bool) -> Option<i32> {
+    // A harmonic's GPIF Midi is the stopped/open string before the overtone.
+    // Compute the audible pitch from the touched node just as Guitar Pro does:
+    // natural harmonics count from the open string, all other families from the
+    // fretted note. Low-E fret 7 natural => B3 (59), not stopped B2 (47); a
+    // B-string fret-4 pinch at HFret 24 => D#6 (87), not D#4 (63).
+    if let (Some(h), false) = (n.harmonic, drum) {
+        let interval = model::harmonic_interval(h.fret.unwrap_or(0.0));
+        let open = tuning.get(n.string.max(0) as usize).copied();
+        let sounded = if h.kind == model::HarmonicType::Natural {
+            open.map(|base| base + interval)
+                .or_else(|| n.midi.zip(n.fret).map(|(m, f)| m - f + interval))
+        } else {
+            open.zip(n.fret).map(|(base, fret)| base + fret + interval)
+                .or_else(|| n.midi.map(|m| m + interval))
+        };
+        if let Some(midi) = sounded {
+            return Some(midi);
+        }
+    }
     if let Some(m) = n.midi {
         return Some(m);
     }
@@ -353,6 +391,10 @@ fn build_track_audio(
                 ties.resize(bar.voices.len(), std::collections::HashMap::new());
             }
             for (vi, voice) in bar.voices.iter().enumerate() {
+                // A legato slide's destination is joined without a fresh pick.
+                // Remember the previous note's slide flag per string as beats
+                // advance; chords and other strings stay independent.
+                let mut legato_slide_pending: std::collections::HashMap<i32, bool> = std::collections::HashMap::new();
                 // Beat offsets in seconds relative to the start of this bar.
                 let mut offsets: Vec<f64> = Vec::with_capacity(voice.len());
                 let mut relative = 0.0f64;
@@ -363,11 +405,31 @@ fn build_track_audio(
                 let bar_end = clock.start_sec + relative;
                 for (bi, beat) in voice.iter().enumerate() {
                     let dur_sec = beat.duration.to_f64() * 60.0 / clock.bpm;
+                    let quarter_sec = if beat.duration.to_f64() > 0.0 { dur_sec / beat.duration.to_f64() } else { 0.5 };
                     if beat.rest || dur_sec <= 0.0 {
                         continue;
                     }
                     let beat_start = clock.start_sec + offsets[bi];
+                    // A GP slap can live on a beat with no <Notes> reference at
+                    // all (just <DeadSlapped/>). Turn that notation-only event
+                    // into a damped three-low-string body hit so it is audible
+                    // on the guitar sources instead of disappearing as a rest.
+                    if beat.dead_slapped && beat.notes.is_empty() && !drum {
+                        let strings = tuning.len().min(3);
+                        for string in 0..strings {
+                            pitch_notes.push(PitchEvent {
+                                start: beat_start, dur: dur_sec.min(0.12),
+                                pitch: tuning[string], velocity: 1.05, bend: None, beat_sec: dur_sec, dead: true,
+                                guitar: crate::geoff::Articulation::new(string as i32, false, false, true),
+                                vibrato: model::Vibrato::None, trill: None, tremolo: None,
+                                arpeggio: beat.arpeggio, pick_stroke: beat.pick_stroke,
+                            });
+                        }
+                    }
                     for n in &beat.notes {
+                        let from_legato_slide = legato_slide_pending
+                            .insert(n.string, n.slide.is_some_and(|s| s.legato))
+                            .unwrap_or(false);
                         let Some(pitch) = note_sounding_midi(n, &tuning, transposition, drum)
                             .filter(|m| (0..=127).contains(m))
                         else {
@@ -378,7 +440,7 @@ fn build_track_audio(
                         // the original string's pitch as the trigger key and emit
                         // a short, soft damped-string attack on the Muted Guitar
                         // channel. Ties, bends and Let Ring do not apply to it.
-                        if n.dead && !drum {
+                        if (n.dead || beat.dead_slapped) && !drum {
                             let key = tuning
                                 .get(n.string.max(0) as usize)
                                 .copied()
@@ -388,11 +450,14 @@ fn build_track_audio(
                                 start: beat_start,
                                 dur: dur_sec.clamp(0.055, 0.14),
                                 pitch: key,
-                                velocity: 0.78,
+                                velocity: if beat.dead_slapped { 1.05 } else { 0.78 },
                                 bend: None,
                                 beat_sec: dur_sec,
                                 dead: true,
                                 guitar: crate::geoff::Articulation::new(n.string as i32, false, false, true),
+                                vibrato: model::Vibrato::None, trill: None,
+                                tremolo: if drum { None } else { beat.tremolo.map(|t| TremoloPlay { step_sec: (quarter_sec / t.strokes_per_quarter.max(1) as f64).clamp(0.012, 0.5) }) },
+                                arpeggio: beat.arpeggio, pick_stroke: beat.pick_stroke,
                             });
                             continue;
                         }
@@ -411,7 +476,7 @@ fn build_track_audio(
                             }
                             // Orphan destination (missing origin): play as a normal note.
                         }
-                        let mut dur = dur_sec;
+                        let mut dur = dur_sec * n.relative_duration.unwrap_or(1.0) as f64;
                         // Guitar Pro's Let Ring: keep the note sounding until the
                         // next note on the same string in this voice, or the bar end.
                         if n.let_ring && !drum {
@@ -439,17 +504,34 @@ fn build_track_audio(
                         let palm_muted = n.palm_muted && !drum;
                         let tapped = n.tapped && !drum;
                         let hopo_destination = n.hopo_destination && !drum;
+                        let beat_legato = beat.legato_destination && !drum;
                         if palm_muted {
                             // P.M.: softer, damped chug rather than full ringing sustain.
                             velocity *= 0.58;
                             dur = (dur * 0.70).max(0.06);
                         } else if tapped {
                             velocity *= 0.90;
-                        } else if hopo_destination {
+                        } else if hopo_destination || beat_legato {
                             // Hammer-on/pull-off is not a fresh pick attack: use a
                             // softer legato attack over the previous note's release.
                             velocity *= 0.68;
                         }
+                        // Expressive note articulations. Staccato shortens the
+                        // held lifetime; accents shape attack weight; tenuto keeps
+                        // the full written value. The bitmask may combine a dot
+                        // with an accent.
+                        if n.accent.is_strong() { velocity *= 1.32; }
+                        else if n.accent.is_accent() { velocity *= 1.20; }
+                        if n.accent.is_tenuto() { velocity *= 1.04; dur = dur.max(dur_sec); }
+                        if n.accent.is_staccatissimo() { dur = (dur * 0.25).max(0.045); velocity *= 1.06; }
+                        else if n.accent.is_staccato() { dur = (dur * 0.50).max(0.065); velocity *= 1.04; }
+                        let vibrato = if drum { model::Vibrato::None } else { n.vibrato };
+                        let trill = if drum || pitch == n.trill.unwrap_or(255) as i32 { None } else {
+                            n.trill.map(|alternate| TrillPlay { alternate, step_sec: (quarter_sec * 0.25).clamp(0.035, 0.22) })
+                        };
+                        let tremolo = if drum || trill.is_some() { None } else {
+                            beat.tremolo.map(|t| TremoloPlay { step_sec: (quarter_sec / t.strokes_per_quarter.max(1) as f64).clamp(0.012, 0.5) })
+                        };
                         let idx = pitch_notes.len();
                         pitch_notes.push(PitchEvent {
                             start: beat_start,
@@ -459,7 +541,13 @@ fn build_track_audio(
                             bend: if drum { None } else { n.bend },
                             beat_sec: dur_sec,
                             dead: false,
-                            guitar: crate::geoff::Articulation::new(n.string as i32, palm_muted, hopo_destination, false),
+                            guitar: crate::geoff::Articulation::new(n.string as i32, palm_muted, hopo_destination || beat_legato || from_legato_slide, false)
+                                .with_harmonic(if drum { None } else { n.harmonic.map(|h| h.kind) }),
+                            vibrato,
+                            trill,
+                            tremolo,
+                            arpeggio: beat.arpeggio,
+                            pick_stroke: beat.pick_stroke,
                         });
                         if n.tie_origin {
                             ties[vi].insert(pitch, idx);
@@ -482,14 +570,19 @@ fn build_track_audio(
                 beat_sec: e.beat_sec,
                 dead: e.dead,
                 guitar: e.guitar,
+                vibrato: e.vibrato,
+                trill: e.trill,
+                tremolo: e.tremolo,
+                arpeggio: e.arpeggio,
+                pick_stroke: e.pick_stroke,
             };
             grouped.entry((e.start.to_bits(), e.dur.to_bits())).or_default().push(p);
         }
         let mut notes: Vec<TrackNote> = grouped
             .into_iter()
             .map(|((start_bits, dur_bits), mut pitches)| {
-                pitches.sort_by_key(|p| (p.midi, p.guitar.string()));
-                pitches.dedup_by_key(|p| (p.midi, p.guitar.string()));
+                pitches.sort_by_key(|p| (p.midi, p.guitar.string(), p.guitar.harmonic().is_some()));
+                pitches.dedup_by_key(|p| (p.midi, p.guitar.string(), p.guitar.harmonic().is_some()));
                 TrackNote { start: f64::from_bits(start_bits), dur: f64::from_bits(dur_bits), pitches }
             })
             .collect();
@@ -824,5 +917,75 @@ mod tests {
         let first_bass_start = bass_onsets.iter().copied().fold(f64::INFINITY, f64::min);
         let first_bass_audio = piano.notes.iter().filter(|n| n.pitches.iter().any(|p| written[1].contains(&p.midi) && !written[0].contains(&p.midi))).map(|n| n.start).fold(f64::INFINITY, f64::min);
         assert!((first_bass_audio - first_bass_start).abs() < 1e-6, "left-hand first attack is scheduled at its written onset: {first_bass_audio} vs {first_bass_start}");
+    }
+
+    #[test]
+    fn harmonics_use_the_overtone_pitch_and_carry_their_family_to_the_lane() {
+        let tuning = [40, 45, 50, 55, 59, 64];
+        let mut natural = model::NoteModel::default();
+        natural.string = 0;
+        natural.fret = Some(7);
+        natural.midi = Some(47); // GPIF's stopped-string Midi, not B3.
+        natural.harmonic = Some(model::HarmonicData { kind: model::HarmonicType::Natural, fret: Some(7.0) });
+        assert_eq!(note_sounding_midi(&natural, &tuning, 0, false), Some(59), "low E + natural 7th node = B3");
+        let natural_art = crate::geoff::Articulation::new(0, false, false, false)
+            .with_harmonic(natural.harmonic.map(|h| h.kind));
+        assert_eq!(crate::geoff::Articulation::from_tag(natural_art.tag(77)), natural_art);
+        assert_eq!(natural_art.harmonic(), Some(model::HarmonicType::Natural));
+
+        let mut pinch = model::NoteModel::default();
+        pinch.string = 4; // B string
+        pinch.fret = Some(4);
+        pinch.midi = Some(63);
+        pinch.harmonic = Some(model::HarmonicData { kind: model::HarmonicType::Pinch, fret: Some(24.0) });
+        assert_eq!(note_sounding_midi(&pinch, &tuning, 0, false), Some(87), "B3 + fret 4 + HFret24 = D#6");
+        let pinch_art = crate::geoff::Articulation::new(4, false, false, false)
+            .with_harmonic(pinch.harmonic.map(|h| h.kind));
+        assert!(crate::geoff::event_is_harmonic(&gp_sound::MidiMessage::NoteOn { channel: 0, key: 87, velocity: 100, note_id: Some(pinch_art.tag(9)) }));
+        assert!(!crate::geoff::event_is_harmonic(&gp_sound::MidiMessage::NoteOn { channel: 0, key: 63, velocity: 100, note_id: Some(crate::geoff::Articulation::new(4, false, false, false).tag(9)) }));
+    }
+
+    #[test]
+    fn real_guitar_pro_harmonics_survive_into_scheduled_audio() {
+        let path = Path::new(r"E:\re-guitarpro\out\export\MIDI\revalidate\dot_tuplet.gp");
+        if !path.exists() { return; }
+        let doc = load_score_for_app(path).expect("real harmonic fixture loads");
+        let found = doc.tracks_audio.iter().flat_map(|t| t.notes.iter()).flat_map(|n| n.pitches.iter())
+            .any(|p| p.midi == 59 && p.guitar.harmonic() == Some(model::HarmonicType::Natural));
+        assert!(found, "the low-E natural harmonic must be scheduled as B3 (59), not stopped B2 (47)");
+    }
+
+    #[test]
+    fn real_guitar_pro_expressive_techniques_reach_scheduled_audio() {
+        let path = Path::new(r"F:\guitar tab\Guitar Pro File\星座になれたら.gp");
+        if !path.exists() { return; }
+        let doc = load_score_for_app(path).expect("expressive real fixture loads");
+        let pitches: Vec<&TrackPitch> = doc.tracks_audio.iter().flat_map(|t| t.notes.iter()).flat_map(|n| n.pitches.iter()).collect();
+        assert!(pitches.iter().any(|p| p.vibrato == model::Vibrato::Slight), "note vibrato survives parsing");
+        assert!(pitches.iter().any(|p| p.trill.is_some_and(|t| t.alternate == 73 && t.step_sec > 0.0)), "trill keeps its absolute alternate MIDI and timing");
+        assert!(pitches.iter().any(|p| p.velocity > 1.0), "accent shaping reaches the scheduled velocity");
+    }
+
+    #[test]
+    fn real_guitar_pro_tremolo_arpeggio_pickstroke_and_slap_reach_audio() {
+        let expressive = Path::new(r"F:\guitar tab\Guitar Pro File\さよならテンダー.gp");
+        if expressive.exists() {
+            let doc = load_score_for_app(expressive).expect("tremolo/arpeggio fixture loads");
+            let pitches: Vec<&TrackPitch> = doc.tracks_audio.iter().flat_map(|t| t.notes.iter()).flat_map(|n| n.pitches.iter()).collect();
+            assert!(pitches.iter().any(|p| p.arpeggio.is_some()), "explicit rolled chords survive into scheduling");
+        }
+        let tremolo_file = Path::new(r"F:\guitar tab\Guitar Pro File\Distortion!!.gp");
+        if tremolo_file.exists() {
+            let doc = load_score_for_app(tremolo_file).expect("tremolo fixture loads");
+            let pitches: Vec<&TrackPitch> = doc.tracks_audio.iter().flat_map(|t| t.notes.iter()).flat_map(|n| n.pitches.iter()).collect();
+            assert!(pitches.iter().any(|p| p.tremolo.is_some_and(|t| t.step_sec > 0.0)), "guitar tremolo picking becomes repeated attacks");
+        }
+        let percussion = Path::new(r"F:\guitar tab\カタオモイ kataomoi.gp");
+        if percussion.exists() {
+            let doc = load_score_for_app(percussion).expect("slap fixture loads");
+            let pitches: Vec<&TrackPitch> = doc.tracks_audio.iter().flat_map(|t| t.notes.iter()).flat_map(|n| n.pitches.iter()).collect();
+            assert!(pitches.iter().any(|p| p.dead && p.velocity > 1.0), "DeadSlapped is emitted as a harder unpitched hit");
+            assert!(pitches.iter().any(|p| p.pick_stroke.is_some()), "PickStroke direction is retained");
+        }
     }
 }

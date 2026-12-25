@@ -48,7 +48,24 @@ const BAR_FIXED_MM: f64 = 4.625;
 const SYSTEM_HEADER_MM: f64 = 4.041;
 const FIRST_SYSTEM_EXTRA_MM: f64 = 3.325;
 const INTEGER_ZOOM_SCALE: f32 = 1000.0;
-pub const RENDER_DEBOUNCE: Duration = Duration::from_millis(70);
+/// Idle time before the active live stream is upgraded to a full-device-width
+/// prefetch of every track. Live reflow itself is never delayed by this.
+pub const RENDER_DEBOUNCE: Duration = Duration::from_millis(110);
+/// Texture row cap for streamed live frames. Keeps each texture update bounded
+/// while still packing a typical complete track into one or two uploads.
+const LIVE_ATLAS_MAX_HEIGHT: usize = 8192;
+
+/// Uniform magnification for the last completed layout while a new zoom is
+/// still being engraved. Textures stay untouched on the GPU; the paint rect
+/// grows/shrinks around the same anchor, so pointer feedback starts on the
+/// event frame instead of waiting for SVG layout + rasterisation.
+pub fn zoom_preview_scale(rendered_zoom_milli: i32, target_zoom_milli: i32) -> f32 {
+    if rendered_zoom_milli <= 0 || target_zoom_milli <= 0 {
+        return 1.0;
+    }
+    (target_zoom_milli as f32 / rendered_zoom_milli as f32)
+        .clamp(ZOOM_MIN / ZOOM_MAX, ZOOM_MAX / ZOOM_MIN)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewKey {
@@ -183,17 +200,25 @@ pub fn target_paper_width(avail_w: f32, multi_track: bool) -> f32 {
     (avail_w - STAGE_SIDE_PAD * 2.0 - gutter).max(260.0)
 }
 
-/// One engraved system row as RGBA pixels, plus the metadata needed to upload
-/// it as an egui texture on the UI thread.
+/// One engraved system row already converted to the GPU-ready premultiplied
+/// colour layout, plus the metadata needed to upload it as an egui texture.
+/// The pixel conversion runs on the engraver worker, never on the UI thread.
 pub struct RenderedRow {
     pub bars: Vec<(usize, egui::Rect)>,
-    pub pixels: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
+    pub image: Option<egui::ColorImage>,
+}
+
+/// Consecutive rows packed into one texture. `row_v` holds each row's
+/// normalised vertical span, so painting a row needs one image quad per chunk.
+pub struct RenderedChunk {
+    pub image: egui::ColorImage,
+    pub first_row: usize,
+    pub row_v: Vec<(f32, f32)>,
 }
 
 pub struct RenderedTrack {
     pub rows: Vec<RenderedRow>,
+    pub chunks: Vec<RenderedChunk>,
     pub timeline: Timeline,
 }
 
@@ -210,10 +235,26 @@ pub struct RenderRequest {
     pub weights: Vec<f64>,
     pub width_px: u32,
     pub total_width_mm: f64,
+    pub paper_width_pt: f32,
+    pub height_mm: f64,
+    pub key: ViewKey,
+    /// Streaming frame for the active track while a zoom gesture is live.
+    /// It is never debounced and returns a packed atlas immediately.
+    pub live: bool,
 }
 
 pub enum RenderMessage {
-    Track { id: u64, track: usize, result: Result<RenderedTrack, String> },
+    Track {
+        id: u64,
+        track: usize,
+        live: bool,
+        key: ViewKey,
+        paper_width_pt: f32,
+        total_width_mm: f64,
+        height_mm: f64,
+        rows_count: usize,
+        result: Result<RenderedTrack, String>,
+    },
 }
 
 pub struct RenderService {
@@ -267,15 +308,118 @@ impl Default for RenderService {
     fn default() -> Self { Self::new() }
 }
 
-fn run_job(
-    job: RenderRequest,
-    result_tx: &mpsc::Sender<RenderMessage>,
-    latest: &AtomicU64,
-) {
+fn render_one_track(job: &RenderRequest, track: usize, style: &PageStyle) -> Result<(Vec<RenderedRow>, Timeline)> {
+    let n_rows = job.slices.len();
+    type RowSlot = std::sync::Mutex<Option<Result<(gp_render::Page, RenderedRow), String>>>;
+    let slots: Vec<RowSlot> = (0..n_rows).map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 12).min(n_rows.max(1));
+    let slices = &job.slices;
+    let weights = &job.weights;
+    let score = &job.score;
+    let model = &job.model;
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let next = &next;
+            let slots = &slots;
+            scope.spawn(move || loop {
+                let system_idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if system_idx >= n_rows { break; }
+                let result = (|| -> Result<(gp_render::Page, RenderedRow)> {
+                    let mut opts = RenderOptions::default();
+                    opts.track = track;
+                    opts.voice = job.voice;
+                    opts.staff = job.staff;
+                    opts.all_pages = false;
+                    opts.only_system = Some(system_idx);
+                    opts.page = 0;
+                    opts.system_slices = Some(slices.clone());
+                    opts.rhythm_justify = true;
+                    opts.rhythm_weights = Some(weights.clone());
+                    opts.stretch = 1.0;
+                    opts.first_system_top_mm = STRIP_TOP_MM;
+                    opts.tab_spacing_mm = TAB_SPACE_MM;
+                    let mut page = if job.staff == StaffChoice::Notation {
+                        gp_render::render_grand_page(score, model, style, &opts)
+                    } else {
+                        render_page(score, model, style, &opts)
+                    }.with_context(|| format!("排版音轨 {} 第 {} 行", track + 1, system_idx + 1))?;
+                    let svg_text = svg::to_svg(&page);
+                    let (rgba, width, height) = rasterize_exact(&svg_text, job.width_px)
+                        .with_context(|| format!("绘制音轨 {} 第 {} 行", track + 1, system_idx + 1))?;
+                    let image = egui::ColorImage::from_rgba_premultiplied([width as usize, height as usize], &rgba);
+                    for sys in &mut page.systems { sys.page = system_idx; }
+                    page.items.clear();
+                    let mut bars = Vec::new();
+                    for sys in &page.systems {
+                        let Some(&bottom) = sys.lines_mm.last() else { continue };
+                        for bar in &sys.bars {
+                            bars.push((bar.mb, egui::Rect::from_min_max(
+                                egui::pos2(bar.x_mm as f32, sys.top_mm as f32),
+                                egui::pos2((bar.x_mm + bar.width_mm) as f32, bottom as f32),
+                            )));
+                        }
+                    }
+                    Ok((page, RenderedRow { image: Some(image), bars }))
+                })();
+                *slots[system_idx].lock().unwrap_or_else(|p| p.into_inner()) = Some(result.map_err(|e| format!("{e:#}")));
+            });
+        }
+    });
+    let mut pages: Vec<gp_render::Page> = Vec::with_capacity(n_rows);
+    let mut rows: Vec<RenderedRow> = Vec::with_capacity(n_rows);
+    for slot in slots {
+        let value = slot.into_inner().unwrap_or_else(|p| p.into_inner()).take().context("渲染线程提前退出")?;
+        let (page, row) = value.map_err(anyhow::Error::msg)?;
+        pages.push(page);
+        rows.push(row);
+    }
+    let timeline = gp_render::timeline::build_with(&job.score, &pages, Playback { track, voice: job.voice })?;
+    Ok((rows, timeline))
+}
+
+/// Pack live-frame rows into bounded atlas chunks on the worker. The main
+/// thread then uploads one texture per chunk rather than dozens of row textures.
+fn pack_live_atlas(rows: &mut [RenderedRow]) -> Vec<RenderedChunk> {
+    let mut chunks = Vec::new();
+    let mut pixels: Vec<egui::Color32> = Vec::new();
+    let mut heights: Vec<u32> = Vec::new();
+    let mut first_row = 0usize;
+    let mut width = 0usize;
+    let mut total = 0usize;
+    let flush = |chunks: &mut Vec<RenderedChunk>, pixels: &mut Vec<egui::Color32>, heights: &mut Vec<u32>, first_row: usize, width: usize, total: usize| {
+        if heights.is_empty() { return; }
+        let mut y = 0u32;
+        let denom = total.max(1) as f32;
+        let row_v = heights.iter().map(|&h| { let a = y as f32 / denom; y += h; (a, y as f32 / denom) }).collect();
+        chunks.push(RenderedChunk { image: egui::ColorImage::new([width, total], std::mem::take(pixels)), first_row, row_v });
+        heights.clear();
+    };
+    for i in 0..rows.len() {
+        let Some(image) = rows[i].image.take() else { continue };
+        let h = image.height();
+        if !heights.is_empty() && total + h > LIVE_ATLAS_MAX_HEIGHT {
+            flush(&mut chunks, &mut pixels, &mut heights, first_row, width, total);
+            total = 0;
+        }
+        if heights.is_empty() {
+            first_row = i;
+            width = image.width();
+        }
+        debug_assert_eq!(width, image.width());
+        pixels.extend_from_slice(image.pixels());
+        total += h;
+        heights.push(h as u32);
+    }
+    flush(&mut chunks, &mut pixels, &mut heights, first_row, width, total);
+    chunks
+}
+
+fn run_job(job: RenderRequest, result_tx: &mpsc::Sender<RenderMessage>, latest: &AtomicU64) {
     let alive = || latest.load(Ordering::SeqCst) == job.id;
     let n_rows = job.slices.len();
     if n_rows == 0 {
-        let _ = result_tx.send(RenderMessage::Track { id: job.id, track: job.priority.first().copied().unwrap_or(0), result: Err("没有可排版的系统".into()) });
+        let _ = result_tx.send(RenderMessage::Track { id: job.id, track: job.priority.first().copied().unwrap_or(0), live: job.live, key: job.key.clone(), paper_width_pt: job.paper_width_pt, total_width_mm: job.total_width_mm, height_mm: job.height_mm, rows_count: 0, result: Err("没有可排版的系统".into()) });
         job.ctx.request_repaint();
         return;
     }
@@ -286,67 +430,26 @@ fn run_job(
     style.margin_top_mm = STRIP_TOP_MM;
     style.margin_bottom_mm = 0.0;
     style.page_h_mm = if job.staff == StaffChoice::Notation { GRAND_NOTATION_HEIGHT_MM } else { STRIP_HEIGHT_MM };
-    let mut order: Vec<usize> = Vec::new();
-    for t in job.priority.iter().copied().chain(0..job.track_count) {
-        if t < job.track_count && !order.contains(&t) { order.push(t); }
-    }
+    let order: Vec<usize> = if job.live {
+        job.priority.first().copied().into_iter().collect()
+    } else {
+        let mut order = Vec::new();
+        for t in job.priority.iter().copied().chain(0..job.track_count) { if t < job.track_count && !order.contains(&t) { order.push(t); } }
+        order
+    };
     for track in order {
-        if !alive() { return; }
-        let result: Result<(Vec<RenderedRow>, Timeline)> = (|| {
-            let mut pages: Vec<gp_render::Page> = Vec::with_capacity(n_rows);
-            let mut rows: Vec<RenderedRow> = Vec::with_capacity(n_rows);
-            for system_idx in 0..n_rows {
-                if !alive() { anyhow::bail!("布局已更新"); }
-                let mut opts = RenderOptions::default();
-                opts.track = track;
-                opts.voice = job.voice;
-                opts.staff = job.staff;
-                opts.all_pages = false;
-                opts.only_system = Some(system_idx);
-                opts.page = 0;
-                opts.system_slices = Some(job.slices.clone());
-                opts.rhythm_justify = true;
-                opts.rhythm_weights = Some(job.weights.clone());
-                opts.stretch = 1.0;
-                opts.first_system_top_mm = STRIP_TOP_MM;
-                opts.tab_spacing_mm = TAB_SPACE_MM;
-                // Standard notation: a multi-staff piano renders both hands as a
-                // grand staff. Ordinary single-staff tracks use the same layout
-                // height and leave the lower lane empty.
-                let mut page = if job.staff == StaffChoice::Notation {
-                    gp_render::render_grand_page(&job.score, &job.model, &style, &opts)
-                } else {
-                    render_page(&job.score, &job.model, &style, &opts)
-                }
-                    .with_context(|| format!("排版音轨 {} 第 {} 行", track + 1, system_idx + 1))?;
-                let svg_text = svg::to_svg(&page);
-                let (pixels, width, height) = rasterize_exact(&svg_text, job.width_px)
-                    .with_context(|| format!("绘制音轨 {} 第 {} 行", track + 1, system_idx + 1))?;
-                for sys in &mut page.systems { sys.page = system_idx; }
-                page.items.clear();
-                let mut bars = Vec::new();
-                for sys in &page.systems {
-                    let Some(&bottom) = sys.lines_mm.last() else { continue };
-                    for bar in &sys.bars {
-                        bars.push((bar.mb, egui::Rect::from_min_max(
-                            egui::pos2(bar.x_mm as f32, sys.top_mm as f32),
-                            egui::pos2((bar.x_mm + bar.width_mm) as f32, bottom as f32),
-                        )));
-                    }
-                }
-                pages.push(page);
-                rows.push(RenderedRow { pixels, width, height, bars });
-            }
-            let timeline = gp_render::timeline::build_with(&job.score, &pages, Playback { track, voice: job.voice })?;
-            Ok((rows, timeline))
-        })();
-        let aborted = matches!(&result, Err(_)) && !alive();
-        if aborted { return; }
+        if !job.live && !alive() { return; }
+        let result = render_one_track(&job, track, &style);
+        if !job.live && !alive() { return; }
         let failed = result.is_err();
-        let _ = result_tx.send(RenderMessage::Track { id: job.id, track, result: result.map(|(rows, timeline)| RenderedTrack { rows, timeline }).map_err(|e| format!("{e:#}")) });
+        let result = result.map(|(mut rows, timeline)| {
+            let chunks = if job.live { pack_live_atlas(&mut rows) } else { Vec::new() };
+            RenderedTrack { rows, chunks, timeline }
+        }).map_err(|e| format!("{e:#}"));
+        let _ = result_tx.send(RenderMessage::Track { id: job.id, track, live: job.live, key: job.key.clone(), paper_width_pt: job.paper_width_pt, total_width_mm: job.total_width_mm, height_mm: job.height_mm, rows_count: n_rows, result });
         job.ctx.request_repaint();
         if failed { break; }
-        if !alive() { return; }
+        if job.live { return; }
     }
 }
 
@@ -402,6 +505,22 @@ mod tests {
     }
 
     #[test]
+    fn completed_view_scales_uniformly_while_target_zoom_is_pending() {
+        assert!((zoom_preview_scale(1_000_000, 1_000_000) - 1.0).abs() < 1e-6);
+        assert!((zoom_preview_scale(1_000_000, 2_000_000) - 2.0).abs() < 1e-6);
+        assert!((zoom_preview_scale(1_500_000, 750_000) - 0.5).abs() < 1e-6);
+        assert!((zoom_preview_scale(0, 1_000_000) - 1.0).abs() < 1e-6);
+        // The texture and every geometric overlay share this one factor.
+        let base_paper_w = 1_100.0f32;
+        let old_strip_h = 180.0f32;
+        let scale = zoom_preview_scale(1_250_000, 1_750_000);
+        let new_paper_w = base_paper_w * scale;
+        let new_strip_h = old_strip_h * scale;
+        assert!((new_paper_w / new_strip_h - base_paper_w / old_strip_h).abs() < 1e-3,
+            "aspect ratio must be preserved during the preview");
+    }
+
+    #[test]
     fn dense_voice_open_measures_compact_and_weights_are_shared() {
         let Some((score, model)) = fixture() else { return; };
         let w = rhythm_weights(&score, &model, 0, Some(2));
@@ -442,17 +561,24 @@ mod tests {
             weights: plan.weights.clone(),
             width_px: plan.width_px,
             total_width_mm: plan.total_width_mm,
+            paper_width_pt: plan.paper_width_pt,
+            height_mm: plan.height_mm,
+            key: plan.key.clone(),
+            live: false,
         });
         let started = std::time::Instant::now();
         let mut got = vec![false; track_count];
         while got.iter().any(|g| !*g) && started.elapsed() < Duration::from_secs(40) {
             match service.try_recv() {
-                Some(RenderMessage::Track { id: rid, track, result }) => {
+                Some(RenderMessage::Track { id: rid, track, live, result, .. }) => {
                     assert_eq!(rid, id);
+                    assert!(!live);
                     let rendered = result.expect("background row render succeeds");
                     assert_eq!(rendered.rows.len(), rows, "track {track} has one texture per system row");
-                    assert_eq!(rendered.rows[0].width, plan.width_px, "device pixel target width");
-                    assert!(rendered.rows[0].height > 0 && rendered.rows[0].pixels.len() == (rendered.rows[0].width * rendered.rows[0].height * 4) as usize);
+                    assert!(rendered.chunks.is_empty(), "final prefetch keeps per-row uploads");
+                    let image = rendered.rows[0].image.as_ref().expect("row pixels");
+                    assert_eq!(image.width(), plan.width_px as usize, "device pixel target width");
+                    assert!(image.height() > 0 && image.pixels().len() == image.width() * image.height());
                     assert!(!rendered.timeline.stops.is_empty(), "track {track} timeline has engraved stops");
                     got[track] = true;
                 }
@@ -460,6 +586,46 @@ mod tests {
             }
         }
         assert!(got.iter().all(|g| *g), "all tracks prefetched, got {got:?}");
+    }
+
+    #[test]
+    fn live_frame_returns_one_complete_active_track_packed_into_atlas_chunks() {
+        let Some((score, model)) = fixture() else { return; };
+        let plan = plan_layout(&score, &model, 0, StaffView::Auto, 900.0, 1.0, 1.0, Some(0));
+        let rows = plan.slices.len();
+        let mut service = RenderService::new();
+        let id = service.submit(RenderRequest {
+            id: 0, ctx: egui::Context::default(), score: score.clone(), model: model.clone(),
+            track_count: model.tracks.len(), priority: vec![0], voice: 0, staff: StaffChoice::Auto,
+            slices: plan.slices.clone(), weights: plan.weights.clone(), width_px: plan.width_px,
+            total_width_mm: plan.total_width_mm, paper_width_pt: plan.paper_width_pt, height_mm: plan.height_mm,
+            key: plan.key.clone(), live: true,
+        });
+        let started = std::time::Instant::now();
+        let mut frame = None;
+        while frame.is_none() && started.elapsed() < Duration::from_secs(20) {
+            if let Some(RenderMessage::Track { id: rid, track, live, rows_count, result, .. }) = service.try_recv() {
+                assert_eq!((rid, track, live, rows_count), (id, 0, true, rows));
+                frame = Some(result.expect("live frame renders"));
+            } else { std::thread::sleep(Duration::from_millis(2)); }
+        }
+        let frame = frame.expect("live frame arrives");
+        assert_eq!(frame.rows.len(), rows);
+        assert!(!frame.chunks.is_empty());
+        assert!(frame.rows.iter().all(|r| r.image.is_none()), "live pixels live in atlases only");
+        assert_eq!(frame.chunks[0].first_row, 0);
+        let mut covered = vec![false; rows];
+        for chunk in &frame.chunks {
+            assert_eq!(chunk.image.width(), plan.width_px as usize);
+            assert!(chunk.image.height() <= LIVE_ATLAS_MAX_HEIGHT);
+            assert_eq!(chunk.image.pixels().len(), chunk.image.width() * chunk.image.height());
+            for (j, &(a, b)) in chunk.row_v.iter().enumerate() {
+                assert!(b > a && a >= 0.0 && b <= 1.0);
+                covered[chunk.first_row + j] = true;
+            }
+        }
+        assert!(covered.into_iter().all(|v| v), "every row maps to an atlas slice");
+        assert!(!frame.timeline.stops.is_empty());
     }
 
     #[test]

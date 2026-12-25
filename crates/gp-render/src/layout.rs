@@ -24,7 +24,7 @@ use gp_layout::spacing::{grids_per_staff_slot, shares};
 use gp_layout::{BarHeader, Rat, Score};
 
 use crate::glyphs::{self, GlyphCode};
-use crate::model::{BeatModel, NoteModel, ScoreModel, SlideData};
+use crate::model::{BeatModel, HarmonicType, NoteModel, ScoreModel, SlideData};
 use crate::stems::{self, StemStyle};
 
 /// Points per millimetre at the 96 dpi the GP8 SVG export uses.
@@ -1209,7 +1209,36 @@ fn slash_stem_tip(slash_x: f64, slash_y: f64, space: f64, upper_right: bool) -> 
 /// Standalone technique letter next to a note. Hammer-on/pull-off letters are
 /// drawn above their connecting slur by draw_hopo_arcs instead.
 fn technique_label(n: &NoteModel) -> Option<&'static str> {
-    if n.tapped { Some("T") } else { None }
+    if let Some(harmonic) = n.harmonic.as_ref() {
+        Some(harmonic.kind.label())
+    } else if n.trill.is_some() {
+        Some("tr")
+    } else if n.tapped {
+        Some("T")
+    } else if n.vibrato != crate::model::Vibrato::None {
+        Some("vib.")
+    } else {
+        None
+    }
+}
+
+/// Overhead text combines the main technique with engraving accents. GPIF's
+/// `<Accent>` uses a dot for staccato, wedge for staccatissimo, >/^ accents and
+/// a tenuto dash; these plain-text equivalents avoid missing music-font glyphs.
+fn overhead_label(n: &NoteModel) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(primary) = technique_label(n) { parts.push(primary.to_string()); }
+    let accent = n.accent;
+    if !accent.is_empty() {
+        let mut mark = String::new();
+        if accent.is_staccatissimo() { mark.push_str("''"); }
+        else if accent.is_staccato() { mark.push('.'); }
+        if accent.is_strong() { mark.push('^'); }
+        else if accent.is_accent() { mark.push('>'); }
+        if accent.is_tenuto() { mark.push('-'); }
+        if !mark.is_empty() { parts.push(mark); }
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 /// Position of one end of a hammer-on / pull-off slur.
@@ -1754,7 +1783,7 @@ fn draw_beat(
     // An empty beat is a rest as far as the reader is concerned, even when the
     // file omits <Rest> — otherwise the bar shows nothing at all and the
     // duration of the surrounding music is unreadable.
-    if beat.rest || beat.notes.is_empty() {
+    if beat.rest || (beat.notes.is_empty() && !beat.dead_slapped) {
         let code = glyphs::rest_for_quarters(nominal, beat.dots);
         // Whole rest hangs from the line above the middle, half rest sits on it.
         let (y, shift) = match code {
@@ -1804,6 +1833,30 @@ fn draw_beat(
 
     if beat.notes.iter().any(|n| n.palm_muted) {
         draw_palm_mute(items, beat, mb, beat_index, x, x_end, line_ys, space);
+    }
+
+    // Beat-wide techniques are printed once, above the beat rather than once
+    // per chord tone. Dead slap is a percussive muted strum; tremolo picking
+    // carries an explicit count; GP arpeggio is an intentionally rolled chord.
+    let mut beat_marks: Vec<&str> = Vec::new();
+    if beat.dead_slapped { beat_marks.push("slap"); }
+    if let Some(tremolo) = beat.tremolo {
+        beat_marks.push(match tremolo.strokes_per_quarter { 2 => "trem.1/2", 4 => "trem.1/4", 8 => "trem.1/8", _ => "trem." });
+    }
+    if let Some(arp) = beat.arpeggio {
+        beat_marks.push(match arp { crate::model::ArpeggioDirection::Up => "arp.up", crate::model::ArpeggioDirection::Down => "arp.down" });
+    }
+    if !beat_marks.is_empty() {
+        let top_line = line_ys.first().copied().unwrap_or(0.0);
+        items.push(Item::Text {
+            x: x + space * 0.42,
+            y: top_line - space * 1.02,
+            size_mm: (space * 0.80).max(1.0),
+            text: beat_marks.join(" "),
+            anchor: "left",
+            class: "beat-technique",
+            data: vec![("system", system.to_string()), ("mb", mb.to_string()), ("beat", beat_index.to_string())],
+        });
     }
 
     // Rhythmic slash notation: GP keeps the sounding chord/notes on the beat,
@@ -1927,7 +1980,7 @@ fn draw_beat(
                 ],
             });
             let top_line = line_ys.first().copied().unwrap_or(y);
-            if let Some(mark) = technique_label(n) {
+            if let Some(mark) = overhead_label(n) {
                 let arc_base = y + baseline_shift - space * 1.34;
                 let label_y = tab_technique_lane(top_line, arc_base, tab_slur_bulge(space), space);
                 items.push(Item::Text {
@@ -1938,7 +1991,7 @@ fn draw_beat(
                     x: text_x,
                     y: label_y,
                     size_mm: (space * 0.95).max(1.15),
-                    text: mark.to_string(),
+                    text: mark,
                     anchor: "middle",
                     class: "technique",
                     data: vec![
@@ -1950,7 +2003,7 @@ fn draw_beat(
                 });
             }
             let hopo_y = y + baseline_shift - space * 1.34;
-            if n.hopo_origin {
+            if n.hopo_origin || (beat.legato_origin && !n.tapped) {
                 hopo_starts.push(HopoPos { mb, string: n.string, x: text_x, y: hopo_y, staff_top: Some(top_line), mark: n.hopo_mark, tapped: n.tapped });
             }
             // Every note is a potential slur destination: some GP8 files only
@@ -2062,6 +2115,7 @@ fn draw_beat(
             let index = sp.staff_index;
             let bottom_y = line_ys[line_ys.len() - 1];
             let y = bottom_y - index * space / 2.0;
+            let natural_harmonic = !dead && n.harmonic.is_some_and(|h| h.kind == HarmonicType::Natural);
             let head = if dead {
                 GlyphCode::NoteX
             } else {
@@ -2140,15 +2194,32 @@ fn draw_beat(
             if dead {
                 head_data.push(("dead", "true".into()));
             }
-            items.push(Item::Glyph {
-                code: head,
-                x,
-                y,
-                space_mm: space,
-                rotate_deg: 0.0,
-                class: "notehead",
-                data: head_data,
-            });
+            if let Some(harmonic) = n.harmonic.as_ref() {
+                head_data.push(("harmonic", harmonic.kind.label().into()));
+            }
+            if natural_harmonic {
+                // Natural harmonics use a diamond notehead. Drawing it as a
+                // vector outline avoids relying on a music-font glyph that the
+                // bundled subset may omit; the written pitch still positions y.
+                let rx = head_adv * 0.5 * space;
+                let ry = 0.50 * space;
+                items.push(Item::Polyline {
+                    points: vec![(x - rx, y), (x, y - ry), (x + rx, y), (x, y + ry), (x - rx, y)],
+                    width_mm: (space * 0.15).max(0.16),
+                    class: "harmonic-notehead",
+                    data: head_data,
+                });
+            } else {
+                items.push(Item::Glyph {
+                    code: head,
+                    x,
+                    y,
+                    space_mm: space,
+                    rotate_deg: 0.0,
+                    class: "notehead",
+                    data: head_data,
+                });
+            }
 
             // Augmentation dots belong to each notehead (not the middle line).
             let on_line = (index.round() as i32) % 2 == 0;
@@ -2166,12 +2237,12 @@ fn draw_beat(
                 });
             }
 
-            if let Some(mark) = technique_label(n) {
+            if let Some(mark) = overhead_label(n) {
                 items.push(Item::Text {
                     x: x + space * 0.86,
                     y: y - space * 0.88,
                     size_mm: (space * 0.95).max(1.15),
-                    text: mark.to_string(),
+                    text: mark,
                     anchor: "middle",
                     class: "technique",
                     data: vec![
@@ -2183,7 +2254,7 @@ fn draw_beat(
                 });
             }
             let hopo_y = y - space * 0.92;
-            if n.hopo_origin {
+            if n.hopo_origin || (beat.legato_origin && !n.tapped) {
                 hopo_starts.push(HopoPos { mb, string: n.string, x, y: hopo_y, staff_top: None, mark: n.hopo_mark, tapped: n.tapped });
             }
             // Every note can be the destination of a preceding HOPO origin.
@@ -3341,6 +3412,24 @@ fn fret_text(n: &NoteModel) -> String {
     if n.dead {
         return "x".to_string();
     }
+    // Guitar Pro's TAB puts the touched fret of a natural harmonic in angle
+    // brackets (<7>, <12>); pinch/artificial harmonics keep the stopped fret
+    // as the main number and identify themselves with the technique label.
+    if let Some(harmonic) = n.harmonic.as_ref() {
+        if harmonic.kind == HarmonicType::Natural && !n.ghost {
+            let touch = harmonic.fret.filter(|v| v.is_finite() && *v != 0.0)
+                .or_else(|| n.fret.map(|f| f as f32));
+            if let Some(value) = touch {
+                let rounded = (value * 10.0).round() / 10.0;
+                let number = if (rounded - rounded.round()).abs() < 0.001 {
+                    format!("{}", rounded.round() as i64)
+                } else {
+                    format!("{rounded:.1}")
+                };
+                return format!("<{number}>");
+            }
+        }
+    }
     let Some(fret) = n.fret else {
         return if n.ghost { "(?)".to_string() } else { "?".to_string() };
     };
@@ -3432,6 +3521,31 @@ mod tests {
         // D3 open + fret 7 = sounding A3, written A4 = staff step 3 (second space).
         assert_eq!(notation_spelling(&ghost, "G2", &tuning, -12, false, 0, false).staff_index,
                    3.0, "ghost keeps the real written pitch");
+        // Natural harmonics print the touched node in angle brackets and carry
+        // N.H.; other families keep their stopped fret and use A.H./P.H./etc.
+        let mut natural = NoteModel::default();
+        natural.string = 0;
+        natural.fret = Some(7);
+        natural.harmonic = Some(crate::model::HarmonicData { kind: HarmonicType::Natural, fret: Some(7.0) });
+        assert_eq!(fret_text(&natural), "<7>");
+        assert_eq!(technique_label(&natural), Some("N.H."));
+        let mut fractional = natural.clone();
+        fractional.harmonic.as_mut().unwrap().fret = Some(2.4);
+        assert_eq!(fret_text(&fractional), "<2.4>");
+        let mut pinch = NoteModel::default();
+        pinch.string = 4;
+        pinch.fret = Some(4);
+        pinch.harmonic = Some(crate::model::HarmonicData { kind: HarmonicType::Pinch, fret: Some(24.0) });
+        assert_eq!(fret_text(&pinch), "4", "non-natural TAB keeps the stopped fret");
+        assert_eq!(technique_label(&pinch), Some("P.H."));
+        let mut expressive = NoteModel::default();
+        expressive.vibrato = crate::model::Vibrato::Wide;
+        expressive.accent = crate::model::AccentFlags(9);
+        assert_eq!(overhead_label(&expressive).as_deref(), Some("vib. .>"));
+        expressive.vibrato = crate::model::Vibrato::None;
+        expressive.trill = Some(73);
+        expressive.accent = crate::model::AccentFlags(4 | 16);
+        assert_eq!(overhead_label(&expressive).as_deref(), Some("tr ^-"));
     }
 
     #[test]

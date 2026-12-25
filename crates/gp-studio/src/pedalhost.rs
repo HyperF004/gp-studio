@@ -50,7 +50,7 @@ struct PedalApiV2 {
 }
 
 #[repr(C)]
-struct PedalHostContext {
+pub(crate) struct PedalHostContext {
     size: u32,
     bpm: f64,
     time_sig_num: i32,
@@ -82,6 +82,10 @@ pub struct PedalUnit {
     api: *const PedalApiV1,
     api_v2: Option<*const PedalApiV2>,
     instance: *mut c_void,
+    /// Realtime gain-staged replacement for the few native circuit solvers
+    /// that are too slow for 128-frame live monitoring. The native ABI is still
+    /// queried for role names so the editor/preset format stays identical.
+    fast: Option<crate::fast_pedal::BuiltinDirt>,
     controls: Vec<f32>,
     roles: Vec<String>,
     enabled: bool,
@@ -140,7 +144,9 @@ impl PedalUnit {
         }
         let api_v2 = (abi_version == 2).then_some(api as *const PedalApiV2);
         let name = dll.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "pedal".into());
-        Ok(Self { _library: library, api, api_v2, instance, controls: normalized, roles, enabled: true, name, tail_seconds: tail_seconds.max(0.0) as f32 })
+        let fast = crate::fast_pedal::DirtKind::for_stem(&name)
+            .map(|kind| crate::fast_pedal::BuiltinDirt::new(kind, sample_rate as f32));
+        Ok(Self { _library: library, api, api_v2, instance, fast, controls: normalized, roles, enabled: true, name, tail_seconds: tail_seconds.max(0.0) as f32 })
     }
 
     pub fn name(&self) -> &str {
@@ -149,6 +155,11 @@ impl PedalUnit {
 
     pub fn tail_seconds(&self) -> f32 {
         self.tail_seconds
+    }
+
+    /// True when this unit processes with the gain-staged realtime model.
+    pub fn realtime_optimized(&self) -> bool {
+        self.fast.is_some()
     }
 
     pub fn roles(&self) -> &[String] {
@@ -176,6 +187,35 @@ impl PedalUnit {
         &self.controls
     }
 
+    /// Read an ABI-v2 pedal's display (currently used by the Chromatic Tuner).
+    /// The driver publishes its display through atomics, so polling this from
+    /// the UI thread is safe while the audio worker processes the instance.
+    pub fn read_display(&self) -> Option<PedalDisplayInfo> {
+        let v2 = self.api_v2?;
+        let mut raw = PedalDisplayState {
+            size: std::mem::size_of::<PedalDisplayState>() as u32,
+            mode: 0, flags: 0, value_primary: 0.0, value_secondary: 0.0,
+            reference_hz: 0.0, midi_note: -1, text: [0; 32], subtext: [0; 32],
+        };
+        let ok = unsafe { ((*v2).read_display)(self.instance, &mut raw) };
+        if ok == 0 { return None; }
+        let decode = |bytes: &[u8; 32]| {
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            String::from_utf8_lossy(&bytes[..end]).trim().to_string()
+        };
+        Some(PedalDisplayInfo {
+            valid: raw.flags & 1 != 0,
+            muted: raw.flags & 2 != 0,
+            in_tune: raw.flags & 4 != 0,
+            cents: raw.value_primary,
+            hz: raw.value_secondary,
+            reference_hz: raw.reference_hz,
+            midi_note: raw.midi_note,
+            text: decode(&raw.text),
+            subtext: decode(&raw.subtext),
+        })
+    }
+
     /// Set a control by index (clamped). Out-of-range indices are ignored.
     pub fn set_control_at(&mut self, index: usize, normalized: f32) {
         if let Some(slot) = self.controls.get_mut(index) {
@@ -188,6 +228,10 @@ impl PedalUnit {
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32], host: Option<&PedalHostContext>) {
         let frames = left.len().min(right.len());
         if frames == 0 || self.instance.is_null() {
+            return;
+        }
+        if let Some(fast) = self.fast.as_mut() {
+            fast.process_block(&mut left[..frames], &mut right[..frames], &self.roles, &self.controls, self.enabled);
             return;
         }
         // Native drives require distinct input/output and short DSP blocks.
@@ -242,11 +286,29 @@ impl Drop for PedalUnit {
 }
 
 /// UI-facing snapshot of one pedal unit.
+#[derive(Clone, Debug)]
+pub struct PedalDisplayInfo {
+    pub valid: bool,
+    pub muted: bool,
+    pub in_tune: bool,
+    pub cents: f32,
+    pub hz: f32,
+    pub reference_hz: f32,
+    pub midi_note: i32,
+    pub text: String,
+    pub subtext: String,
+}
+
 pub struct PedalUiState {
     pub name: String,
     pub enabled: bool,
+    /// True when this drive uses the gain-staged realtime DSP instead of the
+    /// native circuit-solver timing path.
+    pub realtime_optimized: bool,
     pub roles: Vec<String>,
     pub controls: Vec<f32>,
+    /// Live device display for ABI-v2 pedals such as the Chromatic Tuner.
+    pub display: Option<PedalDisplayInfo>,
 }
 
 /// A serial pedal chain applied to the Facet guitar bus.
@@ -398,8 +460,10 @@ impl PedalChain {
             .map(|u| PedalUiState {
                 name: u.name().to_string(),
                 enabled: u.is_enabled(),
+                realtime_optimized: u.realtime_optimized(),
                 roles: u.roles().to_vec(),
                 controls: u.controls().to_vec(),
+                display: u.read_display(),
             })
             .collect()
     }
@@ -590,12 +654,10 @@ pub fn scan_packs(root: &Path) -> Vec<PackDef> {
                             ((def / steps) as f32).clamp(0.0, 1.0)
                         };
                         let name = c.get("name").and_then(|v| v.as_str()).unwrap_or(&id).to_string();
-                        let output = |s: &str| matches!(s.to_ascii_lowercase().as_str(), "volume" | "vol" | "level" | "output");
-                        let default_norm = if kind == "knob" && (output(&id) || name.split_whitespace().any(output)) {
-                            0.3
-                        } else {
-                            default_norm
-                        };
+                        // Seed from the Pack's declared default. In particular,
+                        // Level/Volume/Output are already expressed in the
+                        // Pack's normalized range; overriding them with a
+                        // blanket 30% silently buried drives, fuzzes and boosts.
                         Some(ControlDef {
                             name,
                             kind,

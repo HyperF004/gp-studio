@@ -17,102 +17,62 @@ impl GpStudio {
                 self.fx_track=None;
                 return;
             }
+            workspace_style(ui);
+            ui.spacing_mut().button_padding=Vec2::new(9.,5.);
             Frame::NONE.fill(SURFACE_1).inner_margin(12).show(ui,|ui| self.fx_board(ui,lane));
         });
     }
     fn cabinet_controls(&mut self, ui: &mut egui::Ui, lane: usize) {
-        let Some(old) = self.audio.cabinet_settings(lane) else { return };
+        let Some(old) = self.audio.cabinet_settings(lane) else {
+            ui.label("当前音轨没有可用箱体");
+            return;
+        };
         let mut cab = old.clone();
-        let names = ["2×12 清晰", "1×12 开放", "4×12 厚重"];
-        let label = cab.path.as_ref().and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| names[cab.preset.min(2)].to_owned());
-        toggle_chip(ui, "箱体", &mut cab.enabled, true);
-        ui.menu_button("箱体调节", |ui| {
-            ui.set_min_width(290.);
-            ui.label(RichText::new(label).strong());
-            ui.horizontal(|ui| {
-                for (i, name) in names.iter().enumerate() {
-                    if ui.selectable_label(cab.path.is_none() && cab.preset == i, *name).clicked() {
-                        cab.path = None;
-                        cab.preset = i;
-                        cab.enabled = true;
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui.button("加载 IR WAV…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("IR", &["wav"]).pick_file() {
-                        cab.path = Some(path);
-                        cab.enabled = true;
-                    }
-                }
-                if ui.button("恢复默认").clicked() { cab = Default::default(); }
-            });
-            ui.separator();
-            ui.add(egui::Slider::new(&mut cab.low, 20.0..=500.0).logarithmic(true).suffix(" Hz").text("低切"));
-            ui.add(egui::Slider::new(&mut cab.high, 1500.0..=20000.0).logarithmic(true).suffix(" Hz").text("高切"));
-            ui.add(egui::Slider::new(&mut cab.mix, 0.0..=100.0).suffix("%").text("湿声"));
-            ui.add(egui::Slider::new(&mut cab.db, -24.0..=12.0).suffix(" dB").text("输出"));
-            ui.checkbox(&mut cab.invert, "反转湿声相位");
-            ui.separator();
-            ui.label(RichText::new("七段图示 EQ（效果器后）").strong());
-            for (i, hz) in [80, 160, 315, 630, 1250, 2500, 5000].iter().enumerate() {
-                ui.add(egui::Slider::new(&mut cab.eq[i], -12.0..=12.0)
-                    .suffix(" dB").text(format!("{} Hz", hz)));
-            }
+        egui::ScrollArea::vertical().id_salt(("cabinet",lane)).auto_shrink([false,false]).show(ui, |ui| {
+            cabinet_panel::controls(ui, &mut cab);
         });
-        if cab != old {
-            match self.audio.set_cabinet(lane, cab) {
-                Ok(()) => {
-                    self.fx_error = None;
+        if cab != old { self.apply_cabinet(lane, cab); }
+    }
+
+    fn apply_cabinet(&mut self, lane: usize, cab: crate::cabinet::Settings) {
+        match self.audio.set_cabinet(lane, cab.clone()) {
+            Ok(()) => {
+                self.fx_error = None;
+                // Avoid taking multiple pedal locks on every slider movement.
+                let stored = self.current.as_ref().and_then(|doc| {
+                    self.prefs.score_pedals.get_mut(&crate::preferences::score_key(&doc.info.path))
+                }).and_then(|tracks| tracks.get_mut(&lane));
+                if let Some(board) = stored {
+                    board.cabinet = cab;
+                } else {
                     self.capture_pedal_settings(lane);
-                    self.prefs_dirty_at = Some(std::time::Instant::now());
                 }
-                Err(e) => self.fx_error = Some(e),
+                self.prefs_dirty_at = Some(std::time::Instant::now());
             }
+            Err(e) => self.fx_error = Some(e),
         }
     }
 
-    fn fx_board(&mut self, ui: &mut egui::Ui, lane: usize) {
+    pub(crate) fn fx_board(&mut self, ui: &mut egui::Ui, lane: usize) {
         let packs = self.audio.pedal_packs();
         let mut units = self.audio.pedal_snapshot(lane);
         let mut changed = false;
         let size = ui.available_size();
-        let library = (size.x * 0.26).clamp(193.0, 330.0);
+        let panel_id=ui.scope_id().with(("cabinet-panel",lane));
+        let mut cabinet=ui.data(|d|d.get_temp::<bool>(panel_id)).unwrap_or(false);
         let id = ui.scope_id().with("zoom");
         let mut zoom = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(1.);
         let mut reveal = false;
         let mut selected = self.fx_selected_slot.unwrap_or(0).min(units.len().saturating_sub(1));
         ui.horizontal_wrapped(|ui|{
-                    ui.heading(format!("效果链  {}",units.len()));
-                    if !units.is_empty() {
-                        ui.menu_button("清空",|ui|{
-                            if ui.button("确认清空本轨效果链").clicked() {
-                                for i in (0..units.len()).rev(){ self.audio.pedal_remove(lane,i); }
-                                units.clear(); selected=0; changed=true; ui.close();
-                            }
-                        });
-                    }
-                    for (up,text,ok) in [(true,"前移",selected>0),(false,"后移",selected+1<units.len())]{
-                        if ui.add_enabled(ok,egui::Button::new(text)).clicked(){
-                            let next=if up{selected-1}else{selected+1};
-                            if !self.audio.pedal_move(lane,selected,next){continue;}
-                            units.swap(selected,next);
-                            selected=next; changed=true; reveal=true;
-                        }
-                    }
-                    if ui.add_enabled(!units.is_empty(),egui::Button::new("移除")).clicked(){
-                        self.audio.pedal_remove(lane,selected);
-                        units.remove(selected);
-                        selected=selected.min(units.len().saturating_sub(1)); changed=true;
-                    }
+            ui.selectable_value(&mut cabinet,false,"效果器库");
+            ui.selectable_value(&mut cabinet,true,"箱体与 EQ");
             ui.separator();
-            ui.label("缩放");
-            ui.add(egui::Slider::new(&mut zoom,0.55..=1.7).show_value(false));
-            if ui.button(format!("{:.0}%",zoom*100.)).on_hover_text("重置缩放").clicked(){zoom=1.;}
-            ui.separator();
-            self.cabinet_controls(ui, lane);
+            if let Some(mut cab)=self.audio.cabinet_settings(lane) {
+                if toggle_chip(ui,"箱体",&mut cab.enabled,true) {
+                    self.apply_cabinet(lane,cab);
+                }
+            }
             ui.separator();
             if ui.button("保存预设").clicked() {
                 if let Some(mut path) = rfd::FileDialog::new().add_filter("GP Studio 音色", &["gpfx"])
@@ -128,13 +88,24 @@ impl GpStudio {
                 }
             }
         });
-        ui.data_mut(|d|d.insert_temp(id,zoom));
+        ui.data_mut(|d|d.insert_temp(panel_id,cabinet));
+        if let Some(err)=&self.fx_error { ui.colored_label(AMBER,err); }
+        if cabinet && size.x < 800. {
+            ui.separator();
+            self.cabinet_controls(ui,lane);
+            return;
+        }
+        let library = if cabinet { 386. } else { (size.x * 0.26).clamp(193.,330.) };
         ui.separator();
         let size=ui.available_size();
         ui.with_layout(Layout::right_to_left(Align::TOP),|ui|{
             ui.allocate_ui_with_layout(Vec2::new(library,size.y), Layout::top_down(Align::LEFT), |ui| {
                 ui.set_width(library);
-                ui.heading("效果器库");
+                if cabinet {
+                    self.cabinet_controls(ui,lane);
+                    return;
+                }
+                ui.label(bold("添加效果器",15.,TEXT));
                 ui.add_space(5.0);
                 ui.horizontal(|ui| {
                     let w = ui.available_width() - 36.0;
@@ -148,14 +119,14 @@ impl GpStudio {
                 if list.is_empty() {
                     ui.label(if packs.is_empty() { "未找到效果器，请检查 GP_STUDIO_PEDAL_DIR" } else { "无匹配的效果器" });
                 }
-                if let Some(err) = &self.fx_error { ui.colored_label(AMBER,err); }
+
                 egui::ScrollArea::vertical().id_salt(("library",&q)).auto_shrink([false,false]).show(ui, |ui| {
                     let mut last = "";
                     for def in list {
                         let group = def.effect_types.first().map(String::as_str).unwrap_or("其他");
                         if group != last {
                             ui.add_space(7.0);
-                            ui.label(RichText::new(group).size(12.0).color(MUTED));
+                            ui.label(bold(group, 12., ACCENT));
                             last = group;
                         }
                         let existing = units.iter().position(|u| u.name == def.stem);
@@ -186,7 +157,37 @@ impl GpStudio {
             });
             ui.separator();
             ui.vertical(|ui|{
-                let h=(ui.available_height()-124.).max(140.);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(bold(format!("效果链  {}",units.len()),15.,TEXT));
+                    if !units.is_empty() {
+                        ui.menu_button("清空",|ui|{
+                            if ui.button("确认清空本轨效果链").clicked() {
+                                for i in (0..units.len()).rev(){ self.audio.pedal_remove(lane,i); }
+                                units.clear(); selected=0; changed=true; ui.close();
+                            }
+                        });
+                    }
+                    for (up,text,ok) in [(true,"前移",selected>0),(false,"后移",selected+1<units.len())]{
+                        if ui.add_enabled(ok,egui::Button::new(text)).clicked(){
+                            let next=if up{selected-1}else{selected+1};
+                            if !self.audio.pedal_move(lane,selected,next){continue;}
+                            units.swap(selected,next);
+                            selected=next; changed=true; reveal=true;
+                        }
+                    }
+                    if ui.add_enabled(!units.is_empty(),egui::Button::new("移除")).clicked(){
+                        self.audio.pedal_remove(lane,selected);
+                        units.remove(selected);
+                        selected=selected.min(units.len().saturating_sub(1)); changed=true;
+                    }
+                    ui.separator();
+                    ui.label("缩放");
+                    ui.add(egui::Slider::new(&mut zoom,0.55..=1.7).show_value(false));
+                    if ui.button(format!("{:.0}%",zoom*100.)).on_hover_text("重置缩放").clicked(){zoom=1.;}
+
+                });
+                ui.data_mut(|d|d.insert_temp(id,zoom));
+                let h=(ui.available_height()-132.).max(90.);
                 let w=ui.available_width();
                 let board=Vec2::new(w,h);
                 ui.allocate_ui_with_layout(board,Layout::top_down(Align::LEFT),|ui|{
@@ -231,7 +232,7 @@ impl GpStudio {
                                 let painter=ui.painter();
                                 if idx==selected{
                                     painter.rect_stroke(cell.expand(5.),9.,Stroke::new(2.,ACCENT),egui::StrokeKind::Outside);
-                                    painter.rect_filled(plate,5.,Color32::from_rgb(26,72,122));
+                                    painter.rect_filled(plate,5.,ACCENT_SOFT);
                                     if reveal{ui.scroll_to_rect(area,Some(Align::Center));}
                                 }
                                 painter.with_clip_rect(plate.intersect(ui.clip_rect())).text(plate.center(),Align2::CENTER_CENTER,label,FontId::proportional(13.),if u.enabled{TEXT}else{MUTED});
@@ -259,7 +260,7 @@ impl GpStudio {
                             let name = &units[from].name;
                             let label = packs.iter().find(|d| &d.stem==name).map(|d| &d.display_name).unwrap_or(name);
                             let tag = Rect::from_center_size(pos-Vec2::new(0.,22.),Vec2::new(180.,28.));
-                            painter.rect_filled(tag,6.,Color32::from_rgb(26,72,122));
+                            painter.rect_filled(tag,6.,ACCENT_SOFT);
                             painter.text(tag.center(),Align2::CENTER_CENTER,label,FontId::proportional(13.),TEXT);
                             let edge = (viewport.left()+36.-pos.x).max(0.)-(pos.x-viewport.right()+36.).max(0.);
                             if edge != 0. {
@@ -275,6 +276,20 @@ impl GpStudio {
                 ui.horizontal_wrapped(|ui|{
                     ui.strong(def.map(|d| &d.display_name).unwrap_or(&unit.name));
                     ui.label(RichText::new(if unit.enabled{"已启用"}else{"已旁通"}).color(if unit.enabled{ACCENT_HOVER}else{MUTED}));
+                    if unit.realtime_optimized {
+                        ui.label(RichText::new("实时优化").color(ACCENT).size(11.0)).on_hover_text("低延迟增益分级算法：Gain 主要控制过载和压缩，Level/Volume 单独控制输出；大幅降低热门的驱动类踏板 CPU 开销，保留原有旋钮、音色模式和预设值。");
+                    }
+                    if let Some(d) = &unit.display {
+                        let green = Color32::from_rgb(103, 220, 159);
+                        let (message, color) = if !unit.enabled {
+                            ("调音表：已旁通".to_string(), MUTED)
+                        } else if d.valid {
+                            (format!("调音表：{}  {}  {:+.1} 音分{}{}", d.text, d.subtext, d.cents, if d.in_tune { " · 已准" } else { "" }, if d.muted { " · 调音时输出静音" } else { "" }), if d.in_tune { green } else { ACCENT })
+                        } else {
+                            (format!("调音表：等待拨弦 · {}", d.subtext), MUTED)
+                        };
+                        ui.label(RichText::new(message).strong().color(color)).on_hover_text(format!("检测频率 {:.2} Hz · 基准 A4={:.0} Hz · MIDI {} · 音分 {:+.1}", d.hz, d.reference_hz, d.midi_note, d.cents));
+                    }
                     if ui.button(if unit.enabled{"旁通"}else{"启用"}).clicked(){
                         self.audio.pedal_set_enabled(lane,selected,!unit.enabled); changed=true;
                     }

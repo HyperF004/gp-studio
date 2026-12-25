@@ -12,8 +12,9 @@
 //! * cpal opens an input-only stream; the existing RustySynth output stream is
 //!   kept and the monitored signal is summed into its output callback (AMAudio
 //!   uses one full-duplex PortAudio stream).
-//! * multi-channel input is averaged to mono (rectified channel average for the
-//!   input meter).
+//! * multi-channel input is folded to mono by following the strongest channel
+//!   at each frame. A single instrument on input 2 keeps its full level, and
+//!   opposite-phase channels cannot cancel each other.
 //! * the limiter peaks over the current output callback block instead of
 //!   AMAudio's historical max window; it only runs while monitoring is enabled
 //!   so that turning monitoring off leaves the RustySynth output untouched.
@@ -82,6 +83,9 @@ pub struct LineInParams {
     pub limiter_enabled: bool,
     /// Linear limiter ceiling. Default 0.95.
     pub limiter_threshold: f32,
+    /// Optional lane whose pedal chain, cabinet and fader process the
+    /// monitored input. `None` keeps the original direct-to-master monitor.
+    pub effect_track: Option<usize>,
 }
 
 impl Default for LineInParams {
@@ -94,6 +98,7 @@ impl Default for LineInParams {
             gate_threshold_db: DEFAULT_GATE_THRESHOLD_DB,
             limiter_enabled: true,
             limiter_threshold: DEFAULT_LIMITER_THRESHOLD,
+            effect_track: None,
         }
     }
 }
@@ -115,6 +120,7 @@ impl LineInParams {
             limiter_enabled: self.limiter_enabled,
             limiter_threshold: finite_or(self.limiter_threshold, DEFAULT_LIMITER_THRESHOLD)
                 .clamp(0.01, 1.0),
+            effect_track: self.effect_track,
         }
     }
 }
@@ -188,6 +194,18 @@ pub fn limiter_gain_for_peak(peak: f32, threshold: f32) -> f32 {
         threshold / peak
     } else {
         1.0
+    }
+}
+
+/// Follow the input channel carrying the larger instantaneous magnitude.
+/// Non-finite values are ignored; ties keep the earlier channel. Used by both
+/// ASIO and Windows shared capture so a guitar on any physical input reaches
+/// the mono LINE-IN path without a phase-cancelling channel sum.
+pub(crate) fn stronger_input_sample(current: f32, candidate: f32) -> f32 {
+    if candidate.is_finite() && candidate.abs() > current.abs() {
+        candidate
+    } else {
+        current
     }
 }
 
@@ -317,6 +335,9 @@ pub struct LineInShared {
     input_rate: u32,
     output_rate: u32,
     stream_error: Option<String>,
+    /// Whether the current output block already consumed the ring into an
+    /// instrument lane (so finalize_output only limits/meters the final mix).
+    block_routed_to_track: bool,
 }
 
 impl LineInShared {
@@ -337,6 +358,7 @@ impl LineInShared {
             input_rate: rate,
             output_rate: rate,
             stream_error: None,
+            block_routed_to_track: false,
         }
     }
 
@@ -348,7 +370,9 @@ impl LineInShared {
     /// ring so stale captured audio is not replayed.
     pub fn set_params(&mut self, params: LineInParams) {
         let sanitized = params.sanitized();
-        if sanitized.monitor_enabled != self.params.monitor_enabled {
+        if sanitized.monitor_enabled != self.params.monitor_enabled
+            || sanitized.effect_track != self.params.effect_track
+        {
             self.ring.clear();
         }
         self.params = sanitized;
@@ -387,6 +411,13 @@ impl LineInShared {
         self.set_params(params);
     }
 
+    /// Route monitoring through one loaded track lane, or `None` for direct.
+    pub fn set_effect_track(&mut self, lane: Option<usize>) {
+        let mut params = self.params;
+        params.effect_track = lane;
+        self.set_params(params);
+    }
+
     pub fn input_level(&self) -> f32 {
         self.input_level
     }
@@ -395,8 +426,23 @@ impl LineInShared {
         self.output_level
     }
 
+    /// Capture rate currently feeding the resampler (diagnostics/runtime info).
+    pub fn input_rate(&self) -> u32 {
+        self.input_rate
+    }
+
+    /// Captured frames waiting for the output callback (diagnostics/tests).
+    pub(crate) fn queued_input_frames(&self) -> usize {
+        self.ring.len
+    }
+
     pub fn stream_error(&self) -> Option<&str> {
         self.stream_error.as_deref()
+    }
+
+    /// Record an asynchronous input-driver notification for the panel.
+    pub(crate) fn report_stream_error(&mut self, message: String) {
+        self.stream_error = Some(message);
     }
 
     /// Prepare for a capture stream running at input_rate: reset the input
@@ -410,10 +456,11 @@ impl LineInShared {
         self.resampler.reset(input_rate as f32 / output_rate as f32);
         self.ring.clear();
         self.stream_error = None;
+        self.block_routed_to_track = false;
     }
 
     /// Reset capture-side state when the input stream stops or fails to start.
-    fn reset_input(&mut self) {
+    pub(crate) fn reset_input(&mut self) {
         let output_rate = self.output_rate.max(1);
         self.input_rate = output_rate;
         self.input_env.reset();
@@ -421,6 +468,7 @@ impl LineInShared {
         self.resampler.reset(1.0);
         self.ring.clear();
         self.stream_error = None;
+        self.block_routed_to_track = false;
     }
 
     /// One mono input frame: input gain -> input envelope meter -> optional
@@ -446,6 +494,31 @@ impl LineInShared {
         }
     }
 
+    /// Consume one output-rate monitor block for a track effects insert.
+    ///
+    /// Returns the selected lane only when monitoring is on and `routable`
+    /// accepts it. The captured samples are scaled by output gain before the
+    /// lane so that control acts as input trim/drive into the pedal chain.
+    /// When no lane accepts the block, nothing is consumed here and
+    /// `finalize_output` falls back to the original direct monitor.
+    pub(crate) fn read_monitor_block(&mut self, out: &mut [f32], routable: impl FnOnce(usize) -> bool) -> Option<usize> {
+        self.block_routed_to_track = false;
+        let params = self.params;
+        if !params.monitor_enabled {
+            return None;
+        }
+        let lane = params.effect_track?;
+        if !routable(lane) {
+            return None;
+        }
+        let gain = params.output_gain;
+        for sample in out.iter_mut() {
+            *sample = self.ring.pop().unwrap_or(0.0) * gain;
+        }
+        self.block_routed_to_track = true;
+        Some(lane)
+    }
+
     /// Finalize one output callback block (stereo scratch buffers, one value
     /// per frame). With monitoring disabled the audio buffers are left exactly
     /// as the synthesizer produced them; only the output meter is refreshed.
@@ -456,6 +529,8 @@ impl LineInShared {
     pub fn finalize_output(&mut self, left: &mut [f32], right: &mut [f32]) {
         let frames = left.len().min(right.len());
         let params = self.params;
+        let already_in_mix = self.block_routed_to_track;
+        self.block_routed_to_track = false;
         if !params.monitor_enabled {
             // Read-only pass: the legacy RustySynth signal is untouched.
             for i in 0..frames {
@@ -465,11 +540,17 @@ impl LineInShared {
             }
             return;
         }
-        let monitor_gain = params.output_gain;
-        for i in 0..frames {
-            let monitored = self.ring.pop().unwrap_or(0.0) * monitor_gain;
-            left[i] += monitored;
-            right[i] += monitored;
+        if !already_in_mix {
+            // Direct monitor: the instrument lane was not involved. A routed
+            // block is already inside the master mix after its track fader,
+            // cabinet and pan, so only the shared safety limiter/metering runs
+            // below for both modes.
+            let monitor_gain = params.output_gain;
+            for i in 0..frames {
+                let monitored = self.ring.pop().unwrap_or(0.0) * monitor_gain;
+                left[i] += monitored;
+                right[i] += monitored;
+            }
         }
         if params.limiter_enabled {
             let mut peak = 0.0f32;
@@ -504,9 +585,10 @@ impl LineInShared {
 pub enum LineInDevice {
     /// Host's default input device.
     Default,
-    /// Index into the default host's current input_devices() enumeration.
+    /// Index into the unified list returned by `LineInInput::devices`:
+    /// Windows shared inputs first, followed by registered native ASIO inputs.
     Index(usize),
-    /// Exact device display name as returned by cpal.
+    /// Exact display name from that unified list.
     Name(String),
 }
 
@@ -531,6 +613,50 @@ impl From<String> for LineInDevice {
 struct DeviceList {
     names: Vec<String>,
     default_index: Option<usize>,
+}
+
+/// One selectable input backend behind a display name.
+#[derive(Clone)]
+enum InputSource {
+    /// Windows shared capture device, selected by its cpal display name.
+    Cpal(String),
+    /// Installed native ASIO driver (not opened until selected).
+    #[cfg(windows)]
+    Asio(crate::asio_input::AsioDevice),
+}
+
+/// Some USB audio vendors publish a different product name for their native
+/// ASIO driver than for their Windows endpoint. The Donner LiveJack is the
+/// practical case on this machine: WASAPI sees `Line (4- Livejack Audio
+/// Interface)`, while its TUSBAudio ASIO driver is registered as `Donner USB
+/// Audio Device`. When Windows shared capture is already owned by our own
+/// playback stream, that native driver is the full-duplex backend for the same
+/// hardware. Keep the alias table explicit rather than guessing from arbitrary
+/// driver names.
+#[cfg(windows)]
+fn shared_asio_alias(shared_name: &str, asio_name: &str) -> bool {
+    let shared = shared_name.to_ascii_lowercase();
+    let asio = asio_name.to_ascii_lowercase();
+    shared.contains("livejack") && asio.contains("donner")
+}
+
+/// Live transport details shown beneath the input selector. ASIO values come
+/// from the driver; shared inputs report what the OS endpoint exposes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineInRuntimeInfo {
+    pub is_asio: bool,
+    /// Driver-reported name while native ASIO is active.
+    pub driver: Option<String>,
+    pub input_rate: u32,
+    pub input_channels: u32,
+    pub buffer_frames: Option<u32>,
+    pub reported_latency_ms: Option<f32>,
+}
+
+enum ActiveCapture {
+    Shared(Stream),
+    #[cfg(windows)]
+    Asio(crate::asio_input::AsioInput),
 }
 
 /// Human-readable device name (cpal 0.18 exposes names via description()).
@@ -561,19 +687,30 @@ fn enumerate_input_devices() -> DeviceList {
 /// capture) and the cached device list. Kept outside AudioState so the audio
 /// callback never needs to lock this manager.
 pub struct LineInInput {
-    stream: Option<Stream>,
-    /// Shared snapshot of the cached device names. The panel polls this every
+    capture: Option<ActiveCapture>,
+    /// Parallel to `devices`: what to open when a display entry is picked.
+    sources: Vec<InputSource>,
+    /// Shared snapshot of the cached display names. The panel polls this every
     /// repaint while LINE-IN is open; an `Arc` slice makes that a refcount
     /// bump instead of a deep `Vec<String>` clone per frame.
     devices: Arc<[String]>,
     default_device: Option<usize>,
+    runtime_info: Option<LineInRuntimeInfo>,
     loaded: bool,
     error: Option<String>,
 }
 
 impl LineInInput {
     pub fn new() -> Self {
-        Self { stream: None, devices: Arc::from(Vec::new().as_slice()), default_device: None, loaded: false, error: None }
+        Self {
+            capture: None,
+            sources: Vec::new(),
+            devices: Arc::from(Vec::new().as_slice()),
+            default_device: None,
+            runtime_info: None,
+            loaded: false,
+            error: None,
+        }
     }
 
     /// Cached input device names; enumerates on first use.
@@ -588,13 +725,30 @@ impl LineInInput {
         self.default_device
     }
 
-    /// Re-enumerate the default host's input devices.
+    /// Re-enumerate Windows shared inputs followed by installed native ASIO
+    /// drivers. ASIO entries carry a display prefix so the choice is explicit.
     pub fn refresh_devices(&mut self) -> Arc<[String]> {
         let list = enumerate_input_devices();
-        self.devices = Arc::from(list.names.as_slice());
+        let mut names = list.names;
+        let mut sources: Vec<InputSource> = names.iter().cloned().map(InputSource::Cpal).collect();
+        #[cfg(windows)]
+        for device in crate::asio_input::enumerate_devices() {
+            let display = device.display_name();
+            if !names.contains(&display) {
+                names.push(display);
+                sources.push(InputSource::Asio(device));
+            }
+        }
+        self.devices = Arc::from(names.as_slice());
+        self.sources = sources;
         self.default_device = list.default_index;
         self.loaded = true;
         Arc::clone(&self.devices)
+    }
+
+    /// Transport details for the active input session.
+    pub fn runtime_info(&self) -> Option<LineInRuntimeInfo> {
+        self.runtime_info.clone()
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -602,28 +756,50 @@ impl LineInInput {
     }
 
     pub fn is_running(&self) -> bool {
-        self.stream.is_some()
+        self.capture.is_some()
     }
 
     /// Stop and drop the capture stream, then clear capture-side DSP state.
     pub fn stop(&mut self, shared: &Arc<Mutex<LineInShared>>) {
-        if let Some(stream) = self.stream.take() {
-            let _ = stream.pause();
-            drop(stream);
+        if let Some(capture) = self.capture.take() {
+            match capture {
+                ActiveCapture::Shared(stream) => {
+                    let _ = stream.pause();
+                    drop(stream);
+                }
+                #[cfg(windows)]
+                ActiveCapture::Asio(opened) => drop(opened),
+            }
         }
         if let Ok(mut guard) = shared.lock() {
             guard.reset_input();
         }
+        self.runtime_info = None;
         self.error = None;
     }
 
     /// Open and start an input stream. Any previous stream is stopped first.
     /// Every failure is returned as a readable message and stored for the UI.
-    pub fn start(&mut self, shared: &Arc<Mutex<LineInShared>>, selector: LineInDevice) -> Result<(), String> {
+    pub fn start(
+        &mut self,
+        shared: &Arc<Mutex<LineInShared>>,
+        selector: LineInDevice,
+        #[cfg(windows)] renderer: Option<crate::asio_input::AsioRenderer>,
+    ) -> Result<(), String> {
         self.stop(shared);
-        match self.open_and_play(shared, selector) {
-            Ok(stream) => {
-                self.stream = Some(stream);
+        if !self.loaded {
+            self.refresh_devices();
+        }
+        let result = self.resolve_source(selector).and_then(|source| {
+            #[cfg(windows)]
+            { self.open_and_play(shared, source, renderer) }
+            #[cfg(not(windows))]
+            { self.open_and_play(shared, source) }
+        });
+        match result {
+            Ok((capture, info)) => {
+                self.capture = Some(capture);
+                self.runtime_info = Some(info);
                 self.error = None;
                 Ok(())
             }
@@ -631,33 +807,71 @@ impl LineInInput {
                 if let Ok(mut guard) = shared.lock() {
                     guard.reset_input();
                 }
+                self.runtime_info = None;
                 self.error = Some(message.clone());
                 Err(message)
             }
         }
     }
 
-    fn open_and_play(&self, shared: &Arc<Mutex<LineInShared>>, selector: LineInDevice) -> Result<Stream, String> {
-        let host = cpal::default_host();
-        let (device, name) = match selector {
-            LineInDevice::Default => {
-                let device = host.default_input_device().ok_or_else(|| "没有可用的默认输入设备".to_string())?;
-                let name = device_name(&device).map_err(|e| format!("读取默认输入设备名称失败：{e}"))?;
-                (device, name)
-            }
-            LineInDevice::Index(index) => {
-                let devices = host.input_devices().map_err(|e| format!("枚举输入设备失败：{e}"))?;
-                let mut picked = None;
-                for (i, device) in devices.enumerate() {
-                    if i == index {
-                        let name = device_name(&device).map_err(|e| format!("读取输入设备名称失败：{e}"))?;
-                        picked = Some((device, name));
-                        break;
+    /// Whether this selector resolves to a native ASIO driver (as opposed to a Windows shared endpoint).
+    pub fn selector_uses_asio(&mut self, selector: &LineInDevice) -> bool {
+        if !self.loaded {
+            self.refresh_devices();
+        }
+        #[cfg(windows)]
+        { matches!(self.resolve_source(selector.clone()), Ok(InputSource::Asio(_))) }
+        #[cfg(not(windows))]
+        { let _ = selector; false }
+    }
+
+    fn resolve_source(&self, selector: LineInDevice) -> Result<InputSource, String> {
+        let pick = |index: usize| self.sources.get(index).cloned();
+        match selector {
+            LineInDevice::Default => self
+                .default_device
+                .and_then(pick)
+                .ok_or_else(|| "没有可用的默认系统输入设备；可选列表中的 ASIO 驱动".to_string()),
+            LineInDevice::Index(index) => pick(index).ok_or_else(|| format!("输入设备索引 {index} 不存在，请刷新设备列表")),
+            LineInDevice::Name(wanted) => {
+                if let Some(index) = self.devices.iter().position(|name| name == &wanted) {
+                    if let Some(source) = pick(index) {
+                        return Ok(source);
                     }
                 }
-                picked.ok_or_else(|| format!("输入设备索引 {index} 不存在，请刷新设备列表"))?
+                // Backwards-compatible direct cpal device name for callers that
+                // bypassed the cached list.
+                Ok(InputSource::Cpal(wanted))
             }
-            LineInDevice::Name(wanted) => {
+        }
+    }
+
+    /// Native ASIO alternative for a Windows shared endpoint that cannot be
+    /// opened alongside our playback stream. Only called after a resource-in-
+    /// use failure, so ordinary microphones keep their existing shared path.
+    #[cfg(windows)]
+    pub fn full_duplex_fallback(&self, selector: &LineInDevice) -> Option<LineInDevice> {
+        let InputSource::Cpal(shared_name) = self.resolve_source(selector.clone()).ok()? else {
+            return None;
+        };
+        self.sources.iter().find_map(|source| match source {
+            InputSource::Asio(device) if shared_asio_alias(&shared_name, &device.name) => {
+                Some(LineInDevice::Name(device.display_name()))
+            }
+            _ => None,
+        })
+    }
+
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn open_and_play(
+        &self,
+        shared: &Arc<Mutex<LineInShared>>,
+        source: InputSource,
+        #[cfg(windows)] renderer: Option<crate::asio_input::AsioRenderer>,
+    ) -> Result<(ActiveCapture, LineInRuntimeInfo), String> {
+        match source {
+            InputSource::Cpal(wanted) => {
+                let host = cpal::default_host();
                 let devices = host.input_devices().map_err(|e| format!("枚举输入设备失败：{e}"))?;
                 let mut picked = None;
                 for device in devices {
@@ -668,38 +882,64 @@ impl LineInInput {
                         }
                     }
                 }
-                picked.ok_or_else(|| format!("找不到输入设备「{wanted}」"))?
+                let (device, name) = picked.ok_or_else(|| format!("找不到输入设备「{wanted}」，请刷新设备列表"))?;
+                let supported = device
+                    .default_input_config()
+                    .map_err(|e| format!("输入设备「{name}」没有可用的默认输入配置：{e}"))?;
+                let format = supported.sample_format();
+                let config: StreamConfig = supported.into();
+                let input_rate = config.sample_rate;
+                let channels = config.channels;
+                if input_rate == 0 || channels == 0 {
+                    return Err(format!("输入设备「{name}」返回了无效的默认配置"));
+                }
+                {
+                    let mut guard = shared.lock().map_err(|_| "LINE-IN 共享状态锁不可用".to_string())?;
+                    guard.prepare_input(input_rate);
+                }
+                let built = match format {
+                    SampleFormat::F32 => build_input::<f32>(&device, &config, Arc::clone(shared)),
+                    SampleFormat::I16 => build_input::<i16>(&device, &config, Arc::clone(shared)),
+                    SampleFormat::U16 => build_input::<u16>(&device, &config, Arc::clone(shared)),
+                    SampleFormat::I32 => build_input::<i32>(&device, &config, Arc::clone(shared)),
+                    other => Err(format!("不支持的输入样本格式 {other:?}（支持 F32 / I16 / U16 / I32）")),
+                };
+                let stream = built?;
+                stream.play().map_err(|e| format!("启动输入流失败：{e}"))?;
+                let info = LineInRuntimeInfo {
+                    is_asio: false,
+                    driver: None,
+                    input_rate,
+                    input_channels: channels as u32,
+                    buffer_frames: None,
+                    reported_latency_ms: None,
+                };
+                Ok((ActiveCapture::Shared(stream), info))
             }
-        };
-        let supported = device
-            .default_input_config()
-            .map_err(|e| format!("输入设备「{name}」没有可用的默认输入配置：{e}"))?;
-        let format = supported.sample_format();
-        let config: StreamConfig = supported.into();
-        let input_rate = config.sample_rate;
-        let channels = config.channels;
-        if input_rate == 0 || channels == 0 {
-            return Err(format!("输入设备「{name}」返回了无效的默认配置"));
+            #[cfg(windows)]
+            InputSource::Asio(device) => {
+                let desired_rate = shared
+                    .lock()
+                    .map(|guard| guard.output_rate)
+                    .unwrap_or(48_000);
+                let opened = crate::asio_input::AsioInput::open(&device, desired_rate, Arc::clone(shared), renderer)?;
+                let asio = &opened.info;
+                let info = LineInRuntimeInfo {
+                    is_asio: true,
+                    driver: Some(asio.driver.clone()),
+                    input_rate: asio.sample_rate,
+                    input_channels: asio.hardware_inputs.max(1) as u32,
+                    buffer_frames: Some(asio.buffer_frames),
+                    reported_latency_ms: Some(asio.capture_latency_ms()),
+                };
+                Ok((ActiveCapture::Asio(opened), info))
+            }
         }
-        {
-            let mut guard = shared.lock().map_err(|_| "LINE-IN 共享状态锁不可用".to_string())?;
-            guard.prepare_input(input_rate);
-        }
-        let built = match format {
-            SampleFormat::F32 => build_input::<f32>(&device, &config, Arc::clone(shared)),
-            SampleFormat::I16 => build_input::<i16>(&device, &config, Arc::clone(shared)),
-            SampleFormat::U16 => build_input::<u16>(&device, &config, Arc::clone(shared)),
-            SampleFormat::I32 => build_input::<i32>(&device, &config, Arc::clone(shared)),
-            other => Err(format!("不支持的输入样本格式 {other:?}（支持 F32 / I16 / U16 / I32）")),
-        };
-        let stream = built?;
-        stream.play().map_err(|e| format!("启动输入流失败：{e}"))?;
-        Ok(stream)
     }
 }
 
 /// Build a typed cpal input stream. Interleaved multi-channel samples are
-/// converted to mono f32 by averaging all channels of each frame, then handed
+/// converted to mono f32 by following the strongest channel of each frame, then handed
 /// to LineInShared::process_input_mono.
 fn build_input<T>(
     device: &cpal::Device,
@@ -723,12 +963,12 @@ where
                 let Ok(mut guard) = shared.lock() else { return };
                 for frame in 0..frames {
                     let base = frame * channels;
-                    let mut sum = 0.0f32;
+                    let mut selected = 0.0f32;
                     for c in 0..channels {
                         let value: f32 = <f32 as FromSample<T>>::from_sample_(data[base + c]);
-                        sum += value;
+                        selected = stronger_input_sample(selected, value);
                     }
-                    guard.process_input_mono(sum / channels as f32);
+                    guard.process_input_mono(selected);
                 }
             },
             move |err| {
@@ -1016,5 +1256,125 @@ mod tests {
         shared.finalize_output(&mut left, &mut right);
         assert_eq!(left, before_l);
         assert_eq!(right, before_r);
+    }
+
+    #[test]
+    fn routed_monitor_feeds_the_lane_once_and_never_doubles_into_finalize() {
+        let mut shared = LineInShared::new(48_000);
+        shared.prepare_input(48_000);
+        shared.set_params(LineInParams {
+            monitor_enabled: true,
+            output_gain: 2.0,
+            limiter_enabled: false,
+            effect_track: Some(3),
+            ..Default::default()
+        });
+        shared.process_input_mono(0.25);
+        shared.process_input_mono(-0.5);
+        let mut feed = [0.0f32; 2];
+        assert_eq!(shared.read_monitor_block(&mut feed, |lane| lane == 3), Some(3));
+        assert_eq!(feed, [0.5, -1.0], "monitor gain is applied once at the insert input");
+        let mut left = vec![0.1f32, 0.0];
+        let mut right = vec![-0.1f32, 0.2];
+        shared.finalize_output(&mut left, &mut right);
+        assert_eq!(left, vec![0.1, 0.0], "routed input is already inside the lane/master mix");
+        assert_eq!(right, vec![-0.1, 0.2]);
+        assert!(shared.output_level() > 0.0);
+    }
+
+    #[test]
+    fn unavailable_effect_track_falls_back_to_direct_monitor_without_losing_samples() {
+        let mut shared = LineInShared::new(48_000);
+        shared.prepare_input(48_000);
+        shared.set_params(LineInParams {
+            monitor_enabled: true,
+            output_gain: 2.0,
+            limiter_enabled: false,
+            effect_track: Some(99),
+            ..Default::default()
+        });
+        shared.process_input_mono(0.25);
+        let mut feed = [0.0f32; 1];
+        assert_eq!(shared.read_monitor_block(&mut feed, |_| false), None);
+        assert_eq!(feed, [0.0], "declined route leaves the ring untouched");
+        let mut left = [0.0f32];
+        let mut right = [0.1f32];
+        shared.finalize_output(&mut left, &mut right);
+        assert!((left[0] - 0.5).abs() < 1e-6, "fallback adds the captured sample once: {}", left[0]);
+        assert!((right[0] - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn multi_channel_input_follows_a_single_active_jack_at_full_level_without_phase_cancellation() {
+        // Guitar on input 2 while input 1 is idle: full guitar level survives.
+        assert_eq!(stronger_input_sample(0.0, 0.42), 0.42);
+        assert_eq!(stronger_input_sample(0.1, -0.42), -0.42);
+        assert_eq!(stronger_input_sample(-0.3, 0.1), -0.3);
+        // Equal opposite-phase signals on both inputs never cancel to zero.
+        assert_eq!(stronger_input_sample(0.25, -0.25), 0.25);
+        // NaN or infinity from a floating driver cannot poison the monitor.
+        assert_eq!(stronger_input_sample(0.2, f32::NAN), 0.2);
+        assert_eq!(stronger_input_sample(0.2, f32::NEG_INFINITY), 0.2);
+        assert!(stronger_input_sample(0.0, f32::NAN).is_finite());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_donner_asio_alias_is_used_for_a_busy_livejack_shared_input() {
+        let shared = "Line (4- Livejack Audio Interface)";
+        assert!(shared_asio_alias(shared, "Donner USB Audio Device"));
+        assert!(shared_asio_alias(shared, "donner usb audio device"));
+        assert!(!shared_asio_alias(shared, "ASIO4ALL v2"));
+        assert!(!shared_asio_alias(shared, "KATANA"));
+        assert!(!shared_asio_alias("麦克风阵列 (Realtek(R) Audio)", "Donner USB Audio Device"));
+    }
+
+    #[test]
+    #[ignore = "opens a real audio capture device; run explicitly for hardware validation"]
+    fn hardware_shared_input_probe_lists_devices_and_opens_named_input() {
+        let wanted = std::env::var("GP_PROBE_INPUT").unwrap_or_default();
+        let mut input = LineInInput::new();
+        let devices = input.refresh_devices();
+        eprintln!("input devices: {devices:#?}");
+        let Some(name) = devices.iter().find(|name| !wanted.is_empty() && name.to_lowercase().contains(&wanted.to_lowercase())).cloned() else {
+            eprintln!("no input matched GP_PROBE_INPUT={wanted:?}; probe skipped");
+            return;
+        };
+        let shared = Arc::new(Mutex::new(LineInShared::new(48_000)));
+        let opened = input.start(&shared, LineInDevice::Name(name.clone()), None);
+        eprintln!("start {name:?}: {opened:#?}");
+        eprintln!("runtime={:?} error={:?}", input.runtime_info(), input.error());
+        assert!(opened.is_ok(), "opening {name} failed: {opened:?}");
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let guard = shared.lock().unwrap();
+        eprintln!("captured rate={} frames={} level={} error={:?}", guard.input_rate(), guard.queued_input_frames(), guard.input_level(), guard.stream_error());
+        assert_eq!(guard.stream_error(), None);
+        drop(guard);
+        if std::env::var("GP_PROBE_OPEN_OUTPUT").is_ok() {
+            let host = cpal::default_host();
+            let out = host.default_output_device().expect("default output device");
+            let supported = out.default_output_config().expect("default output config");
+            let format = supported.sample_format();
+            let config: StreamConfig = supported.into();
+            eprintln!("default output: {:?} {format:?} {} Hz {} ch", device_name(&out), config.sample_rate, config.channels);
+            let errors: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let report = Arc::clone(&errors);
+            let built: Result<Stream, String> = match format {
+                SampleFormat::F32 => out.build_output_stream(config.clone(), move |data: &mut [f32], _: &cpal::OutputCallbackInfo| data.fill(0.0), move |e| { if let Ok(mut slot) = report.lock() { *slot = Some(e.to_string()); } }, None).map_err(|e| e.to_string()),
+                other => Err(format!("probe handles F32 only, default is {other:?}")),
+            };
+            match built {
+                Ok(stream) => {
+                    let played = stream.play();
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let guard = shared.lock().unwrap();
+                    eprintln!("output opened while input live: play={played:?} capture level={} error={:?}", guard.input_level(), guard.stream_error());
+                    drop(guard);
+                    drop(stream);
+                }
+                Err(error) => eprintln!("output open while input live FAILED: {error}"),
+            }
+        }
+        input.stop(&shared);
     }
 }

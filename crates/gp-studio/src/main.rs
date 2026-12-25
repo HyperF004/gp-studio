@@ -7,16 +7,24 @@
 //! multi-timbral SoundFont mix. There is no HTTP server and no browser shell.
 
 mod audio;
+#[cfg(windows)]
+mod asio_input;
+mod auto_mix;
 mod cabinet;
 mod facet;
+mod fast_pedal;
 mod geoff;
+mod harmonics;
 mod linein;
+mod overtones;
 mod pedalhost;
+mod pick_noise;
 mod plugins;
 mod preferences;
 mod preset;
 mod score;
 mod soundfont;
+mod steel_string;
 mod ui_theme;
 mod ui_widgets;
 mod ui_shell;
@@ -243,6 +251,30 @@ fn schedule_bend_curve(batch: &mut Vec<audio::MidiBatchEvent>, ch: i32, bend: &g
     }
 }
 
+/// Left-hand vibrato as a smooth stream of pitch-wheel events. AlphaTab's GP
+/// defaults are a gentle +/-0.5 semitone wobble (5.3 Hz) and a wider +/-1
+/// semitone wobble (8 Hz); the wheel starts at centre, rises, dips, and returns.
+fn schedule_vibrato_curve(batch: &mut Vec<audio::MidiBatchEvent>, ch: i32, vibrato: gp_render::model::Vibrato, start_at: f64, end_at: f64, speed: f64, lane: u16) {
+    let (semitones, period) = match vibrato {
+        gp_render::model::Vibrato::Slight => (0.5_f64, 0.1875_f64),
+        gp_render::model::Vibrato::Wide => (1.0_f64, 0.125_f64),
+        gp_render::model::Vibrato::None => return,
+    };
+    let span = (end_at - start_at).max(0.0);
+    if span <= 0.0 { return; }
+    let period = (period / speed.max(0.1)).max(0.02);
+    let dt = period / 32.0;
+    let mut t = 0.0;
+    let mut emitted = 0usize;
+    while t < span - dt * 0.25 && emitted < 4096 {
+        let percent = (semitones * 50.0 * (std::f64::consts::TAU * t / period).sin()) as f32;
+        push_pitch_bend(batch, ch, percent, start_at + t, lane);
+        t += dt;
+        emitted += 1;
+    }
+    push_pitch_bend(batch, ch, 0.0, end_at, lane);
+}
+
 fn assign_bend_channels(mix: &mut [MixTrack]) {
     let mut used: Vec<i32> = mix.iter().enumerate().map(|(i, t)| channel_for(i, t.drum)).collect();
     for (i, track) in mix.iter_mut().enumerate() {
@@ -250,7 +282,9 @@ fn assign_bend_channels(mix: &mut [MixTrack]) {
         if track.drum {
             continue;
         }
-        let has_bend = track.notes.iter().any(|n| n.pitches.iter().any(|p| p.bend.is_some()));
+        let has_bend = track.notes.iter().any(|n| n.pitches.iter().any(|p| {
+            p.bend.is_some() || (p.vibrato != gp_render::model::Vibrato::None && !p.dead)
+        }));
         if !has_bend {
             continue;
         }
@@ -321,6 +355,10 @@ struct PreparedTrack {
     /// uploaded (`poll_render` budgets uploads per frame, and the paint
     /// loop already falls back to a placeholder for missing rows).
     textures: Vec<Option<egui::TextureHandle>>,
+    /// Packed live-frame atlases. Empty for the settled per-row revision.
+    atlas: Vec<Option<egui::TextureHandle>>,
+    /// Row -> (atlas chunk, normalised v0, v1) for a live frame.
+    atlas_rows: Vec<Option<(usize, f32, f32)>>,
     timeline: gp_render::timeline::Timeline,
     /// Per-row staff extents `(top_mm, bottom_mm)`, computed once when the
     /// track arrives. The paint loop used to rescan every timeline stop of
@@ -334,6 +372,9 @@ struct PreparedTrack {
 /// filling in for instant zero-reload switching.
 struct PreparedView {
     id: u64,
+    /// A no-debounce active-track frame used while zooming. Final revisions
+    /// include all visible tracks and replace this as the settled crisp view.
+    is_live: bool,
     key: view::ViewKey,
     paper_width_pt: f32,
     total_width_mm: f64,
@@ -347,6 +388,37 @@ struct PreparedView {
     /// upload (`ColorImage` copy + `load_texture` per row) was the
     /// open/zoom hitch.
     pending_rows: std::collections::VecDeque<(usize, usize, view::RenderedRow)>,
+}
+
+/// True only after every row of `track` in this revision owns a texture.
+/// A freshly engraved revision is held off-screen until this passes, so a
+/// zoom never swaps the complete old score for a wall of placeholders.
+fn track_textures_ready(view: &PreparedView, track: usize) -> bool {
+    view.tracks.get(track).and_then(|t| t.as_ref()).is_some_and(|t| {
+        t.textures.len() == view.rows_count && t.textures.iter().all(Option::is_some)
+    })
+}
+
+fn visible_textures_ready(view: &PreparedView, active: usize, mix: &[MixTrack]) -> bool {
+    track_textures_ready(view, active)
+        && mix.iter().enumerate().all(|(i, track)| !track.visible || track_textures_ready(view, i))
+}
+
+/// Detach a superseded revision's GPU handles instead of dropping them in one
+/// burst. `GpStudio::poll_render` releases at most one retired handle per frame.
+fn retire_view_textures(mut view: PreparedView, retired: &mut std::collections::VecDeque<egui::TextureHandle>) {
+    for track in view.tracks.iter_mut().flatten() {
+        for texture in track.textures.iter_mut() {
+            if let Some(texture) = texture.take() {
+                retired.push_back(texture);
+            }
+        }
+        for texture in track.atlas.iter_mut() {
+            if let Some(texture) = texture.take() {
+                retired.push_back(texture);
+            }
+        }
+    }
 }
 
 struct GpStudio {
@@ -408,7 +480,7 @@ struct GpStudio {
     plugins: plugins::PluginPanel,
     /// Selected LINE-IN device.
     linein_device: usize,
-    /// Pure-UI shell state: rail / focused workspace drawer / pending actions.
+    /// Playback dock and settings state.
     shell: ui_shell::ShellState,
     /// Persisted per-score mixer/view state.
     prefs: preferences::Preferences,
@@ -436,6 +508,14 @@ struct GpStudio {
     layout_changed_at: Option<Instant>,
     /// (layout revision, track) whose geometry currently drives the playhead.
     synced_view: Option<(u64, usize)>,
+    /// Texture uploads are budgeted per egui frame, not per `poll_render` call
+    /// (which runs twice each frame). One small row upload fits inside a vsync;
+    /// a burst of half a dozen was the remaining slider-drag hitch.
+    upload_frame: u64,
+    uploads_this_frame: u8,
+    /// Superseded/aborted revision textures waiting for a quiet, one-per-frame
+    /// drop. Releasing dozens in the promotion frame caused a GL free burst.
+    retired_textures: std::collections::VecDeque<egui::TextureHandle>,
 }
 
 impl GpStudio {
@@ -507,6 +587,9 @@ impl GpStudio {
             requested_layout: None,
             layout_changed_at: None,
             synced_view: None,
+            upload_frame: u64::MAX,
+            uploads_this_frame: 0,
+            retired_textures: std::collections::VecDeque::new(),
         };
         // Push the persisted Facet/pedal settings into the audio engine.
         app.apply_app_settings_to_audio();
@@ -521,6 +604,10 @@ impl GpStudio {
         let app = self.prefs.app.clone();
         self.audio.set_facet_enabled(app.facet_enabled);
         self.audio.set_facet_params(db_to_linear(app.facet_gain_db.clamp(-12.0, 12.0)), app.facet_release_ms);
+        self.audio.set_auto_mix(app.auto_mix);
+        self.audio.set_overtone_amount(app.overtone_amount);
+        self.audio.set_steel_string_amount(app.steel_string_amount);
+        self.audio.set_pick_noise_amount(app.pick_noise_amount);
     }
 
     fn capture_pedal_settings(&mut self, lane: usize) {
@@ -575,7 +662,7 @@ impl GpStudio {
                     self.voice = 0;
                     self.staff = StaffView::Auto;
                     self.zoom = 1.0;
-                    self.shell.tab = None;
+                    self.settings_open = false;
                     self.install_doc(ctx, doc);
                     self.restore_score_preferences();
                 }
@@ -592,6 +679,7 @@ impl GpStudio {
     }
 
     fn install_doc(&mut self, ctx: &egui::Context, doc: LoadedDoc) {
+        self.shell.reset_dock();
         self.info_upsert(&doc.info);
         let title = doc.info.title.clone();
         let names = doc.info.tracks.clone();
@@ -617,8 +705,8 @@ impl GpStudio {
         self.follow_key = None;
         // A new document invalidates every pending/old texture revision.
         self.render.cancel_current();
-        self.building = None;
-        self.prepared = None;
+        self.retire_building();
+        self.retire_prepared();
         self.requested_layout = None;
         self.layout_changed_at = None;
         self.synced_view = None;
@@ -672,6 +760,15 @@ impl GpStudio {
             .map(|t| !t.drum && crate::facet::is_electric_guitar_program(t.program))
             .collect();
         self.audio.load_score_lanes(&slots, self.prefs.score_pedals.get(&key));
+        // LINE-IN defaults to the active guitar track's real effects lane so
+        // plugging in an instrument works with the visible rig immediately.
+        // The input panel can still switch to another lane or direct monitor.
+        let linein_lane = if slots.get(self.track).copied().unwrap_or(false) {
+            Some(self.track)
+        } else {
+            slots.iter().position(|enabled| *enabled)
+        };
+        self.audio.linein_set_effect_track(linein_lane);
         self.restart_audio_epoch();
         self.apply_mix();
         self.reset_note_cursors();
@@ -1035,8 +1132,18 @@ impl GpStudio {
                 } else {
                     100
                 };
-                let strum_chord = strum_track && is_strum_chord(note);
-                let downstroke = self.strum_mode.down(chord_ordinal);
+                // Explicit GP arpeggio always rolls the chord; pick-stroke hints
+                // steer a roll that is already active; otherwise alternate down/up.
+                let explicit_arpeggio = note.pitches.iter().find_map(|p| p.arpeggio);
+                let explicit_pick = note.pitches.iter().find_map(|p| p.pick_stroke);
+                let strum_chord = !track.drum && is_strum_chord(note) && (explicit_arpeggio.is_some() || strum_track);
+                let downstroke = match (explicit_arpeggio, explicit_pick) {
+                    (Some(gp_render::model::ArpeggioDirection::Down), _) => true,
+                    (Some(gp_render::model::ArpeggioDirection::Up), _) => false,
+                    (None, Some(gp_render::model::PickStroke::Down)) => true,
+                    (None, Some(gp_render::model::PickStroke::Up)) => false,
+                    (None, None) => self.strum_mode.down(chord_ordinal),
+                };
                 let plan = if strum_chord {
                     chord_ordinal += 1;
                     if let Some(slot) = self.strum_ordinals.get_mut(ti) { *slot = chord_ordinal; }
@@ -1059,7 +1166,7 @@ impl GpStudio {
                     // wheel movement never detunes held chord tones.
                     let note_ch = if pitch.dead {
                         DEAD_NOTE_CHANNEL
-                    } else if pitch.bend.is_some() {
+                    } else if pitch.bend.is_some() || pitch.vibrato != gp_render::model::Vibrato::None {
                         track.bend_channel.unwrap_or(ch)
                     } else {
                         ch
@@ -1082,21 +1189,60 @@ impl GpStudio {
                     let pitch_at = at + pitch_delay;
                     let pitch_end = pitch_at + dur;
                     let velocity = ((velocity as f32 * velocity_gain).round() as i32).clamp(1, 127);
-                    // A fresh identity per attack, shared only with its own
-                    // release. Consecutive notes of one pitch therefore own
-                    // separate voices: the old release can never end the new note.
-                    self.next_note_seq = self.next_note_seq.wrapping_add(1).max(1);
-                    let note_id = pitch.guitar.tag(self.next_note_seq);
                     if let Some(bend) = &pitch.bend {
                         schedule_bend_curve(&mut batch, note_ch, bend, pitch_at, pitch.beat_sec / speed, lane);
                     }
-                    push(&mut batch, note_id, note_ch, 0x90, pitch.midi, velocity, pitch_at, lane);
-                    push(&mut batch, note_id, note_ch, 0x80, pitch.midi, 0, pitch_end, lane);
-                    if pitch.bend.is_some() {
-                        // Release the wheel back to centre at note-off. For two
-                        // consecutive bent notes the reset is queued first and
-                        // the next note's bend curve is queued after it on the
-                        // same frame, so the new bend starts from its own value.
+                    let modulated = pitch.bend.is_some()
+                        || (pitch.vibrato != gp_render::model::Vibrato::None && !pitch.dead && pitch.trill.is_none());
+                    if pitch.vibrato != gp_render::model::Vibrato::None && pitch.bend.is_none() && !pitch.dead && pitch.trill.is_none() {
+                        schedule_vibrato_curve(&mut batch, note_ch, pitch.vibrato, pitch_at, pitch_end, speed, lane);
+                    }
+                    // Every fresh segment gets its own identity. Trill returns and
+                    // tremolo repetitions use that identity to release only the
+                    // stroke they started, never the following one.
+                    if let Some(trill) = pitch.trill.filter(|t| t.alternate as i32 != pitch.midi) {
+                        let total = (pitch_end - pitch_at).max(0.01);
+                        let step = (trill.step_sec / speed).max(0.02);
+                        let count = ((total / step).ceil() as usize).clamp(1, 2048);
+                        let step = total / count as f64;
+                        for i in 0..count {
+                            let s = pitch_at + i as f64 * step;
+                            let e = if i + 1 == count { pitch_end } else { s + step };
+                            let key = if i % 2 == 0 { pitch.midi } else { trill.alternate as i32 };
+                            // After the initial pick the upper neighbour is a
+                            // hammer-on and the return is a pull-off.
+                            let art = if i == 0 { pitch.guitar } else { pitch.guitar.with_legato(true) };
+                            self.next_note_seq = self.next_note_seq.wrapping_add(1).max(1);
+                            let note_id = art.tag(self.next_note_seq);
+                            let stroke_vel = if i == 0 { velocity } else { ((velocity as f32) * 0.80).round().clamp(1.0, 127.0) as i32 };
+                            push(&mut batch, note_id, note_ch, 0x90, key, stroke_vel, s, lane);
+                            push(&mut batch, note_id, note_ch, 0x80, key, 0, e, lane);
+                        }
+                    } else if let Some(tremolo) = pitch.tremolo {
+                        let total = (pitch_end - pitch_at).max(0.01);
+                        let step = (tremolo.step_sec / speed).max(0.012);
+                        let count = ((total / step).ceil() as usize).clamp(1, 4096);
+                        let step = total / count as f64;
+                        for i in 0..count {
+                            let s = pitch_at + i as f64 * step;
+                            let e = if i + 1 == count { pitch_end } else { s + step * 0.88 };
+                            self.next_note_seq = self.next_note_seq.wrapping_add(1).max(1);
+                            let note_id = pitch.guitar.tag(self.next_note_seq);
+                            let stroke_vel = if i == 0 { velocity } else {
+                                ((velocity as f32) * if i % 2 == 1 { 0.84 } else { 0.80 }).round().clamp(1.0, 127.0) as i32
+                            };
+                            push(&mut batch, note_id, note_ch, 0x90, pitch.midi, stroke_vel, s, lane);
+                            push(&mut batch, note_id, note_ch, 0x80, pitch.midi, 0, e, lane);
+                        }
+                    } else {
+                        self.next_note_seq = self.next_note_seq.wrapping_add(1).max(1);
+                        let note_id = pitch.guitar.tag(self.next_note_seq);
+                        push(&mut batch, note_id, note_ch, 0x90, pitch.midi, velocity, pitch_at, lane);
+                        push(&mut batch, note_id, note_ch, 0x80, pitch.midi, 0, pitch_end, lane);
+                    }
+                    if modulated {
+                        // Release the wheel back to centre at note-off. Consecutive
+                        // bent/vibrato notes reset first, then start their own curve.
                         push(&mut batch, 0, note_ch, 0xE0, 0, 64, pitch_end, lane);
                     }
                 }
@@ -1127,6 +1273,22 @@ impl GpStudio {
 
     // ------------------------------------------------------------------ UI
 
+    /// Drop the in-progress revision without a GPU-handle free burst. Used when
+    /// a newer zoom tick supersedes it or a different score is opened.
+    fn retire_building(&mut self) {
+        if let Some(view) = self.building.take() {
+            retire_view_textures(view, &mut self.retired_textures);
+        }
+    }
+
+    /// Retire the on-screen revision. Only called when replacing it with a
+    /// fully uploaded revision or installing a different document.
+    fn retire_prepared(&mut self) {
+        if let Some(view) = self.prepared.take() {
+            retire_view_textures(view, &mut self.retired_textures);
+        }
+    }
+
     fn open_dialog_path(&mut self, ctx: &egui::Context, path: PathBuf) {
         if self.current.as_ref().map(|d| &d.info.path) == Some(&path) {
             return;
@@ -1134,13 +1296,109 @@ impl GpStudio {
         self.open_path(ctx, &path);
     }
 
-    /// Upload completed engraver rows and promote a revision as soon as its
-    /// active track is ready. Remaining tracks keep streaming into the same
-    /// revision so switching between them later is just a texture/timeline
-    /// swap — no SVG parse, no rasterisation, no audio reset.
+    /// Upload completed engraver rows a bounded batch at a time. A revision is
+    /// promoted only once every visible track (including the active one) owns
+    /// all its textures, so zoom swaps the complete old score directly to the
+    /// complete new one. Hidden tracks keep filling in behind the scenes for a
+    /// later track switch without another SVG parse or rasterisation.
+    fn submit_live_frame(&mut self, ctx: &egui::Context, plan: &view::LayoutPlan) {
+        let Some(doc) = self.current.as_ref() else { return; };
+        // Live frames trade a little raster sharpness for latency while the
+        // user is actively zooming. Geometry stays in millimetres and is
+        // identical; the settled frame is re-rasterised at full device width.
+        let zoom = (plan.key.zoom_milli as f32 / 1000.0).max(0.5);
+        let moving_width = (1100.0 / zoom.sqrt()).round().max(384.0) as u32;
+        let live_width_px = plan.width_px.min(moving_width);
+        let req = view::RenderRequest {
+            id: 0,
+            ctx: ctx.clone(),
+            score: doc.layout.clone(),
+            model: doc.score_model.clone(),
+            track_count: self.mix.len(),
+            priority: vec![self.track],
+            voice: self.voice,
+            staff: self.staff.choice(),
+            slices: plan.slices.clone(),
+            weights: plan.weights.clone(),
+            width_px: live_width_px,
+            total_width_mm: plan.total_width_mm,
+            paper_width_pt: plan.paper_width_pt,
+            height_mm: plan.height_mm,
+            key: plan.key.clone(),
+            live: true,
+        };
+        self.render.submit(req);
+    }
+
     fn poll_render(&mut self, ctx: &egui::Context) {
+        let frame = ctx.cumulative_frame_nr();
+        if frame != self.upload_frame {
+            self.upload_frame = frame;
+            self.uploads_this_frame = 0;
+            // Spread texture frees over quiet frames too; one GL delete is
+            // negligible, whereas dropping an entire layout at swap time stalls
+            // the very frame that is supposed to feel like a seamless snap.
+            if let Some(texture) = self.retired_textures.pop_front() {
+                drop(texture);
+            }
+        }
         while let Some(msg) = self.render.try_recv() {
-            let view::RenderMessage::Track { id, track, result } = msg;
+            let view::RenderMessage::Track { id, track, live, key, paper_width_pt, total_width_mm, height_mm, rows_count, result } = msg;
+            if live {
+                // Streamed frames carry the focused track only. In stacked view
+                // keep the complete previous stack on screen until the final
+                // all-track revision is ready instead of blanking other staves.
+                let single_staff_view = self.mix.iter().filter(|t| t.visible).count() <= 1;
+                if !single_staff_view || track >= self.mix.len() || track != self.track { continue; }
+                let Ok(mut rendered) = result else { continue; };
+                if rendered.rows.len() != rows_count || rendered.chunks.is_empty() { continue; }
+                // Reuse the previous live frame's atlas handles. `set` replaces
+                // pixels in place: no new GL texture/free per animation frame.
+                let mut reusable = Vec::new();
+                if self.prepared.as_ref().is_some_and(|p| p.is_live) {
+                    if let Some(old) = self.prepared.as_mut() {
+                        if let Some(mut old_track) = old.tracks.get_mut(track).and_then(Option::take) {
+                            reusable.extend(old_track.atlas.drain(..).flatten());
+                            for texture in old_track.textures.drain(..).flatten() { self.retired_textures.push_back(texture); }
+                        }
+                    }
+                }
+                let chunk_count = rendered.chunks.len();
+                let mut atlas_rows = vec![None; rows_count];
+                let mut atlas = Vec::with_capacity(chunk_count);
+                for (ci, chunk) in rendered.chunks.into_iter().enumerate() {
+                    for (j, &(v0, v1)) in chunk.row_v.iter().enumerate() {
+                        if let Some(slot) = atlas_rows.get_mut(chunk.first_row + j) { *slot = Some((ci, v0, v1)); }
+                    }
+                    let options = egui::TextureOptions::LINEAR;
+                    let texture = if let Some(handle) = reusable.get_mut(ci) {
+                        handle.set(chunk.image, options);
+                        handle.clone()
+                    } else {
+                        ctx.load_texture(format!("gp-live-{id}-{track}-{ci}"), chunk.image, options)
+                    };
+                    atlas.push(Some(texture));
+                }
+                for texture in reusable.into_iter().skip(chunk_count) { self.retired_textures.push_back(texture); }
+                if atlas.iter().any(|t| t.is_none()) || atlas_rows.iter().any(|r| r.is_none()) { continue; }
+                let staff_spans = crate::ui_shell::staff_spans_by_row(&rendered.timeline, rows_count);
+                let track_view = PreparedTrack {
+                    bars: rendered.rows.iter_mut().map(|r| std::mem::take(&mut r.bars)).collect(),
+                    textures: (0..rows_count).map(|_| None).collect(),
+                    atlas, atlas_rows,
+                    timeline: rendered.timeline,
+                    staff_spans,
+                };
+                let mut tracks: Vec<Option<PreparedTrack>> = (0..self.mix.len()).map(|_| None).collect();
+                tracks[track] = Some(track_view);
+                let revision = PreparedView {
+                    id, is_live: true, key, paper_width_pt, total_width_mm, height_mm, rows_count,
+                    tracks, errors: vec![None; self.mix.len()], pending_rows: std::collections::VecDeque::new(),
+                };
+                if let Some(old) = self.prepared.replace(revision) { retire_view_textures(old, &mut self.retired_textures); }
+                self.synced_view = None;
+                continue;
+            }
             let in_building = self.building.as_ref().map(|v| v.id) == Some(id);
             let in_prepared = self.prepared.as_ref().map(|v| v.id) == Some(id);
             if !in_building && !in_prepared { continue; }
@@ -1163,6 +1421,8 @@ impl GpStudio {
                     target.tracks[track] = Some(PreparedTrack {
                         bars: rendered.rows.iter_mut().map(|r| std::mem::take(&mut r.bars)).collect(),
                         textures: (0..n).map(|_| None).collect(),
+                        atlas: Vec::new(),
+                        atlas_rows: Vec::new(),
                         timeline: rendered.timeline,
                         staff_spans,
                     });
@@ -1174,26 +1434,52 @@ impl GpStudio {
                 Err(e) => target.errors[track] = Some(e),
             }
         }
+        // Upload first, then promote only when all currently visible tracks
+        // are complete. The previous revision stays on screen (and supplies
+        // smooth GPU zoom previews) during both engraving and upload.
+        let more_uploads = self.upload_pending_rows(ctx);
         let promote = self.building.as_ref().is_some_and(|b| {
             self.prepared.as_ref().map(|p| p.id) != Some(b.id)
-                && b.tracks.get(self.track).and_then(|t| t.as_ref()).is_some()
+                && visible_textures_ready(b, self.track, &self.mix)
         });
         if promote {
             if let Some(building) = self.building.take() {
-                self.prepared = Some(building);
+                if let Some(old) = self.prepared.replace(building) {
+                    retire_view_textures(old, &mut self.retired_textures);
+                }
                 self.synced_view = None;
             }
         }
         self.sync_active_timeline();
-        self.upload_pending_rows(ctx);
+        if more_uploads && self.layout_changed_at.is_none() {
+            // Engraving may already be finished while the per-frame upload
+            // budget still has rows queued; keep the event loop alive instead
+            // of leaving the last rows as frozen placeholders until mouse move.
+            ctx.request_repaint_after(Duration::from_millis(1));
+        }
     }
 
-    /// Upload at most a few pending engraved rows this frame, active track
-    /// first. Remaining rows keep their timelines (playhead works) and
-    /// paint as placeholders until their turn — bounded frame time instead
-    /// of one multi-MB upload burst per finished track.
-    fn upload_pending_rows(&mut self, ctx: &egui::Context) {
-        const ROWS_PER_FRAME: usize = 3;
+    /// Upload at most a few pending engraved rows per call, active track first.
+    /// Returns true while rows remain so the caller keeps scheduling frames.
+    /// This bounds texture-upload frame time without leaving a frozen queue
+    /// when the engraver has already sent its final track.
+    fn upload_pending_rows(&mut self, ctx: &egui::Context) -> bool {
+        const ROWS_PER_FRAME: u8 = 1;
+        let any_pending = |building: &Option<PreparedView>, prepared: &Option<PreparedView>| {
+            building.as_ref().is_some_and(|v| !v.pending_rows.is_empty())
+                || prepared.as_ref().is_some_and(|v| !v.pending_rows.is_empty())
+        };
+        // Never compete with an active zoom/resize gesture. Final-resolution
+        // rows wait on the worker while live active-track frames stream at the
+        // cheaper moving resolution.
+        if self.layout_changed_at.is_some() {
+            return any_pending(&self.building, &self.prepared);
+        }
+        let budget = ROWS_PER_FRAME.saturating_sub(self.uploads_this_frame);
+        if budget == 0 {
+            return any_pending(&self.building, &self.prepared);
+        }
+        let mut remaining = budget;
         // Try building first (its active track must appear ASAP), then prepared.
         for view in [&mut self.building, &mut self.prepared].into_iter().flatten() {
             if view.pending_rows.is_empty() {
@@ -1207,15 +1493,10 @@ impl GpStudio {
             let mut rest: std::collections::VecDeque<(usize, usize, view::RenderedRow)> =
                 std::collections::VecDeque::new();
             let drain = pending.drain(..).collect::<Vec<_>>();
-            let mut budget = ROWS_PER_FRAME;
             let upload = |view: &mut PreparedView, track: usize, ri: usize, row: view::RenderedRow| {
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [row.width as usize, row.height as usize],
-                    &row.pixels,
-                );
                 let texture = ctx.load_texture(
                     format!("gp-score-{}-{track}-{ri}", view.id),
-                    image,
+                    row.image.expect("final row pixels"),
                     egui::TextureOptions::LINEAR,
                 );
                 if let Some(slot) = view.tracks.get_mut(track).and_then(|t| t.as_mut()) {
@@ -1226,9 +1507,9 @@ impl GpStudio {
             };
             for (track, ri, row) in drain {
                 if track == active {
-                    if budget > 0 {
+                    if remaining > 0 {
                         upload(view, track, ri, row);
-                        budget -= 1;
+                        remaining -= 1;
                     } else {
                         view.pending_rows.push_back((track, ri, row));
                     }
@@ -1237,14 +1518,16 @@ impl GpStudio {
                 }
             }
             for (track, ri, row) in rest {
-                if budget > 0 {
+                if remaining > 0 {
                     upload(view, track, ri, row);
-                    budget -= 1;
+                    remaining -= 1;
                 } else {
                     view.pending_rows.push_back((track, ri, row));
                 }
             }
         }
+        self.uploads_this_frame = self.uploads_this_frame.saturating_add(budget - remaining);
+        any_pending(&self.building, &self.prepared)
     }
 
     /// Point the playhead at the active track's freshly engraved geometry.
@@ -1355,12 +1638,17 @@ impl GpStudio {
     }
 
     /// Write pending preferences if the last change is at least 500 ms old.
-    /// Called once per frame; also flushed unconditionally on exit.
-    fn flush_preferences(&mut self) {
+    /// Called once per frame; also flushed unconditionally on exit. When the
+    /// debounce expires while the UI is idle, wake egui for one more frame so
+    /// a single toggle reaches disk even without further mouse/keyboard input.
+    fn flush_preferences(&mut self, ctx: &egui::Context) {
         let Some(at) = self.prefs_dirty_at else { return };
-        if at.elapsed() >= Duration::from_millis(500) {
+        let delay = Duration::from_millis(500).saturating_sub(at.elapsed());
+        if delay.is_zero() {
             self.prefs_dirty_at = None;
             preferences::save(&self.prefs);
+        } else {
+            ctx.request_repaint_after(delay);
         }
     }
 }
@@ -1380,7 +1668,7 @@ impl eframe::App for GpStudio {
         self.poll_open(&ctx);
         self.plugins.poll_scan();
         self.remember_preferences();
-        self.flush_preferences();
+        self.flush_preferences(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1448,11 +1736,32 @@ mod bend_tests {
     }
 
     #[test]
+    fn vibrato_curves_surround_pitch_without_detuning_the_note_start_or_end() {
+        let semitones = |event: &audio::MidiBatchEvent| {
+            let wheel = raw(event);
+            (wheel as f32 - 8192.0) / 8191.0 * BEND_RANGE_SEMITONES
+        };
+        let mut slight = Vec::new();
+        schedule_vibrato_curve(&mut slight, 5, gp_render::model::Vibrato::Slight, 1.0, 1.5, 1.0, audio::LANE_NONE);
+        assert!(slight.len() > 40, "smooth 5.3 Hz vibrato stream");
+        assert!(slight.windows(2).all(|w| w[0].at_secs <= w[1].at_secs));
+        assert!((slight[0].at_secs - 1.0).abs() < 1e-9 && (raw(&slight[0]) - 8192).abs() < 20);
+        let peak = slight.iter().map(|e| semitones(e).abs()).fold(0.0f32, f32::max);
+        assert!((peak - 0.5).abs() < 0.02, "slight vibrato is about +/-0.5 semitone, got {peak}");
+        let mut wide = Vec::new();
+        schedule_vibrato_curve(&mut wide, 5, gp_render::model::Vibrato::Wide, 1.0, 1.5, 1.0, audio::LANE_NONE);
+        let wide_peak = wide.iter().map(|e| semitones(e).abs()).fold(0.0f32, f32::max);
+        assert!((wide_peak - 1.0).abs() < 0.03, "wide vibrato reaches +/-1 semitone, got {wide_peak}");
+        assert!(wide.len() > slight.len(), "wide vibrato uses the faster cycle");
+        assert_eq!(raw(wide.last().unwrap()), 8192, "releases to centre");
+    }
+
+    #[test]
     fn bent_track_gets_a_dedicated_channel_away_from_other_tracks() {
         let bend = gp_render::model::BendData { origin: 0.0, middle: 100.0, dest: 100.0, origin_offset: 0.0, middle_offset1: 25.0, middle_offset2: 25.0, dest_offset: 100.0 };
         let make = |name: &str, bend: Option<gp_render::model::BendData>, drum: bool| MixTrack {
             name: name.to_string(),
-            notes: vec![TrackNote { start: 0.0, dur: 0.5, pitches: vec![score::TrackPitch { guitar: Default::default(), midi: 60, velocity: 1.0, bend, beat_sec: 0.5, dead: false }] }],
+            notes: vec![TrackNote { start: 0.0, dur: 0.5, pitches: vec![score::TrackPitch { guitar: Default::default(), midi: 60, velocity: 1.0, bend, beat_sec: 0.5, dead: false, vibrato: Default::default(), trill: None, tremolo: None, arpeggio: None, pick_stroke: None }] }],
             program: 30, drum, instrument: "Guitar".into(), mute: false, solo: false, volume: 0.8, pan: 0.5, visible: false, bend_channel: None,
         };
         let mut mix = vec![make("Rhythm", None, false), make("Lead", Some(bend), false), make("Drumkit", None, true)];
@@ -1479,7 +1788,7 @@ mod bend_tests {
             start: 0.0,
             dur: 1.0,
             pitches: midis.iter().map(|&(midi, dead)| score::TrackPitch {
-                guitar: Default::default(), midi, velocity: 1.0, bend: None, beat_sec: 1.0, dead,
+                guitar: Default::default(), midi, velocity: 1.0, bend: None, beat_sec: 1.0, dead, vibrato: Default::default(), trill: None, tremolo: None, arpeggio: None, pick_stroke: None,
             }).collect(),
         }
     }
@@ -1541,7 +1850,7 @@ mod bend_tests {
             .map(|i| TrackNote {
                 start: i as f64 * 0.5,
                 dur: 0.45,
-                pitches: vec![score::TrackPitch { guitar: Default::default(), midi: 60, velocity: 1.0, bend: None, beat_sec: 0.5, dead: false }],
+                pitches: vec![score::TrackPitch { guitar: Default::default(), midi: 60, velocity: 1.0, bend: None, beat_sec: 0.5, dead: false, vibrato: Default::default(), trill: None, tremolo: None, arpeggio: None, pick_stroke: None }],
             })
             .collect();
         // Real parsed layout (Score has private cache fields and no Default);
@@ -1646,6 +1955,312 @@ mod bend_tests {
             requested_layout: None,
             layout_changed_at: None,
             synced_view: None,
+            upload_frame: u64::MAX,
+            uploads_this_frame: 0,
+            retired_textures: std::collections::VecDeque::new(),
+        }
+    }
+
+    #[test]
+    fn settings_and_cabinet_open_directly() {
+        let mut app = scheduling_fixture();
+        app.playing = false;
+        app.audio.load_score_lanes(&[true], None);
+        let ctx = egui::Context::default();
+        ui_theme::setup_look(&ctx);
+        let frame = |app: &mut GpStudio, fx: bool, w: f32, events| {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, 650.));
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                if fx {
+                    ui_theme::studio::workspace_style(ui);
+                    ui.spacing_mut().button_padding = egui::vec2(9., 5.);
+                    egui::Frame::NONE.inner_margin(12).show(ui, |ui| app.fx_board(ui, 0));
+                } else {
+                    app.shell_ui(ui);
+                }
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let click = |app: &mut GpStudio, fx: bool, label: &str| {
+            for _ in 0..4 {
+                frame(app, fx, 1100., vec![]);
+            }
+            let labels = frame(app, fx, 1100., vec![]);
+            let pos = labels
+                .iter()
+                .find(|t| t.0 == label)
+                .unwrap_or_else(|| panic!("missing {label} in {labels:?}"))
+                .1;
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    fx,
+                    1100.,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+        click(&mut app, false, "设置");
+        assert!(app.settings_open);
+        app.settings_open = false;
+        click(&mut app, true, "箱体与 EQ");
+        let labels = frame(&mut app, true, 1100., vec![]);
+        for name in ["箱体模拟", "低切", "高切", "湿声", "输出", "80", "5k", "EQ 归零"] {
+            let pos = labels
+                .iter()
+                .find(|t| t.0 == name)
+                .unwrap_or_else(|| panic!("missing {name} in {labels:?}"))
+                .1;
+            assert!(pos.x > 680. && pos.x < 1090. && pos.y < 640., "{name} at {pos:?}");
+        }
+        click(&mut app, true, "4×12 厚重");
+        assert_eq!(app.audio.cabinet_settings(0).unwrap().preset, 2);
+        let mut cab = app.audio.cabinet_settings(0).unwrap();
+        cab.eq[3] = 4.;
+        app.audio.set_cabinet(0, cab).unwrap();
+        click(&mut app, true, "EQ 归零");
+        let cab = app.audio.cabinet_settings(0).unwrap();
+        assert_eq!(cab.eq, [0.; 7]);
+        assert_eq!(cab.preset, 2);
+        let mut edited = cab.clone();
+        edited.eq[0] = -4.;
+        app.audio.set_cabinet(0, edited).unwrap();
+        click(&mut app, true, "重置箱体");
+        let reset = app.audio.cabinet_settings(0).unwrap();
+        assert_eq!(reset.preset, 0);
+        assert_eq!(reset.eq[0], -4.);
+        let key = preferences::score_key(&app.current.as_ref().unwrap().info.path);
+        assert_eq!(app.prefs.score_pedals[&key][&0].cabinet, reset);
+        let narrow = frame(&mut app, true, 580., vec![]);
+        assert!(narrow.iter().any(|t| t.0 == "箱体模拟" && t.1.x < 150.));
+    }
+
+    #[test]
+    fn mixer_splitter_drags_collapses_and_resets() {
+        let mut app = scheduling_fixture();
+        app.playing = false;
+        app.mix.resize(10, app.mix[0].clone());
+        app.audio.meter_lanes = vec![true; 10];
+        let ctx = egui::Context::default();
+        ui_theme::setup_look(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100., 680.));
+        let frame = |app: &mut GpStudio, events| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.shell_ui(ui));
+            out.textures_delta.clear();
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.size() == egui::vec2(58.,4.) => Some(r.rect.center()),
+                _ => None,
+            })
+        };
+        let settle = |app: &mut GpStudio| {
+            for _ in 0..5 { frame(app,vec![]); }
+            frame(app,vec![]).expect("resize grip")
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        let drag = |app: &mut GpStudio, start: egui::Pos2, dy| {
+            let end = start + egui::vec2(0.,dy);
+            frame(app,vec![egui::Event::PointerMoved(start), button(start,true)]);
+            frame(app,vec![egui::Event::PointerMoved(end)]);
+            frame(app,vec![button(end,false)]);
+            settle(app)
+        };
+        let start = settle(&mut app);
+        let expanded = drag(&mut app,start,-96.);
+        assert!((start.y-expanded.y-96.).abs()<2., "{start:?} -> {expanded:?}");
+        let saved = serde_json::to_string(&app.prefs).unwrap();
+        let restored: preferences::Preferences = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.mixer_height, Some(231.));
+        let collapsed = drag(&mut app,expanded,260.);
+        assert_eq!(app.prefs.mixer_height,Some(0.));
+        assert!(collapsed.y > start.y + 140.);
+        for _ in 0..2 {
+            frame(&mut app,vec![egui::Event::PointerMoved(collapsed),button(collapsed,true)]);
+            frame(&mut app,vec![button(collapsed,false)]);
+        }
+        assert_eq!(app.prefs.mixer_height,None);
+        assert!((settle(&mut app).y-start.y).abs()<2.);
+    }
+
+    #[test]
+    fn dock_popup_switches_source_both_ways() {
+        let mut app = scheduling_fixture();
+        app.playing = false;
+        app.prefs.app.facet_enabled = true;
+        app.audio.load_score_lanes(&[true], None);
+        app.audio.set_geoff(0, true);
+        let ctx = egui::Context::default();
+        ui_theme::setup_look(&ctx);
+        let frame = |app: &mut GpStudio, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1320., 760.),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.shell_ui(ui));
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let click = |app: &mut GpStudio, label: &str| {
+            for _ in 0..4 {
+                frame(app, vec![]);
+            }
+            let pos = frame(app, vec![])
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"));
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+        click(&mut app, "···");
+        let key = preferences::score_key(&app.current.as_ref().unwrap().info.path);
+        for (current, option, geoff) in [
+            ("Geoff's DI", "SONFORM Facet", false),
+            ("Facet", "Geoff's Guitar DI", true),
+        ] {
+            click(&mut app, current);
+            click(&mut app, option);
+            assert_eq!(app.shell.track_popup, Some(0));
+            assert_eq!(app.audio.uses_geoff(0), geoff);
+            assert_eq!(app.prefs.score_pedals[&key][&0].geoff, geoff);
+        }
+        click(&mut app, "···");
+        assert_eq!(app.shell.track_popup, None);
+    }
+
+    #[test]
+    fn dock_controls_target_their_own_track() {
+        let mut app = scheduling_fixture();
+        app.playing = false;
+        app.mix.push(app.mix[0].clone());
+        app.mix[1].visible = false;
+        app.mix[1].name = "Second".into();
+        app.audio.meter_lanes = vec![true, false];
+        app.prefs.app.facet_enabled = true;
+        let ctx = egui::Context::default();
+        ui_theme::setup_look(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100., 680.));
+        let frame = |app: &mut GpStudio, events| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.shell_ui(ui));
+            out.textures_delta.clear();
+            out.shapes
+        };
+        frame(&mut app, vec![]);
+        // Allow the bottom panel and its nested scroll area to settle.
+        for _ in 0..5 { frame(&mut app, vec![]); }
+        let shapes = frame(&mut app, vec![]);
+        let centers = |label: &str| {
+            shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size()*0.5),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        assert!(centers("FX").is_empty());
+        assert!(centers("声像").is_empty());
+        assert_eq!(centers("···").len(), 2);
+        let peaks = centers("dBFS");
+        assert_eq!(peaks.len(), 3);
+        assert!(peaks.iter().all(|p| screen.contains(*p)));
+        for label in ["M", "S", "谱"] {
+            let buttons = centers(label);
+            assert_eq!(buttons.len(), 2);
+            assert!((buttons[0].x-buttons[1].x).abs() < 1.);
+            let pos = buttons[1];
+            frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true,false] {
+                frame(&mut app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }]);
+            }
+        }
+        assert!(app.mix[1].mute && app.mix[1].solo && app.mix[1].visible);
+        assert!(!app.mix[0].mute && !app.mix[0].solo && app.mix[0].visible);
+        assert_eq!(app.track, 0);
+
+        // Details belong to the requested track without changing the selected score.
+        let pos = centers("···")[0];
+        for pressed in [true,false] {
+            frame(&mut app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            }]);
+        }
+        for _ in 0..3 { frame(&mut app, vec![]); }
+        let expanded = frame(&mut app, vec![]);
+        for label in ["音源","声像","打开效果器"] {
+            assert!(expanded.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text() == label && screen.contains(t.pos))), "missing {label}");
+        }
+    }
+
+    #[test]
+    fn settings_fit_minimum_window_with_many_tracks() {
+        use ui_shell::WorkspaceTab::*;
+        let mut app = scheduling_fixture();
+        app.playing = false;
+        app.mix[0].name = "Overdriven Guitar · Lead".repeat(6);
+        app.mix.resize(12, app.mix[0].clone());
+        app.audio.meter_lanes = vec![true; 12];
+        app.mix[1].drum = true;
+        app.audio.meter_lanes[1] = false;
+        app.audio.meter_lanes[2] = false;
+        app.prefs.app.facet_enabled = true;
+        app.settings_open = true;
+        app.strum = true;
+        let ctx = egui::Context::default();
+        ui_theme::setup_look(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100., 680.));
+        for tab in [Mixer, Practice, Tone, Score, Library, Input] {
+            app.shell.tab = tab;
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                ctx.run_ui(input, |ui| app.shell_ui(ui)).textures_delta.clear();
+            }
+            let rect = ctx.memory(|m| m.area_rect(egui::Id::unique("settings-page"))).unwrap();
+            assert!(screen.contains_rect(rect), "{tab:?} exceeds window {rect:?}");
         }
     }
 
