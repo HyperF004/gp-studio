@@ -2,7 +2,7 @@
 
 **把乐谱读清，把音乐听见。**
 
-GP Studio 是一个在 Windows 上本地运行的 Guitar Pro 乐谱阅读与多轨练习播放器。它用 Rust 写成，界面和谱面都由原生代码绘制：打开 `.gp`、`.gpx` 或 `.gpif`，就可以看谱、听整支乐队演奏，或者把速度慢下来，跟着某一条音轨练。
+GP Studio 是一个在 Windows 和 macOS 上本地运行的 Guitar Pro 乐谱阅读与多轨练习播放器。它用 Rust 写成，界面和谱面都由原生代码绘制：打开 `.gp`、`.gpx` 或 `.gpif`，就可以看谱、听整支乐队演奏，或者把速度慢下来，跟着某一条音轨练。
 
 没有浏览器套壳，没有本地服务器，也不需要联网下载音色。安装包自带完整的 GeneralUser GS SoundFont，双击就能用。
 
@@ -16,8 +16,9 @@ GP Studio 是一个在 Windows 上本地运行的 Guitar Pro 乐谱阅读与多�
 
 - **安装版** `GPStudio-0.2.1-win64-setup.exe`：推荐。按当前用户安装，可以创建快捷方式，也可以关联 Guitar Pro 谱面文件。
 - **便携版** `GPStudio-0.2.1-win64-portable.zip`：解压后运行 `GPStudio.exe`。最近打开的谱子和混音设置仍保存在本机用户目录。
+- **macOS 通用版** `GPStudio-0.2.1-macOS-universal.zip` 支持 macOS 12 及以上的 Intel 和 Apple Silicon 设备。使用临时签名，未经 Apple 公证，不支持 Windows DLL 效果器。[对应源码](https://github.com/HyperF004/gp-studio/tree/3beb8248309e6c4389817cddb18bc5f57a2c1e48)
 
-需要 Windows 10 / 11 x64。安装包没有购买商业代码签名证书，首次运行时 Windows 可能提示“未知发布者”；文件校验值见对应的 Release 说明。
+Windows 版需要 Windows 10 / 11 x64。安装包没有购买商业代码签名证书，首次运行时 Windows 可能提示“未知发布者”；文件校验值见对应的 Release 说明。
 
 ## 你能用它做什么
 
