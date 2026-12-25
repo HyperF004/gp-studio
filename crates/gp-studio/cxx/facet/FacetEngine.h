@@ -99,6 +99,7 @@ private:
         int remaining = 0, age = 0, segment = 0, boundary = 0;
         const short (*contour)[12] = nullptr;
         const short (*recordedContour)[12] = nullptr;
+        double phraseAmplitude = 0.; // Unscaled pluck reference, shared by connected notes.
         double sustainModelMix = 0.;
         std::array<double, 12> contourGain{}, contourStep{};
         int contourFrame = 0, contourBoundary = 0;
@@ -552,7 +553,7 @@ private:
         // Finger contact damps the higher partials relative to a picked note.
         // Normalize the spectral change so velocity still controls excitation energy.
         // A light lift rounds the attack more than a deliberate lateral pull.
-        const double fingerDamping = hammer ? .44 : .60 * std::max(0.0, 1.0 - velocity / .75);
+        const double fingerDamping = hammer ? .36 : .48 * std::max(0.0, 1.0 - velocity / .75);
         // A gentle lift transfers ringing motion. A firmer sideways pull adds
         // a short, bright front to the note, strongest above the third partial.
         const double strength = std::clamp((velocity - .37) / .54, 0.0, 1.0);
@@ -596,12 +597,21 @@ private:
             // Finger release can give the upper partials a brief accent before
             // the softer sustained spectrum emerges. Scale it with the release.
             const double high = std::clamp((mode.frequency - 1200) / 2400, 0.0, 1.0);
-            mode.attackDelta = hammer ? .07 + .04 * high
-                                      : .08 + releaseAccent * (2.35 + 13.0 * upperMix);
+            // Bring out fingertip contact for the first 20-30 ms. Roll off
+            // above 4 kHz so the extra attack does not turn into pick hiss.
+            const double presence = std::clamp((mode.frequency - 950.) / 850., 0., 1.)
+                                  * std::clamp((6500. - mode.frequency) / 2500., 0., 1.);
+            mode.attackDelta = hammer ? .07 + .04 * high + .62 * presence
+                                      : .08 + .68 * presence + releaseAccent * (2.35 + 13.0 * upperMix);
         }
         if (energyAfter > 0)
         {
-            const double gain = std::sqrt(energyBefore / energyAfter);
+            // Inherited motion can cancel or reinforce the finger impulse.
+            // Keep the resulting spectrum, but anchor most of the level to
+            // the starting fret and current velocity, independent of the previous note's phase.
+            const double target = velocity * (tapping ? .78 : 1.06) * v.phraseAmplitude;
+            const double level = .82 * target + .18 * std::sqrt(energyBefore);
+            const double gain = std::min(9., level / std::sqrt(energyAfter));
             for (auto& mode : v.modes) mode.wave *= gain;
         }
         v.note = note;
@@ -1392,6 +1402,8 @@ private:
             const double baseAmplitude = modelBlend(fit.amplitude, sustainAmplitude[string][sustainFret][h], mix);
             if (tapping)
             {
+                const double ref = legacySustain ? fit.amplitude : sustainAmplitude[string][sustainFret][h];
+                referencePower += ref * ref;
                 mode.wave = fit.amplitude * velocity * tapProfile(h, velocity);
                 mode.attackDelta = 0;
                 continue;
@@ -1438,6 +1450,7 @@ private:
             }
             mode.attackDelta = attackDelta;
         }
+        v.phraseAmplitude = std::sqrt(referencePower);
         // MIDI velocity sets excitation energy independently of its spectral shape,
         // while keeping part of the natural acoustic absorption under heavy palm muting.
         if (!tapping && shapedPower > 0.0)

@@ -98,6 +98,19 @@ struct Sample {
 
 static BANK: OnceLock<Vec<Sample>> = OnceLock::new();
 
+// Restore the finger transient before matching sample levels. The two
+// low-pass filters (5 kHz and 1.25 kHz at 48 kHz) isolate the upper mids.
+// Fade the lift out completely over 75 ms, leaving the sustain untouched.
+fn finger_attack(pcm: &mut [f32]) {
+    let (mut fast, mut slow) = (0., 0.);
+    for (i, sample) in pcm.iter_mut().take(3600).enumerate() {
+        fast += 0.4803 * (*sample - fast);
+        slow += 0.1509 * (*sample - slow);
+        let fade = 1. - i as f32 / 3600.;
+        *sample += 0.65 * fade * fade * (fast - slow);
+    }
+}
+
 pub fn prepare() {
     BANK.get_or_init(|| {
         let files: &[(u8,u8,u8,f32,f32,&[u8])] = include!(concat!(env!("OUT_DIR"),"/geoff.rs"));
@@ -106,8 +119,20 @@ pub fn prepare() {
             let info = flac.streaminfo();
             assert_eq!((info.channels,info.sample_rate),(1,48000));
             let scale = 2f32.powi(1-info.bits_per_sample as i32);
-            let pcm = flac.samples().map(|s| s.expect("FLAC frame") as f32 * scale).collect();
-            Sample { string,kind,key,tune,gain:10f32.powf(db/20.),pcm }
+            let mut pcm: Vec<f32> = flac.samples().map(|s| s.expect("FLAC frame") as f32 * scale).collect();
+            let mut gain = 10f32.powf(db/20.);
+            if matches!(kind, 5 | 6) {
+                finger_attack(&mut pcm);
+                // Match the first 100 ms of the finger samples at load time.
+                // Keep part of each recording's level variation and cap the lift.
+                let onset = &pcm[..pcm.len().min(4800)];
+                let rms = gain * (onset.iter().map(|x| x*x).sum::<f32>() / onset.len().max(1) as f32).sqrt();
+                if rms > 0. {
+                    let correction_db = ((-8.5 - 20. * rms.log10()) * 0.78).clamp(-5., 5.);
+                    gain *= 10f32.powf(correction_db / 20.);
+                }
+            }
+            Sample { string,kind,key,tune,gain,pcm }
         }).collect()
     });
 }
@@ -193,11 +218,13 @@ impl Player {
                 let shift=key as f32-sample.key as f32+sample.tune/100.;
                 // Compress louder attacks gently so accents still differ above 95.
                 let amp = (velocity.min(95) as f32 / 95.) + velocity.saturating_sub(95) as f32 * 0.004;
+                // Lift the softer score HOPO velocity slightly, leaving taps alone.
+                let trim = if sample.kind >= 5 && !art.is_tapped() { 0.23 } else { 0.20 };
                 self.voices[i]=Some(Voice {
                     sample,pos:0.,step:48000./rate as f64*2f64.powf(shift as f64/12.),
                     glide_from:0., glide_left:0., glide_speed:0.,
                     attack:if kind >= 5 {0.} else {1.}, attack_step:1./(rate*0.002),
-                    gain:sample.gain*0.20*(0.0397+0.9603*amp),channel:channel as usize,
+                    gain:sample.gain * trim *(0.0397+0.9603*amp),channel:channel as usize,
                     key,id,fade:1.,decay:0.,dead
                 });
             }
@@ -244,6 +271,20 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finger_attack_favors_presence_and_leaves_the_tail_intact() {
+        let boost = |hz: f32| {
+            let mut pcm: Vec<_> = (0..4800).map(|i| (std::f32::consts::TAU * hz * i as f32 / 48000.).sin()).collect();
+            let original = pcm.clone();
+            finger_attack(&mut pcm);
+            assert_eq!(&pcm[3600..], &original[3600..]);
+            let energy = |v: &[f32]| v[..1200].iter().map(|x| x*x).sum::<f32>();
+            10. * (energy(&pcm) / energy(&original)).log10()
+        };
+        assert!(boost(200.).abs() < 0.3);
+        assert!((1.0..3.0).contains(&boost(2500.)));
+    }
+
     #[test]
     fn slide_keeps_phase_and_does_not_reuse_a_released_string() {
         prepare();

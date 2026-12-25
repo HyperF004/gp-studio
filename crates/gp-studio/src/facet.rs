@@ -808,6 +808,51 @@ mod tests {
 
     #[cfg(facet_linked)]
     #[test]
+    fn connected_finger_levels_stay_near_the_pick_without_flattening_dynamics() {
+        use crate::geoff::{self, Articulation};
+        geoff::prepare();
+        let ctx = ProcessContext { sample_rate: 48_000, transport_secs: 0., playing: true };
+        for sampled in [false, true] {
+            for (string, open) in [40, 45, 50, 55, 59, 64].into_iter().enumerate() {
+                let mut facet = FacetSource::new(48_000).unwrap();
+                let mut di = geoff::Player::default();
+                let mut prev = None;
+                let mut levels = Vec::new();
+                for i in 0..26 {
+                    let tap = i % 4 == 3;
+                    let key = open + [5, 7, 5, 12][i % 4];
+                    let art = Articulation::new(string as i32, false, i > 0, false).with_contact(tap, 0.);
+                    let note_id = Some(art.tag(i as u64 + 1));
+                    let velocity = if i == 0 { 100 } else if tap { 90 } else if i == 25 { 34 } else { 68 };
+                    let mut events = Vec::new();
+                    if let Some((key, id)) = prev {
+                        events.push(MidiEvent::new(0, MidiMessage::NoteOff { channel: 0, key, velocity: 0, note_id: id }));
+                    }
+                    events.push(MidiEvent::new(0, MidiMessage::NoteOn { channel: 0, key, velocity, note_id }));
+                    prev = Some((key, note_id));
+                    let mut left = vec![0.; 4096];
+                    let mut right = vec![0.; 4096];
+                    if sampled {
+                        di.process(&events, &mut left, &mut right, 48000.);
+                    } else {
+                        facet.process(&events, &mut AudioBuffer { left: &mut left, right: &mut right }, &ctx).unwrap();
+                    }
+                    let db = 20. * rms_level(&left).log10();
+                    assert!(db.is_finite());
+                    levels.push(db);
+                }
+                let notes = &levels[1..25];
+                let low = notes.iter().copied().fold(f32::INFINITY, f32::min);
+                let high = notes.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                assert!(high - low < 6. && low > levels[0] - 10.,
+                    "sampled={sampled} string={string} levels={levels:?}");
+                assert!(levels[25] < levels[21] - 2., "soft hammer lost its dynamic");
+            }
+        }
+    }
+
+    #[cfg(facet_linked)]
+    #[test]
     fn fret_change_survives_block_boundary_but_not_a_rest() {
         use crate::geoff::Articulation;
         let render = |join: bool, gap: usize, slide_ms: f32| {
