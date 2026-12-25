@@ -1,8 +1,19 @@
-/target
-/dist
-*.log
+# Rust builds, release packages and installed plugins
+/target/
+/dist/
+/plugins/
 *.pdb
+*.log
+
+# Local UI captures and recording analysis
 ui-shot.png
+/recording-[0-9]*.jpg
+/recording-frames.jpg
+/recording-*-rms.txt
+/recording-spectrum.png
+/recording-*-spectrum.png
+
+# OS metadata
 .DS_Store
 Thumbs.db
-/plugins/
+Desktop.ini
