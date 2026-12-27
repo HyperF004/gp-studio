@@ -1259,6 +1259,16 @@ impl GpStudio {
     }
 
     fn tone_settings(&mut self, ui: &mut egui::Ui) {
+            ui.horizontal(|ui| {
+                ui.label(bold("实时音频性能", 14.0, TEXT));
+                if ui.small_button("清零").clicked() {
+                    self.audio.reset_performance();
+                }
+            });
+            ui.label(RichText::new(self.audio.performance_report()).size(12.).color(MUTED))
+                .on_hover_text("渲染耗时与当前缓冲区时限，不含设备延迟。音轨锁冲突时，事件推迟到下一次可用的渲染块。");
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            ui.separator();
             ui.label(bold("拟真音源", 14.0, TEXT));
             ui.add_space(2.0);
             ui.label(RichText::new("SONFORM Facet · Geoff's Guitar DI · WT-Duskboard").size(11.5).color(MUTED));

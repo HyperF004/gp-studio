@@ -6,6 +6,8 @@
 //! old single-voice additive synth and gives every GP track its own program,
 //! volume and pan.
 
+mod realtime;
+use realtime::Realtime;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -72,7 +74,7 @@ pub struct AudioEngine {
     _stream: Mutex<Option<Stream>>,
     /// DSP state shared with the output callback (monitor mix, limiter, meters).
     linein: Arc<Mutex<LineInShared>>,
-    auto_mix_flag: Arc<AtomicBool>,
+    rt: Arc<Realtime>,
     pub(crate) meters: Arc<[StereoPeak]>,
     /// Owns the optional cpal input stream. Never locked by audio callbacks.
     linein_input: Mutex<LineInInput>,
@@ -131,12 +133,12 @@ impl AudioEngine {
     pub fn new() -> Self {
         match start_output() {
             Ok((stream, state, linein, clock, facet_params, lanes, pedal_packs, pedal_rate)) => {
-                let auto_mix_flag = state.lock().map(|s| Arc::clone(&s.auto_mix_flag)).unwrap_or_else(|_| Arc::new(AtomicBool::new(false)));
+                let rt = state.lock().unwrap_or_else(|p| p.into_inner()).rt.clone();
                 Self {
                 state,
                 _stream: Mutex::new(Some(stream)),
                 linein,
-                auto_mix_flag,
+                rt,
                 meters: Arc::default(),
                 meter_lanes: Vec::new(),
                 sampled_lanes: Vec::new(),
@@ -170,12 +172,12 @@ impl AudioEngine {
                         Arc::new(Mutex::new(Vec::new())),
                     ),
                 };
-                let auto_mix_flag = state.lock().map(|s| Arc::clone(&s.auto_mix_flag)).unwrap_or_else(|_| Arc::new(AtomicBool::new(false)));
+                let rt = state.lock().unwrap_or_else(|p| p.into_inner()).rt.clone();
                 Self {
                     state,
                     _stream: Mutex::new(None),
                     linein,
-                    auto_mix_flag,
+                    rt,
                     meters: Arc::default(),
                     meter_lanes: Vec::new(),
                 sampled_lanes: Vec::new(),
@@ -217,26 +219,20 @@ impl AudioEngine {
     }
 
     pub fn set_master_volume(&self, volume: f32) {
-        self.with_state(|s| {
-            let volume = volume.clamp(0.0, 1.0);
-            s.master_volume = volume;
-        });
+        self.rt.volume.store(volume.clamp(0., 1.).to_bits(), Ordering::Relaxed);
     }
 
     /// Enable the real-time adaptive mix-bus processor.
     pub fn set_auto_mix(&self, enabled: bool) {
-        self.auto_mix_flag.store(enabled, Ordering::Relaxed);
-        self.with_state(|s| {
-            s.auto_mix.enabled = enabled;
-        });
+        self.rt.auto_mix.store(enabled, Ordering::Relaxed);
     }
 
     pub fn set_auto_mix_amount(&self, amount: f32) {
-        self.with_state(|s| s.auto_mix.amount = amount.clamp(0.0, 1.0));
+        self.rt.amount.store(amount.clamp(0., 1.).to_bits(), Ordering::Relaxed);
     }
 
     pub fn auto_mix_enabled(&self) -> bool {
-        self.auto_mix_flag.load(Ordering::Relaxed)
+        self.rt.auto_mix.load(Ordering::Relaxed)
     }
 
     /// Toggle the Facet physical-modeling engine. Off routes electric-guitar
@@ -382,7 +378,7 @@ impl AudioEngine {
     /// control indices). Audible on the next audio block that takes the lock.
     pub fn pedal_set_control(&self, lane: usize, unit: usize, control: usize, value: f32) {
         if let Some(arc) = self.lane_arc(lane) {
-            if let Ok(mut engine) = arc.try_lock() {
+            if let Ok(mut engine) = arc.lock() {
                 if let Some(u) = engine.pedals_mut().unit_mut(unit) {
                     u.set_control_at(control, value);
                 }
@@ -392,7 +388,7 @@ impl AudioEngine {
 
     pub fn pedal_set_enabled(&self, lane: usize, unit: usize, on: bool) {
         if let Some(arc) = self.lane_arc(lane) {
-            if let Ok(mut engine) = arc.try_lock() {
+            if let Ok(mut engine) = arc.lock() {
                 if let Some(u) = engine.pedals_mut().unit_mut(unit) {
                     u.set_enabled(on);
                 }
@@ -451,7 +447,7 @@ impl AudioEngine {
 
     pub fn pedal_remove(&self, lane: usize, index: usize) {
         if let Some(arc) = self.lane_arc(lane) {
-            if let Ok(mut engine) = arc.try_lock() {
+            if let Ok(mut engine) = arc.lock() {
                 engine.pedals_mut().remove_unit(index);
             }
         }
@@ -693,12 +689,9 @@ impl AudioEngine {
         #[cfg(windows)]
         let renderer: crate::asio_input::AsioRenderer = {
             let state = Arc::clone(&self.state);
-            Arc::new(move |out: &mut [f32]| {
-                match state.try_lock() {
-                    Ok(mut audio) => audio.fill(out, 2),
-                    Err(_) => out.fill(0.0),
-                }
-            })
+            let rt = self.rt.clone();
+            let rate = self.clock_rate;
+            Arc::new(move |out: &mut [f32]| realtime::render(&state, &rt, out, 2, rate))
         };
         #[cfg(windows)]
         let result = input.start(&self.linein, selector.clone(), Some(Arc::clone(&renderer)));
@@ -986,23 +979,13 @@ where
     T: SizedSample + FromSample<f32> + 'static,
 {
     let channels = config.channels.max(1) as usize;
+    let rate = config.sample_rate;
+    let rt = state.lock().map_err(|_| "音频状态锁不可用")?.rt.clone();
     let stream = device
         .build_output_stream(
             config.clone(),
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                // Never block the real-time output callback on the UI-side
-                // state lock. Waiting here can deadlock when the UI holds
-                // AudioState while waiting for a Facet lane that this callback
-                // also drives. If the UI is mid-update, emit one silent block
-                // and retry on the next device deadline.
-                match state.try_lock() {
-                    Ok(mut s) => s.fill(data, channels),
-                    Err(_) => {
-                        for sample in data.iter_mut() {
-                            *sample = T::from_sample(0.0f32);
-                        }
-                    }
-                }
+                realtime::render(&state, &rt, data, channels, rate);
             },
             |err| eprintln!("audio stream error: {err}"),
             None,
@@ -1033,7 +1016,42 @@ struct LaneWorkerShared {
     pending: AtomicBool,
 }
 
+// Keep missed events ahead of the next block, including note-offs. Limit
+// retained work during prolonged editor contention. Reset on overflow so
+// discarding a release can never leave the lane holding a voice indefinitely.
+struct LaneBatch {
+    events: Vec<MidiEvent>,
+    reset: bool,
+}
+
+impl Default for LaneBatch {
+    fn default() -> Self {
+        Self { events: Vec::with_capacity(256), reset: false }
+    }
+}
+
+impl LaneBatch {
+    fn clear(&mut self) {
+        self.events.clear();
+        self.reset = false;
+    }
+
+    fn defer(&mut self, stats: &realtime::Stats) {
+        stats.lane_misses.fetch_add(1, Ordering::Relaxed);
+        if self.events.len() > 4096 {
+            self.events.clear();
+            self.reset = true;
+            stats.overflows.fetch_add(1, Ordering::Relaxed);
+        }
+        for event in &mut self.events {
+            event.sample_offset = 0;
+        }
+    }
+}
+
 struct LaneWorkerState {
+    consumed: bool,
+    reset: bool,
     lane: Arc<Mutex<crate::facet::LaneEngine>>,
     seq: u64,
     done: bool,
@@ -1071,6 +1089,8 @@ fn lane_worker_main(shared: Arc<LaneWorkerShared>) {
             let LaneWorkerState { lane, events, out_l, out_r, line, line_active, params, gain, context, .. } = state;
             let locked = lane.try_lock();
             if let Ok(mut engine) = locked {
+                if state.reset { engine.reset(); }
+                state.consumed = true;
                 let live = line_active.then(|| &line[..line.len().min(frames)]);
                 let _ = engine.render_with_line(
                     events,
@@ -1096,6 +1116,8 @@ impl LaneWorker {
                 lane,
                 seq: 0,
                 done: true,
+                consumed: false,
+                reset: false,
                 shutdown: false,
                 events: Vec::with_capacity(1024),
                 out_l: Vec::new(),
@@ -1132,7 +1154,7 @@ impl LaneWorker {
     #[allow(clippy::too_many_arguments)]
     fn submit(
         &self,
-        events: &[MidiEvent],
+        batch: Option<&LaneBatch>,
         frames: usize,
         line_in: Option<&[f32]>,
         params: &crate::facet::FacetParams,
@@ -1142,7 +1164,11 @@ impl LaneWorker {
         let sh = &self.shared;
         let mut st = sh.state.lock().unwrap_or_else(|p| p.into_inner());
         st.events.clear();
-        st.events.extend_from_slice(events);
+        st.consumed = false;
+        st.reset = batch.is_some_and(|b| b.reset);
+        if let Some(b) = batch {
+            st.events.extend_from_slice(&b.events);
+        }
         st.frames = frames;
         st.line.clear();
         if let Some(line) = line_in {
@@ -1159,13 +1185,14 @@ impl LaneWorker {
     }
 
     /// Wait for the submitted block and add its stem into the mix buffers.
-    fn mix_into(&self, out_l: &mut [f32], out_r: &mut [f32], meter: Option<&StereoPeak>) {
+    fn mix_into(&self, out_l: &mut [f32], out_r: &mut [f32], meter: Option<&StereoPeak>) -> bool {
         let sh = &self.shared;
         let mut st = sh.state.lock().unwrap_or_else(|p| p.into_inner());
         while !st.done {
             st = sh.cv.wait(st).unwrap_or_else(|p| p.into_inner());
         }
         sh.pending.store(false, Ordering::Relaxed);
+        if !st.consumed { return false; }
         let n = st.frames.min(out_l.len()).min(out_r.len()).min(st.out_l.len()).min(st.out_r.len());
         if let Some(meter) = meter {
             meter.publish(&st.out_l[..n], &st.out_r[..n]);
@@ -1174,6 +1201,7 @@ impl LaneWorker {
             out_l[i] += st.out_l[i];
             out_r[i] += st.out_r[i];
         }
+        true
     }
 }
 
@@ -1220,13 +1248,12 @@ struct AudioState {
     out_left: Vec<f32>,
     limiter: MasterLimiter,
     auto_mix: AutoMix,
-    auto_mix_flag: Arc<AtomicBool>,
+    rt: Arc<Realtime>,
     pub(crate) meters: Arc<[StereoPeak]>,
     out_right: Vec<f32>,
     /// LINE-IN DSP state. Lock order: AudioState (caller) then linein.
     linein: Arc<Mutex<LineInShared>>,
     clicks: ClickBus,
-    master_volume: f32,
     /// Total frames rendered by the output callback since the engine started.
     rendered_frames: u64,
     /// `rendered_frames` at the last transport reset: timeline t = 0.
@@ -1242,6 +1269,7 @@ struct AudioState {
     /// Live Facet parameters (enable/gain/release), shared with the audio
     /// callback through this Arc so UI setters never take the AudioState lock.
     facet_params: Arc<Mutex<crate::facet::FacetParams>>,
+    cached_params: crate::facet::FacetParams,
     /// Per-track Facet lanes (one engine + pedal chain per electric-guitar
     /// track, indexed by track position — the same index the scheduler
     /// stamps as `lane`). Grown on demand when a score opens; a missing or
@@ -1249,15 +1277,14 @@ struct AudioState {
     /// The outer Vec is behind an Arc so the AudioEngine's pedal API can
     /// reach lanes without the AudioState lock.
     lanes: Arc<Mutex<Vec<Option<Arc<Mutex<crate::facet::LaneEngine>>>>>>,
-    /// Facet lane handles cached for the callback (refreshed at block start
-    /// whenever the shared `lanes` table changes), indexed by track.
     live_worker: Option<LaneWorker>,
+    /// Routing snapshot, rebuilt by ensure_lanes off the audio thread.
     lane_cache: Vec<Option<Arc<Mutex<crate::facet::LaneEngine>>>>,
     /// Per-lane render threads, parallel with `lanes` (same track index).
     /// Created off the audio thread in `ensure_lanes`.
     lane_workers: Vec<Option<LaneWorker>>,
     /// Per-lane event buckets for the current chunk (no per-block alloc).
-    lane_event_buckets: Vec<Vec<MidiEvent>>,
+    lane_event_buckets: Vec<LaneBatch>,
     /// All discoverable packs from the last directory scan (editor library).
     pedal_packs: Arc<Mutex<Vec<crate::pedalhost::PackDef>>>,
     /// Output sample rate the pedal instances were created for (needed when
@@ -1344,12 +1371,11 @@ impl AudioState {
             out_left: Vec::new(),
             limiter: MasterLimiter::new(48_000),
             auto_mix: AutoMix::new(48_000),
-            auto_mix_flag: Arc::new(AtomicBool::new(false)),
+            rt: Arc::default(),
             meters: Arc::default(),
             out_right: Vec::new(),
             linein: Arc::new(Mutex::new(LineInShared::new(48_000))),
             clicks: ClickBus::default(),
-            master_volume: 1.0,
             rendered_frames: 0,
             epoch_frame: 0,
             clock_rendered: Arc::new(AtomicU64::new(0)),
@@ -1357,6 +1383,7 @@ impl AudioState {
             anon_notes: HashMap::new(),
             next_anon_id: ANON_ID_BASE,
             facet_params: Arc::new(Mutex::new(crate::facet::FacetParams::default())),
+            cached_params: crate::facet::FacetParams::default(),
             lanes: Arc::new(Mutex::new(Vec::new())),
             live_worker: None,
             lane_cache: Vec::new(),
@@ -1496,6 +1523,9 @@ impl AudioState {
             }
             lanes[idx] = Some(arc);
         }
+        // Publish routing together with its workers, before the next callback.
+        self.lane_cache.clone_from(&lanes);
+        self.lane_event_buckets.resize_with(lanes.len(), LaneBatch::default);
     }
 
     fn lane(&self, index: usize) -> Option<Arc<Mutex<crate::facet::LaneEngine>>> {
@@ -1509,10 +1539,12 @@ impl AudioState {
         self.lanes.lock().map(|v| v.len()).unwrap_or(0)
     }
 
-    /// Current Facet params snapshot for the callback (lock-free fallback to
-    /// defaults when poisoned — only the UI thread writes, rarely).
-    fn facet_params_now(&self) -> crate::facet::FacetParams {
-        self.facet_params.lock().map(|p| *p).unwrap_or_default()
+    /// Use the last complete parameter set while the editor is updating it.
+    fn facet_params_now(&mut self) -> crate::facet::FacetParams {
+        if let Ok(params) = self.facet_params.try_lock() {
+            self.cached_params = *params;
+        }
+        self.cached_params
     }
 
     #[allow(dead_code)] // counterpart of `AudioEngine::midi`; exercised by tests
@@ -1636,6 +1668,7 @@ impl AudioState {
 
     fn clear(&mut self) {
         self.queue.clear();
+        for batch in &mut self.lane_event_buckets { batch.clear(); }
         self.clicks.transport = None;
         self.clicks.enabled_at = 0;
         self.limiter.reset();
@@ -1708,22 +1741,6 @@ impl AudioState {
         self.out_right.resize(total_frames, 0.0);
         let block_start = self.rendered_frames;
         if self.source.is_some() {
-            // Refresh the callback's cached lane handles. The shared table is
-            // only mutated off the audio thread; `try_lock` never waits — a
-            // contended refresh simply retries on the next block.
-            if let Ok(lanes) = self.lanes.try_lock() {
-                let changed = lanes.len() != self.lane_cache.len()
-                    || lanes.iter().zip(self.lane_cache.iter()).any(|(a, b)| match (a, b) {
-                        (Some(x), Some(y)) => !Arc::ptr_eq(x, y),
-                        (None, None) => false,
-                        _ => true,
-                    });
-                if changed {
-                    self.lane_cache.clear();
-                    self.lane_cache.extend(lanes.iter().cloned());
-                    self.lane_event_buckets.resize_with(self.lane_cache.len(), Vec::new);
-                }
-            }
             // Drain the monitor ring once per output block. When a loaded
             // effects lane is chosen, this raw feed is handed to that lane's
             // worker and enters before pedals/cabinet. If the target vanished
@@ -1745,8 +1762,8 @@ impl AudioState {
             // slot sends its events to the SoundFont.
             let params = self.facet_params_now();
             let facets_on = params.enabled;
-            for bucket in &mut self.lane_event_buckets {
-                bucket.clear();
+            if !facets_on {
+                for batch in &mut self.lane_event_buckets { batch.clear(); }
             }
             // Stem meters and adaptive detectors see the pre-master bus.
             let gain = 1.0;
@@ -1774,7 +1791,7 @@ impl AudioState {
                             let offset = at_frame
                                 .saturating_sub(block_start)
                                 .min(total_frames.saturating_sub(1) as u64) as u32;
-                            self.lane_event_buckets[lane as usize].push(MidiEvent::new(offset, message));
+                            self.lane_event_buckets[lane as usize].events.push(MidiEvent::new(offset, message));
                         } else {
                             events.push(MidiEvent::new(0, message));
                         }
@@ -1838,12 +1855,9 @@ impl AudioState {
                         / self.sample_rate.max(1) as f64,
                     playing: true,
                 };
-                if self.lane_workers.len() < self.lane_cache.len() {
-                    self.lane_workers.resize_with(self.lane_cache.len(), || None);
-                }
                 if let Some(worker) = live {
                     let input = (line_route == Some(LIVE_BOARD)).then_some(&self.linein_feed[..total_frames]);
-                    worker.submit(&[], total_frames, input, &params, gain, &lane_ctx);
+                    worker.submit(None, total_frames, input, &params, gain, &lane_ctx);
                 }
                 // Submit every lane that can produce output this block:
                 // suspended idle lanes with no events are skipped outright
@@ -1853,28 +1867,37 @@ impl AudioState {
                 for li in 0..self.lane_cache.len() {
                     let Some(worker) = self.lane_workers.get(li).and_then(|w| w.as_ref()) else { continue };
                     let is_line_target = line_route == Some(li);
-                    if !is_line_target && worker.is_idle() && self.lane_event_buckets[li].is_empty() {
+                    let batch = &self.lane_event_buckets[li];
+                    if !is_line_target && worker.is_idle() && batch.events.is_empty() && !batch.reset {
                         continue;
                     }
                     let live = is_line_target.then(|| &self.linein_feed[..total_frames]);
-                    worker.submit(&self.lane_event_buckets[li], total_frames, live, &params, gain, &lane_ctx);
+                    worker.submit(Some(batch), total_frames, live, &params, gain, &lane_ctx);
                 }
                 if let Some(worker) = live {
-                    worker.mix_into(&mut self.out_left, &mut self.out_right, None);
+                    if !worker.mix_into(&mut self.out_left, &mut self.out_right, None) {
+                        self.rt.stats.lane_misses.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 // Wait for the workers in lane order and sum their stems.
                 for li in 0..self.lane_cache.len() {
+                    let batch = &mut self.lane_event_buckets[li];
                     let worker = self.lane_workers.get(li).and_then(|w| w.as_ref());
                     if let Some(worker) = worker {
                         if worker.is_pending() {
                             let out_l = &mut self.out_left[..total_frames];
                             let out_r = &mut self.out_right[..total_frames];
-                            worker.mix_into(out_l, out_r, self.meters.get(li));
+                            if worker.mix_into(out_l, out_r, self.meters.get(li)) {
+                                batch.clear();
+                            } else {
+                                batch.defer(&self.rt.stats);
+                            }
                         }
                     } else if let Some(arc) = self.lane_cache[li].clone() {
                         // Fallback if the worker thread could not be spawned.
                         let locked = arc.try_lock();
                         if let Ok(mut lane) = locked {
+                            if batch.reset { lane.reset(); }
                             // Reuse the SoundFont scratch space after its mix is complete.
                             self.scratch_left.resize(total_frames, 0.);
                             self.scratch_right.resize(total_frames, 0.);
@@ -1883,7 +1906,7 @@ impl AudioState {
                             r.fill(0.);
                             let live = (line_route == Some(li)).then(|| &self.linein_feed[..total_frames]);
                             let _ = lane.render_with_line(
-                                &self.lane_event_buckets[li], l, r, live, &params, gain, &lane_ctx,
+                                &batch.events, l, r, live, &params, gain, &lane_ctx,
                             );
                             if let Some(meter) = self.meters.get(li) {
                                 meter.publish(l, r);
@@ -1892,14 +1915,17 @@ impl AudioState {
                                 self.out_left[frame] += l[frame];
                                 self.out_right[frame] += r[frame];
                             }
+                            batch.clear();
+                        } else {
+                            batch.defer(&self.rt.stats);
                         }
                     }
                 }
-                for bucket in &mut self.lane_event_buckets {
-                    bucket.clear();
-                }
             }
         }
+        let master_volume = f32::from_bits(self.rt.volume.load(Ordering::Relaxed));
+        self.auto_mix.enabled = self.rt.auto_mix.load(Ordering::Relaxed);
+        self.auto_mix.amount = f32::from_bits(self.rt.amount.load(Ordering::Relaxed));
         self.auto_mix.process(&mut self.out_left, &mut self.out_right);
         // Keep clicks out of the music detector and the SoundFont meter.
         if self.source.is_some() {
@@ -1907,7 +1933,7 @@ impl AudioState {
                 &mut self.out_left, &mut self.out_right);
         }
         for (l, r) in self.out_left.iter_mut().zip(&mut self.out_right) {
-            (*l, *r) = self.limiter.process(*l * self.master_volume, *r * self.master_volume);
+            (*l, *r) = self.limiter.process(*l * master_volume, *r * master_volume);
         }
         // LINE-IN finalize: no-op on the audio buffers unless monitor_enabled;
         // otherwise adds the monitored signal, applies the optional block
@@ -2044,7 +2070,7 @@ mod tests {
     #[test]
     fn metronome_survives_empty_midi_queue_and_tracks_audio_clock() {
         let mut s = AudioState::new(48_000).unwrap();
-        s.auto_mix.enabled = true;
+        s.rt.auto_mix.store(true, Ordering::Relaxed);
         s.clicks.grid = vec![(0., 0), (1., 1), (1.5, 2), (2., 0)];
         s.clicks.transport = Some((1., 2., 2.));
         s.clicks.enabled = true;
@@ -2592,7 +2618,7 @@ mod tests {
     #[test]
     fn gm_muted_guitar_channel_makes_a_short_dead_note_audible() {
         let mut state = AudioState::new(48_000).expect("SoundFont source");
-        state.master_volume = 1.0;
+        state.rt.volume.store(1.0f32.to_bits(), Ordering::Relaxed);
         state.schedule_batch(&[
             evt(15, 0xC0, 28, 0, 0.0, 0), // GM Muted Guitar
             evt(15, 0xB0, 7, 127, 0.0, 0),
@@ -2703,6 +2729,88 @@ mod lane_block_tests {
         MidiBatchEvent { channel: 0, command: cmd, data1: key, data2: vel, at_secs: at, note_id: id, lane }
     }
 
+    #[test]
+    #[cfg(facet_linked)]
+    fn contended_lane_retries_in_order_and_discards_pre_seek_events() {
+        for threaded in [true, false] {
+            let mut s = AudioState::new(48_000).unwrap();
+            s.ensure_lanes(&[true], &|_| Some(vec![]));
+            assert!(s.lane_workers[0].is_some());
+            if !threaded { s.lane_workers[0] = None; }
+            let lane = s.lane(0).unwrap();
+            let mut pcm = [0f32; 960];
+            s.schedule_batch(&[
+                evt_lane(0, 0x90, 52, 110, 0.005, 1),
+                evt_lane(0, 0x80, 52, 0, 0.025, 1),
+                evt_lane(0, 0x90, 55, 110, 0.035, 2),
+                evt_lane(0, 0x80, 55, 0, 0.045, 2),
+            ]);
+            {
+                let _guard = lane.lock().unwrap();
+                s.fill(&mut pcm, 2);
+                assert_eq!(s.lane_event_buckets[0].events.len(), 1);
+                assert_eq!(s.lane_event_buckets[0].events[0].sample_offset, 0);
+            }
+            s.fill(&mut pcm, 2);
+            assert!(s.lane_event_buckets[0].events.is_empty());
+            assert!(pcm.iter().any(|v| v.abs() > 1e-5));
+            {
+                let _guard = lane.lock().unwrap();
+                s.fill(&mut pcm, 2);
+                s.fill(&mut pcm, 2);
+                let pending = &s.lane_event_buckets[0].events;
+                assert_eq!(pending.len(), 2);
+                assert!(matches!(pending[0].message, MidiMessage::NoteOff { .. }));
+                assert!(matches!(pending[1].message, MidiMessage::NoteOn { .. }));
+            }
+            s.fill(&mut pcm, 2);
+            assert!(s.lane_event_buckets[0].events.is_empty());
+            assert_eq!(s.rt.stats.lane_misses.load(Ordering::Relaxed), 3);
+            s.schedule_batch(&[evt_lane(0, 0x90, 59, 100, 0.055, 3)]);
+            {
+                let _guard = lane.lock().unwrap();
+                s.fill(&mut pcm, 2);
+                assert_eq!(s.lane_event_buckets[0].events.len(), 1);
+            }
+            s.clear();
+            assert!(s.lane_event_buckets[0].events.is_empty());
+            s.fill(&mut pcm, 2);
+            assert!(pcm.iter().all(|v| v.abs() < 1e-6));
+        }
+    }
+
+    #[test]
+    fn editor_contention_keeps_last_complete_params_until_next_block() {
+        let mut state = AudioState::new(48_000).unwrap();
+        let params = state.facet_params.clone();
+        params.lock().unwrap().gain_linear = 0.25;
+        let mut pcm = [0f32; 256];
+        state.fill(&mut pcm, 2);
+        let mut editor = params.lock().unwrap();
+        editor.gain_linear = 0.75;
+        let lanes = state.lanes.clone();
+        let _table = lanes.lock().unwrap();
+        state.fill(&mut pcm, 2);
+        assert_eq!(state.cached_params.gain_linear, 0.25);
+        drop(editor);
+        state.fill(&mut pcm, 2);
+        assert_eq!(state.cached_params.gain_linear, 0.75);
+        assert_eq!(state.rendered_frames, 384);
+    }
+
+    #[test]
+    fn excessive_backlog_requests_a_voice_reset() {
+        let stats = realtime::Stats::default();
+        let mut batch = LaneBatch::default();
+        let event = MidiEvent::new(5, MidiMessage::ControlChange { channel: 0, controller: 7, value: 100 });
+        batch.events.resize(4097, event);
+        batch.defer(&stats);
+        assert!(batch.reset && batch.events.is_empty());
+        assert_eq!(stats.overflows.load(Ordering::Relaxed), 1);
+        batch.clear();
+        assert!(!batch.reset);
+    }
+
     /// Regression: real audio callbacks are ~10 ms blocks. A held note must
     /// sound through every block between its note-on and note-off, not only
     /// the block the event landed in (old bug: one 10 ms burst per event =
@@ -2802,7 +2910,7 @@ mod lane_block_tests {
             let sr = 48_000u32;
             let mut state = AudioState::new(sr).expect("synth");
             state.clear();
-            state.master_volume = 0.5;
+            state.rt.volume.store(0.5f32.to_bits(), Ordering::Relaxed);
             state.ensure_lanes(&[true], &|_| Some(Vec::new()));
             let ev = |cmd: i32, d1: i32, d2: i32, at: f64, id: u64| MidiBatchEvent {
                 channel: 0, command: cmd, data1: d1, data2: d2, at_secs: at, note_id: id, lane: 0,
