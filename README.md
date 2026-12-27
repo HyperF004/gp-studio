@@ -14,9 +14,9 @@ GP Studio 是一个在 Windows 和 macOS 上本地运行的 Guitar Pro 乐谱阅
 
 到 [Releases](https://github.com/HyperF004/gp-studio/releases/latest) 下载最新版：
 
-- **安装版** `GPStudio-0.2.1-win64-setup.exe`：推荐。按当前用户安装，可以创建快捷方式，也可以关联 Guitar Pro 谱面文件。
-- **便携版** `GPStudio-0.2.1-win64-portable.zip`：解压后运行 `GPStudio.exe`。最近打开的谱子和混音设置仍保存在本机用户目录。
-- **macOS 通用版** `GPStudio-0.2.1-macOS-universal.zip` 支持 macOS 12 及以上的 Intel 和 Apple Silicon 设备。使用临时签名，未经 Apple 公证，不支持 Windows DLL 效果器。[对应源码](https://github.com/HyperF004/gp-studio/tree/3beb8248309e6c4389817cddb18bc5f57a2c1e48)
+- **安装版** `GPStudio-0.2.2-win64-setup.exe`：推荐。按当前用户安装，可以创建快捷方式，也可以关联 Guitar Pro 谱面文件。
+- **便携版** `GPStudio-0.2.2-win64-portable.zip`：解压后运行 `GPStudio.exe`。最近打开的谱子和混音设置仍保存在本机用户目录。
+- **macOS 通用版** `GPStudio-0.2.2-macOS-universal.zip` 支持 macOS 12 及以上的 Intel 和 Apple Silicon 设备。使用临时签名，未经 Apple 公证，不支持 Windows DLL 效果器。[对应源码](https://github.com/HyperF004/gp-studio/tree/codex/macos-v0.2.2)
 
 Windows 版需要 Windows 10 / 11 x64。安装包没有购买商业代码签名证书，首次运行时 Windows 可能提示“未知发布者”；文件校验值见对应的 Release 说明。
 
@@ -52,7 +52,7 @@ Windows 版需要 Windows 10 / 11 x64。安装包没有购买商业代码签名�
 
 底部标尺显示小节位置，拖动播放指针即可定位。点击速度表可在 30% 到 170% 之间调整，双击表盘恢复原速。遇到难句就圈出几个小节循环，或者打开跟随滚动，让谱面自己追着播放指针走。点击谱面任意位置可以直接定位，键盘上的空格、方向键、Home、End 也都能控制播放。
 
-左键点击节拍器开关，右键单独调节节拍器音量。拖动音轨区上沿可以调整混音台高度。LINE-IN 页还能接麦克风或乐器接口，带输入增益、噪声门、限幅、输入/输出电平表和监听；监听默认关闭，接音箱练习时不怕啸叫。
+左键点击节拍器开关，右键单独调节节拍器音量。拖动音轨区上沿可以调整混音台高度。点击播放条的插头打开 LINE-IN。Windows 版需先安装声卡的 ASIO 驱动，不会自动切到系统麦克风。可直通监听、选择音轨效果链或自定义效果链。录制保存为单声道 WAV 干声，监听效果不会写入录音。
 
 ### 本地优先，也留了扩展的门
 
