@@ -4,38 +4,27 @@ on:
     branches: [codex/macos-v0.2.2]
 permissions:
   contents: read
+  actions: read
 env:
   MACOSX_DEPLOYMENT_TARGET: '12.0'
   CARGO_PROFILE_RELEASE_LTO: 'off'
 jobs:
-  build:
-    runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [aarch64, x86_64]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: rustup update stable --no-self-update
-      - run: rustup target add ${{ matrix.arch }}-apple-darwin --toolchain stable
-      - run: cargo +stable build --locked --release -p gp-studio --target ${{ matrix.arch }}-apple-darwin
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.arch }}
-          path: target/${{ matrix.arch }}-apple-darwin/release/gp-studio
-          retention-days: 2
   package:
-    needs: build
-    runs-on: macos-15
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          path: binaries
+          name: x86_64
+          path: binaries/x86_64
+          run-id: 52101273706
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - run: rustup update stable --no-self-update
+      - run: rustup target add aarch64-apple-darwin --toolchain stable
+      - run: cargo +stable build --locked --release -p gp-studio --target aarch64-apple-darwin
+      - run: mkdir -p binaries/aarch64 && cp target/aarch64-apple-darwin/release/gp-studio binaries/aarch64/
       - run: |
           app="GP Studio.app"
           bin="$app/Contents/MacOS/gp-studio"
