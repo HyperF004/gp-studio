@@ -95,29 +95,46 @@ fn time_quarters(time: Option<&str>) -> f64 {
     if num > 0.0 && den > 0.0 { num * 4.0 / den } else { 4.0 }
 }
 
-/// Per-master-bar rhythm weight shared by every staff in a simultaneous view.
-/// A bar's contribution is sum(sqrt(performed beat duration)) in quarter
-/// notes, exactly the share law used by the engraving inside each bar. Taking
-/// the maximum across tracks keeps bar lines aligned in multi-track mode;
-/// dense tracks therefore control the line break for the whole system.
-pub fn rhythm_weights(score: &gp_layout::Score, model: &ScoreModel, voice: usize, focus: Option<usize>) -> Vec<f64> {
+/// Use the larger of rhythmic space and TAB label space, shared across tracks.
+pub fn rhythm_weights(score: &gp_layout::Score, model: &ScoreModel, voice: usize, focus: Option<usize>, staves: &[StaffView]) -> Vec<f64> {
     let n = score.master_bar_count();
     let slot_count = model.master_bars.first().map(|m| m.bar_ids.len()).unwrap_or_else(|| score.track_count().max(model.tracks.len()));
     let mut out = Vec::with_capacity(n);
+    let mut tab_slots = vec![false; slot_count];
+    for (ti, track) in model.tracks.iter().enumerate() {
+        let tab = match staves.get(ti).copied().unwrap_or_default() {
+            StaffView::Tab | StaffView::Dual => true,
+            StaffView::Auto => track.tab,
+            StaffView::Notation | StaffView::Drums => false,
+        };
+        for slot in gp_render::staff_slots_of_track(score, ti) {
+            if let Some(flag) = tab_slots.get_mut(slot) { *flag = tab; }
+        }
+    }
+    let focus_slots = focus.map(|ti| gp_render::staff_slots_of_track(score, ti));
     for mb in 0..n {
         let mut best = 0.0f64;
         // A grand-staff piano owns both physical slots: its row must be wide
         // enough for the busier hand, otherwise one hand would look squeezed.
-        let focus_slots: Option<Vec<usize>> = focus.map(|ti| gp_render::staff_slots_of_track(score, ti));
         // Iterate the raw <MasterBar><Bars> slots (a grand-staff piano owns two
         // slots, so slot ids are not simply track indices).
-        for slot in 0..slot_count {
+        for (slot, &tab) in tab_slots.iter().enumerate() {
             if let Some(only) = &focus_slots {
                 if !only.contains(&slot) { continue; }
             }
             if let Some(bar) = model.bar_of(mb, slot) {
                 if let Some(beats) = bar.voices.get(voice) {
-                    let weight: f64 = beats.iter().filter(|b| b.duration.to_f64() > 1e-9).map(|b| b.duration.to_f64().sqrt()).sum();
+                    let mut weight = 0.0_f64;
+                    let mut minimum_mm = 0.0;
+                    for beat in beats {
+                        let duration = beat.duration.to_f64();
+                        if duration <= 1e-9 { continue; }
+                        weight += duration.sqrt();
+                        if tab && bar.simile.is_none() {
+                            minimum_mm += gp_render::layout::tab_slot_min_mm(beat, TAB_SPACE_MM);
+                        }
+                    }
+                    weight = weight.max(minimum_mm / NATURAL_MM_PER_WEIGHT);
                     if weight > best { best = weight; }
                 }
             }
@@ -154,7 +171,7 @@ pub fn plan_layout(
     // gives the physical paper width in millimetres at this zoom.
     let total_width_mm = (paper_width_pt / (BASE_PX_PER_MM * zoom)) as f64;
     let body_mm = (total_width_mm - MARGIN_X_MM * 2.0).max(40.0);
-    let weights = rhythm_weights(score, model, voice, focus);
+    let weights = rhythm_weights(score, model, voice, focus, staves);
     let mut slices = Vec::new();
     let mut start = 0usize;
     let mut used = 0.0f64;
@@ -576,9 +593,36 @@ mod tests {
     }
 
     #[test]
+    fn wide_frets_change_tab_reflow_but_leave_notation_alone() {
+        let loaded = model::load_models_from_bytes(
+            include_bytes!("../tests/fixtures/Empty.gp"), "Empty.gp",
+        ).unwrap();
+        let mut score = loaded.layout;
+        let mut model = loaded.model;
+        score.master_bars.resize(2, score.master_bars[0].clone());
+        model.master_bars.resize(2, model.master_bars[0].clone());
+        model.tracks[0].tab = true;
+        let beat = model::BeatModel {
+            duration: gp_layout::Rat::new(1, 4),
+            notes: vec![model::NoteModel { fret: Some(12), ghost: true, ..Default::default() }],
+            ..Default::default()
+        };
+        for mb in &model.master_bars {
+            model.bars.insert(mb.bar_ids[0], model::BarModel {
+                voices: vec![vec![beat.clone(); 16]], ..Default::default()
+            });
+        }
+        let plan = |staff| plan_layout(&score, &model, 0, &[staff], 640.0, 1.0, 1.0, Some(0));
+        assert_eq!(plan(StaffView::Dual).weights, plan(StaffView::Tab).weights);
+        assert_eq!(plan(StaffView::Notation).slices, vec![(0, 2)]);
+        assert_eq!(plan(StaffView::Tab).slices, vec![(0, 1), (1, 1)]);
+        assert_eq!(plan(StaffView::Auto).weights, plan(StaffView::Tab).weights);
+    }
+
+    #[test]
     fn dense_voice_open_measures_compact_and_weights_are_shared() {
         let Some((score, model)) = fixture() else { return; };
-        let w = rhythm_weights(&score, &model, 0, Some(2));
+        let w = rhythm_weights(&score, &model, 0, Some(2), &[]);
         assert_eq!(w.len(), score.master_bar_count());
         // Guitar2's bar 59 is a dense sixteenth pattern; the following empty
         // measures are engraved as whole-bar spaces and receive less room.

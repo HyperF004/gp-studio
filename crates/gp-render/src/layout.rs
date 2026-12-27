@@ -755,6 +755,11 @@ pub fn render_page(
             let slots = shares(model_grid.as_ref().unwrap_or(&grid), rp);
             let x0 = bx + style.first_beat_x_from_bar_left_mm(&hdrs[k]);
             let mut widths = style.beat_widths_mm(b.content_mm, &slots);
+            if model_grid.is_some() && !opts.paired_tab {
+                if let Some(voice) = bar_model.and_then(|bar| bar.voices.get(opts.voice)) {
+                    fit_tab_slots(&mut widths, voice, space);
+                }
+            }
             let mut beat_x: Vec<f64> = Vec::with_capacity(slots.len());
             {
                 let mut acc = x0;
@@ -978,6 +983,9 @@ pub fn render_page(
         // No barline is drawn at the system's left edge: GP8 starts the staff
         // lines there instead ([观测] systems 0-2 of in#1.svg carry exactly one
         // barline rect per bar, none at the body's left margin).
+        if staff.tab || !opts.paired_tab {
+            crate::expression::draw_system(&mut items, &sys, model, slot, opts.voice, space);
+        }
         systems.push(sys);
     }
 
@@ -1254,8 +1262,6 @@ fn technique_label(n: &NoteModel) -> Option<&'static str> {
         Some("tr")
     } else if n.tapped {
         Some("T")
-    } else if n.vibrato != crate::model::Vibrato::None {
-        Some("vib.")
     } else {
         None
     }
@@ -1499,11 +1505,6 @@ fn draw_slides(items: &mut Vec<Item>, notes: &[SlidePos], space: f64) {
     }
 }
 
-fn cubic(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
-    let u = 1.0 - t;
-    u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
-}
-
 /// Height of a TAB hammer-on/pull-off arc above its string baseline.
 fn tab_slur_bulge(space: f64) -> f64 {
     (space * 0.58).max(1.0)
@@ -1574,102 +1575,6 @@ fn draw_hopo_arcs(items: &mut Vec<Item>, starts: &[HopoPos], ends: &[HopoPos], s
             text: mark.to_string(),
             anchor: "middle",
             class: "technique",
-            data,
-        });
-    }
-}
-
-fn bend_label(percent: f32) -> String {
-    let p = percent.max(0.0);
-    if p >= 145.0 {
-        "1½".to_string()
-    } else if p >= 92.0 {
-        "full".to_string()
-    } else if p >= 70.0 {
-        "¾".to_string()
-    } else if p >= 46.0 {
-        "½".to_string()
-    } else if p >= 20.0 {
-        "¼".to_string()
-    } else {
-        String::new()
-    }
-}
-
-fn bend_height(semis: f64, space: f64) -> f64 {
-    space * (1.10 + 0.60 * semis.max(0.4))
-}
-
-/// Draw a Guitar Pro-style bend: a curved rise and open arrowhead (or an
-/// up-and-down arch for a bend-and-release), with the interval printed on top.
-#[allow(clippy::too_many_arguments)]
-fn draw_bend(items: &mut Vec<Item>, bend: &crate::model::BendData, x: f64, y_base: f64, space: f64, mb: usize, beat: usize, string: i32, tab: bool) {
-    let origin = bend.origin as f64;
-    let dest = bend.dest as f64;
-    let peak = origin.max(bend.middle as f64).max(dest);
-    let rise_value = (peak - origin).max(0.0);
-    let semitones = rise_value / 100.0 * 2.0;
-    let start_x = x + space * 0.28;
-    let start_y = if tab { y_base - space * 1.15 } else { y_base - space * 0.72 };
-    let top_x = x + space * (1.05 + semitones * 0.08);
-    let height = bend_height(semitones, space);
-    let top_y = start_y - height;
-    let release = dest + 5.0 < peak;
-    let data = vec![
-        ("mb", mb.to_string()),
-        ("beat", beat.to_string()),
-        ("string", string.to_string()),
-        ("kind", if release { "bend-release".to_string() } else { "bend".to_string() }),
-        ("peak", format!("{:.1}", peak)),
-    ];
-    let mut points: Vec<(f64, f64)> = Vec::new();
-    let label_x;
-    let label_y;
-    if release {
-        let end_x = top_x + space * 1.15;
-        let apex_x = (start_x + end_x) * 0.5;
-        let end_drop = ((peak - dest).max(0.0) / 100.0 * 2.0) * space * 0.42;
-        let end_y = top_y + end_drop;
-        for i in 0..=14 {
-            let t = i as f64 / 14.0;
-            points.push((cubic(start_x, start_x + space * 0.45, apex_x, apex_x, t), cubic(start_y, start_y, top_y, top_y, t)));
-        }
-        for i in 1..=14 {
-            let t = i as f64 / 14.0;
-            points.push((cubic(apex_x, apex_x, end_x - space * 0.35, end_x, t), cubic(top_y, top_y, end_y, end_y, t)));
-        }
-        label_x = apex_x;
-        label_y = top_y - space * 0.27;
-    } else {
-        for i in 0..=14 {
-            let t = i as f64 / 14.0;
-            points.push((cubic(start_x, start_x + space * 0.72, top_x, top_x, t), cubic(start_y, start_y, top_y - height * 0.10, top_y, t)));
-        }
-        let wing = (space * 0.34).max(0.85);
-        for (wx, wy) in [(top_x - wing * 0.62, top_y + wing * 1.05), (top_x + wing * 0.62, top_y + wing * 1.05)] {
-            items.push(Item::Line {
-                x1: wx,
-                y1: wy,
-                x2: top_x,
-                y2: top_y,
-                width_mm: 0.23,
-                class: "bend-arrow",
-                data: data.clone(),
-            });
-        }
-        label_x = top_x;
-        label_y = top_y - space * 0.27;
-    }
-    items.push(Item::Polyline { points, width_mm: 0.23, class: "bend", data: data.clone() });
-    let label = bend_label(peak as f32);
-    if !label.is_empty() {
-        items.push(Item::Text {
-            x: label_x,
-            y: label_y,
-            size_mm: (space * 0.90).max(1.15),
-            text: label,
-            anchor: "middle",
-            class: "bend-label",
             data,
         });
     }
@@ -2028,7 +1933,7 @@ fn draw_beat(
             items.push(Item::Text {
                 x: text_x,
                 y: y + baseline_shift,
-                size_mm: space * 1.35,
+                size_mm: space * FRET_EM,
                 text: fret_text(n),
                 anchor: "middle",
                 class: "fret",
@@ -2051,17 +1956,7 @@ fn draw_beat(
             }
             if let Some(mark) = overhead_label(n) {
                 let arc_base = y + baseline_shift - space * 1.34;
-                let mut label_y = tab_technique_lane(top_line, arc_base, tab_slur_bulge(space), space);
-                if opts.paired_tab {
-                    // A chord can bend one string and vibrate another at the same x.
-                    for other in &beat.notes {
-                        let Some(bend) = other.bend else { continue };
-                        let Some(&line) = line_ys.get(tab_line(other.string, line_ys.len())) else { continue };
-                        let rise = (bend.middle.max(bend.dest) - bend.origin).max(0.) as f64 / 50.;
-                        let apex = line + baseline_shift - 1.15 * space - bend_height(rise, space);
-                        label_y = label_y.min(apex - 1.45 * space);
-                    }
-                }
+                let label_y = tab_technique_lane(top_line, arc_base, tab_slur_bulge(space), space);
                 items.push(Item::Text {
                     // "T" belongs directly above the tapped fret, in the
                     // same annotation lane as H/P. Offsetting it sideways put
@@ -2102,9 +1997,6 @@ fn draw_beat(
                 midi: n.midi.or(n.fret),
                 slide: n.slide,
             });
-            if let Some(bend) = &n.bend {
-                draw_bend(items, bend, text_x, y + baseline_shift, space, mb, beat_index, n.string, true);
-            }
             // Tablature carries no noteheads, so the **stem is the only cue for
             // the note value**. GP8 draws it from the note's own string line down
             // to one common rhythm baseline below the staff, so every stem in a
@@ -2355,9 +2247,6 @@ fn draw_beat(
                 midi: n.midi.or(n.fret),
                 slide: n.slide,
             });
-            if let Some(bend) = &n.bend {
-                draw_bend(items, bend, x, y, space, mb, beat_index, n.string, false);
-            }
 
             anchors.push(NoteAnchor {
                 mb,
@@ -2928,18 +2817,59 @@ fn draw_flags(items: &mut Vec<Item>, span: &StemSpan, space: f64, mb: usize, opt
     }
 }
 
-/// Width of a fret number, in mm. Digits in the serif face are about 0.62 em
-/// wide and the size is 1.35 staff spaces, which is what `draw_beat` uses.
+const FRET_EM: f64 = 1.35;
+
+// Estimated advances for the SVG sans-serif face. Include its white outline
+// in the occupied area, but keep slide endpoints relative to the ink.
 fn fret_width(n: &NoteModel, space: f64) -> f64 {
-    fret_text(n).chars().count() as f64 * 0.62 * space * 1.35 + 0.15 * space
+    2.0 * fret_ink_half(n, space) + FRET_HALO_EM * FRET_EM * space
 }
 
-/// Approximate half-width of the actual Arial digit ink in TAB, in mm. Used
-/// for the ends of slide strokes: `fret_width` deliberately includes generous
-/// slot padding, which is empty space and would make a dense-run slide short.
+pub(crate) const FRET_HALO_EM: f64 = 0.13;
+
 fn fret_ink_half(n: &NoteModel, space: f64) -> f64 {
-    let em: f64 = fret_text(n).chars().map(|c| match c { '(' | ')' => 0.333, '.' => 0.278, _ => 0.556 }).sum();
-    em * space * 1.35 * 0.5
+    let em: f64 = fret_text(n).chars().map(|c| match c {
+        '(' | ')' => 0.333,
+        '.' => 0.278,
+        '<' | '>' => 0.584,
+        '?' => 0.611,
+        _ => 0.556,
+    }).sum();
+    em * space * FRET_EM * 0.5
+}
+
+/// A chord shares one centre. Keep a small gap between adjacent outlines.
+pub fn tab_slot_min_mm(beat: &BeatModel, space: f64) -> f64 {
+    if beat.rest || beat.notes.is_empty()
+        || (beat.slashed && !beat.notes.iter().any(|n| n.tie_destination))
+    {
+        return 1.2 * space;
+    }
+    let widest = beat.notes.iter().map(|n| fret_width(n, space)).fold(0.0, f64::max);
+    let minimum = if beat.notes.iter().any(|n| n.bend.is_some()) { 3.2 * space } else { 0.0 };
+    (widest + 0.32 * space).max(minimum)
+}
+
+/// Borrow only the missing width from other slots in the same measure.
+/// An oversized measure still fits its barlines at extreme zoom.
+fn fit_tab_slots(widths: &mut [f64], voice: &[BeatModel], space: f64) {
+    let minima: Vec<_> = voice.iter().filter(|b| b.duration > Rat::ZERO)
+        .map(|b| tab_slot_min_mm(b, space)).collect();
+    if widths.len() != minima.len() { return; }
+    let mut deficit = 0.0;
+    let mut spare = 0.0;
+    for (&w, &min) in widths.iter().zip(&minima) {
+        deficit += (min - w).max(0.0);
+        spare += (w - min).max(0.0);
+    }
+    if deficit <= 1e-9 { return; }
+    let scale = if deficit > spare {
+        widths.iter().sum::<f64>() / minima.iter().sum::<f64>()
+    } else { 1.0 };
+    let keep = if spare > deficit { 1.0 - deficit / spare } else { 0.0 };
+    for (w, min) in widths.iter_mut().zip(minima) {
+        *w = min * scale + (*w - min).max(0.0) * keep;
+    }
 }
 
 /// TAB line index for a 0-based-from-lowest string: the top line is the highest string.
@@ -3422,7 +3352,12 @@ fn notation_bar_metrics(
         } else {
             extents[i].1 + NOTATION_END_GAP
         };
-        slots_mm.push(width_spaces.max(0.8) * space);
+        let notation_mm = width_spaces.max(0.8) * space;
+        slots_mm.push(if opts.paired_tab {
+            notation_mm.max(tab_slot_min_mm(&voice[i], opts.tab_spacing_mm))
+        } else {
+            notation_mm
+        });
     }
     NotationBarMetrics {
         first_left_spaces: extents[0].0,
@@ -3599,6 +3534,45 @@ pub fn resolve_staff(layout: &Score, model: &ScoreModel, opts: &RenderOptions) -
 mod tests {
     use super::*;
 
+    fn tab_test_beat(fret: i32, ghost: bool) -> BeatModel {
+        BeatModel {
+            duration: Rat::new(1, 4),
+            notes: vec![NoteModel { fret: Some(fret), ghost, ..Default::default() }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tab_padding_uses_widest_label_and_preserves_roomy_slots() {
+        let single = tab_test_beat(7, false);
+        let double = tab_test_beat(12, false);
+        let mut chord = tab_test_beat(12, true);
+        let min = tab_slot_min_mm(&chord, 2.25);
+        chord.notes.push(NoteModel { string: 1, fret: Some(3), ..Default::default() });
+        assert_eq!(tab_slot_min_mm(&chord, 2.25), min);
+        assert!(min > tab_slot_min_mm(&double, 2.25));
+        assert!(tab_slot_min_mm(&double, 2.25) > tab_slot_min_mm(&single, 2.25));
+        let mut widths = [4.0, 6.0, 9.0];
+        fit_tab_slots(&mut widths, &[single, double, chord], 2.25);
+        assert_eq!(widths, [4.0, 6.0, 9.0]);
+    }
+
+    #[test]
+    fn tab_padding_borrows_spare_space_without_moving_barlines() {
+        let voice = [tab_test_beat(7, false), tab_test_beat(12, true), tab_test_beat(8, false)];
+        let mut widths = [6.0, 2.0, 6.0];
+        fit_tab_slots(&mut widths, &voice, 2.25);
+        assert_eq!(widths[0], widths[2]);
+        for (w, beat) in widths.iter().zip(&voice) {
+            assert!(*w >= tab_slot_min_mm(beat, 2.25));
+        }
+        assert!((widths.iter().sum::<f64>() - 14.0).abs() < 1e-9);
+        let mut cramped = [1.0; 3];
+        fit_tab_slots(&mut cramped, &voice, 2.25);
+        assert!((cramped.iter().sum::<f64>() - 3.0).abs() < 1e-9);
+        assert!(cramped[1] > cramped[0] && cramped[0] > 0.0);
+    }
+
     #[test]
     fn kit_uses_gp_staff_lines_and_articulation_specific_heads() {
         use GlyphCode::*;
@@ -3674,7 +3648,7 @@ mod tests {
         let mut expressive = NoteModel::default();
         expressive.vibrato = crate::model::Vibrato::Wide;
         expressive.accent = crate::model::AccentFlags(9);
-        assert_eq!(overhead_label(&expressive).as_deref(), Some("vib. >"));
+        assert_eq!(overhead_label(&expressive).as_deref(), Some(">"));
         expressive.vibrato = crate::model::Vibrato::None;
         expressive.trill = Some(73);
         expressive.accent = crate::model::AccentFlags(4 | 16);
@@ -3875,7 +3849,13 @@ mod tests {
                     && data.iter().any(|(k,v)| *k == "beat" && v == beat) => Some((*y, *size_mm)),
                 _ => None,
             }).unwrap();
-            let (vib, _) = label("vib.");
+            let vib = page.items.iter().find_map(|item| match item {
+                Item::Polyline { class: "vibrato", points, data, .. }
+                    if data.iter().any(|(k,v)| *k == "mb" && v == "48")
+                    && data.iter().any(|(k,v)| *k == "beat" && v == beat) =>
+                    Some(points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max)),
+                _ => None,
+            }).unwrap();
             let (bend, height) = label("full");
             assert!(vib < bend - height);
         }
