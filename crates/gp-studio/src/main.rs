@@ -57,14 +57,20 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let start = args.into_iter().find(|a| !a.starts_with("--")).map(PathBuf::from);
+    let icon = image::load_from_memory(include_bytes!("../../../assets/gp-studio-logo-v3.ico"))
+        .expect("embedded GP Studio icon")
+        .into_rgba8();
+    let (width, height) = icon.dimensions();
+    let logo = egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &icon);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(egui::IconData { rgba: icon.into_raw(), width, height })
             .with_title("GP Studio")
             .with_inner_size([1320.0, 760.0])
             .with_min_inner_size([1100.0, 680.0]),
         ..Default::default()
     };
-    eframe::run_native("GP Studio", options, Box::new(move |cc| Ok(Box::new(GpStudio::new(cc, start)))))
+    eframe::run_native("GP Studio", options, Box::new(move |cc| Ok(Box::new(GpStudio::new(cc, start, logo)))))
 }
 
 fn fmt_time(secs: f64) -> String {
@@ -427,6 +433,7 @@ fn retire_view_textures(mut view: PreparedView, retired: &mut std::collections::
 }
 
 struct GpStudio {
+    logo: egui::TextureHandle,
     library: Vec<DocInfo>,
     current: Option<LoadedDoc>,
     mix: Vec<MixTrack>,
@@ -521,11 +528,12 @@ struct GpStudio {
 }
 
 impl GpStudio {
-    fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>, logo: egui::ColorImage) -> Self {
         ui_theme::setup_look(&cc.egui_ctx);
         let audio = audio::AudioEngine::new();
         let prefs = preferences::load();
         let mut app = Self {
+            logo: cc.egui_ctx.load_texture("gp-studio-logo", logo, egui::TextureOptions::LINEAR),
             library: load_library(),
             current: None,
             mix: Vec::new(),

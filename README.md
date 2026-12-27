@@ -1,4 +1,4 @@
-# GP Studio
+# <img src="assets/gp-studio-logo-v3.svg" width="44" height="44" align="absmiddle" alt=""> GP Studio
 
 在 Windows 和 macOS 上打开 Guitar Pro 乐谱，边看谱边听多轨伴奏。你可以单独听一条吉他声部，放慢速度练习，再把这条音轨静音，接上自己的吉他跟着乐队弹。
 

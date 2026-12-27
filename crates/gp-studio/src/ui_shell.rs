@@ -1034,10 +1034,7 @@ impl GpStudio {
                 let w = (avail - 32.0).clamp(0.0, 720.0);
                 ui.add_space(((ui.available_height() - 470.0) * 0.26).clamp(20.0, 68.0));
                 ui.allocate_ui_with_layout(Vec2::new(w, list_height + 224.), Layout::top_down(Align::Center), |ui| {
-                    // emblem
-                    let (badge, _) = ui.allocate_exact_size(Vec2::new(52.0, 52.0), Sense::hover());
-                    ui.painter().circle_filled(badge.center(), 24.0, ACCENT);
-                    paint_icon(ui.painter(), badge.center(), 26.0, Icon::Tone, ACCENT_DARK, 2.2);
+                    ui.image((self.logo.id(), Vec2::splat(52.0)));
                     ui.add_space(14.0);
                     ui.label(bold("GP Studio", 24.0, TEXT));
                     ui.add_space(24.0);
@@ -1434,10 +1431,7 @@ impl GpStudio {
             let frame = Frame::NONE.fill(SURFACE_1).corner_radius(8).inner_margin(Margin::symmetric(18, 16));
             egui::Window::new("关于 GP Studio").open(&mut open).collapsible(false).resizable(false).frame(frame).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 ui.set_width(430.0);
-                let (mark, _) = ui.allocate_exact_size(Vec2::new(38.0, 38.0), Sense::hover());
-                ui.painter().rect_filled(mark, 6.0, ACCENT);
-                let g = ui.painter().layout_no_wrap("GP".to_owned(), bold_font(15.0), ACCENT_DARK);
-                ui.painter().galley((mark.center() - g.size() * 0.5).round(), g, ACCENT_DARK);
+                ui.image((self.logo.id(), Vec2::splat(38.0)));
                 ui.add_space(4.0);
                 ui.label(bold("GP Studio", 19.0, TEXT));
                 ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(12.0).color(MUTED));

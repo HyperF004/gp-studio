@@ -28,7 +28,36 @@ fn compiler() -> Option<PathBuf> {
     None
 }
 
+fn embed_windows_icon() {
+    use std::process::Command;
+    println!("cargo:rerun-if-changed=../../assets/gp-studio-logo-v3.ico");
+    println!("cargo:rerun-if-changed=icon.rc");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let target = std::env::var("TARGET").unwrap();
+    let (mut cmd, resource) = if target.ends_with("-msvc") {
+        let mut rc = cc::windows_registry::find(&target, "rc.exe")
+            .unwrap_or_else(|| Command::new("rc.exe"));
+        let file = out.join("icon.res");
+        rc.arg("/nologo").arg("/fo").arg(&file).arg("icon.rc");
+        (rc, file)
+    } else {
+        println!("cargo:rerun-if-env-changed=WINDRES");
+        let tool = std::env::var_os("WINDRES").unwrap_or_else(|| {
+            if cfg!(windows) { "windres".into() } else { "x86_64-w64-mingw32-windres".into() }
+        });
+        let file = out.join("icon.o");
+        let mut rc = Command::new(tool);
+        rc.args(["-i", "icon.rc", "-O", "coff", "-o"]).arg(&file);
+        (rc, file)
+    };
+    assert!(cmd.status().expect("Windows resource compiler").success(), "icon compilation failed");
+    println!("cargo:rustc-link-arg-bin=gp-studio={}", resource.display());
+}
+
 fn main() {
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
+        embed_windows_icon();
+    }
     geoff_samples();
     println!("cargo::rustc-check-cfg=cfg(facet_linked)");
     println!("cargo:rerun-if-changed=cxx/facet_shim.cpp");
