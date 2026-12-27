@@ -1009,7 +1009,12 @@ impl GpStudio {
 
     // ------------------------------------------------------------- welcome
     fn welcome(&mut self, ui: &mut egui::Ui) {
-        let recent = &self.library[..self.library.len().min(10)];
+        const PREVIEW: usize = 10;
+        let count = self.library.len();
+        let expanded_id = ui.make_persistent_id("welcome-expanded");
+        let expanded = ui.data(|d| d.get_temp::<bool>(expanded_id).unwrap_or(false));
+        let dragging = ui.input(|i| !i.raw.hovered_files.is_empty());
+        let recent = &self.library[..if expanded { count } else { count.min(PREVIEW) }];
         let mut open_clicked = false;
         let mut pick: Option<std::path::PathBuf> = None;
 
@@ -1017,7 +1022,7 @@ impl GpStudio {
         egui::ScrollArea::vertical().id_salt("welcome-scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.with_layout(Layout::top_down(Align::Center), |ui| {
                 let avail = ui.available_width();
-                let w = (avail - 56.0).clamp(360.0, 720.0);
+                let w = (avail - 32.0).clamp(0.0, 720.0);
                 ui.add_space(((ui.available_height() - 470.0) * 0.26).clamp(20.0, 68.0));
                 ui.allocate_ui_with_layout(Vec2::new(w, list_height + 224.), Layout::top_down(Align::Center), |ui| {
                     // emblem
@@ -1027,18 +1032,26 @@ impl GpStudio {
                     ui.add_space(14.0);
                     ui.label(bold("GP Studio", 24.0, TEXT));
                     ui.add_space(24.0);
-                    if accent_button(ui, "打开乐谱", Vec2::new(212.0, 50.0), 15.0, true).clicked() {
-                        open_clicked = true;
-                    }
-                    ui.add_space(24.0);
+                    let label = if dragging { "松开以打开文件" } else { "打开乐谱" };
+                    open_clicked = accent_button(ui, label, Vec2::new(w.min(212.0), 50.0), 15.0, true).clicked();
+                    ui.add_space(4.0);
+                    let hint = if dragging { "仅打开第一个文件" } else { "可直接拖入文件，或按 Ctrl+O 选择" };
+                    ui.label(RichText::new(hint).size(12.0).color(if dragging { ACCENT_HOVER } else { MUTED }));
+                    ui.add_space(10.0);
 
                     if !recent.is_empty() {
                         ui.horizontal(|ui| {
                             ui.set_width(w);
-                            ui.label(eyebrow("最近乐谱", MUTED_2));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new(format!("{} 份", recent.len())).size(10.5).color(FAINT));
-                            });
+                            ui.label(bold("最近乐谱", 14.0, TEXT_SOFT));
+                            ui.label(RichText::new(format!("{} 份", recent.len())).size(11.5).color(MUTED));
+                            if count > PREVIEW {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let label = if expanded { "收起".to_owned() } else { format!("查看全部 ({count})") };
+                                    if soft_button(ui, &label, Vec2::new(108.0, 26.0), 12.0, true).clicked() {
+                                        ui.data_mut(|d| d.insert_temp(expanded_id, !expanded));
+                                    }
+                                });
+                            }
                         });
                         ui.add_space(7.0);
                         egui::ScrollArea::vertical()
@@ -1048,7 +1061,8 @@ impl GpStudio {
                             .show(ui, |ui| {
                                 let width = ui.available_width().min(w) - 10.;
                                 for doc in recent {
-                                    if recent_row(ui, width, &doc.title, &doc.artist, doc.bars, &doc.format).clicked() {
+                                    if recent_row(ui, width, &doc.title, &doc.artist, doc.bars, &doc.format)
+                                            .on_hover_text_at_pointer(doc.path.display().to_string()).clicked() {
                                         pick = Some(doc.path.clone());
                                     }
                                     ui.add_space(5.);
@@ -1473,7 +1487,7 @@ fn recent_row(ui: &mut egui::Ui, width: f32, title: &str, artist: &str, bars: us
     let rw = right.size().x;
     let rh = right.size().y;
     let tx = rect.left() + 70.0;
-    let text_w = (rect.right() - rw - 34.0 - tx).max(80.0);
+    let text_w = (rect.right() - rw - 26.0 - tx).max(0.0);
     let title_galley = fit_galley(ui.painter(), title, bold_font(13.5), if hovered { TEXT } else { TEXT_SOFT }, text_w);
     ui.painter().galley(Pos2::new(tx, rect.top() + 7.0), title_galley, if hovered { TEXT } else { TEXT_SOFT });
     let mut meta = String::new();

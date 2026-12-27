@@ -1818,6 +1818,48 @@ mod bend_tests {
         assert!(!StrumMode::Up.down(0));
     }
 
+    #[test]
+    fn welcome_expands_and_collapses_recent_scores() {
+        use eframe::egui::{self, Event, Pos2, Rect, Vec2};
+        let mut app = scheduling_fixture();
+        let mut item = app.current.take().unwrap().info;
+        app.playing = false;
+        for i in 0..11 {
+            item.title = if i == 0 { "Long title ".repeat(12) } else { format!("Song {i}") };
+            app.library.push(item.clone());
+        }
+        let ctx = egui::Context::default();
+        crate::ui_theme::setup_look(&ctx);
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(480.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.shell_ui(ui));
+            output.textures_delta.clear();
+            output.shapes.into_iter().filter_map(|shape| {
+                let egui::Shape::Text(t) = shape.shape else { return None };
+                Some((t.galley.text().to_owned(), Rect::from_min_size(t.pos, t.galley.size())))
+            }).collect::<Vec<_>>()
+        };
+        let mut labels = frame(vec![]);
+        for (button, expanded) in [("查看全部 (11)", false), ("收起", true)] {
+            assert_eq!(labels.iter().any(|(s, _)| s == "11 份"), expanded);
+            let title = labels.iter().find(|(s, _)| s.starts_with("Long")).unwrap().1;
+            let open = labels.iter().find(|(s, _)| s.starts_with("打开  ")).unwrap().1;
+            assert!(title.right() < open.left());
+            let pos = labels.iter().find(|(s, _)| s == button).unwrap().1.center();
+            for pressed in [true, false] {
+                frame(vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }]);
+            }
+            labels = frame(vec![]);
+        }
+        assert!(!labels.iter().any(|(s, _)| s == "11 份"));
+    }
+
     /// Regression: the scheduling horizon must roll with the playhead.
     ///
     /// The windowed-scheduling optimization first anchored the horizon at
