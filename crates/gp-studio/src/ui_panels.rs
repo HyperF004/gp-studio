@@ -46,8 +46,12 @@ fn library_card(ui: &mut Ui, index: usize, item: &DocInfo, active: bool) -> (boo
     let remove_rect = Rect::from_center_size(Pos2::new(rect.right() - 20.0, rect.center().y), Vec2::splat(26.0));
     let remove_resp = ui.interact(remove_rect, ui.scope_id().with(("gp-library-remove", index)), Sense::click());
     let hovered = resp.hovered() && !remove_resp.hovered();
-    let fill = if active { SURFACE_3 } else if hovered { SURFACE_3 } else { SURFACE_2 };
+    let fill = if active { ACCENT_SOFT } else if hovered { SURFACE_3 } else { SURFACE_2 };
     ui.painter().rect_filled(rect, 6.0, fill);
+    if active {
+        let marker = Rect::from_center_size(rect.left_center() + Vec2::new(5.0, 0.0), Vec2::new(3.0, 26.0));
+        ui.painter().rect_filled(marker, 2.0, ACCENT_HOVER);
+    }
     let title_color = if active { TEXT } else { TEXT_SOFT };
     let tg = fit_galley(ui.painter(), &item.title, FontId::new(13.5, FontFamily::Name(FAMILY_BOLD.into())), title_color, rect.width() - 64.0);
     ui.painter().galley(Pos2::new(rect.left() + 15.0, rect.top() + 9.0), tg, title_color);
@@ -69,13 +73,14 @@ fn library_card(ui: &mut Ui, index: usize, item: &DocInfo, active: bool) -> (boo
         ui.painter().rect_filled(remove_rect, 6.0, RED_SOFT);
     }
     paint_icon(ui.painter(), remove_rect.center(), 13.0, Icon::Close, if remove_resp.hovered() { RED } else { MUTED_2 }, 1.6);
-    if remove_resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    let remove_resp = remove_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if active { "关闭并从乐谱库移除，保留原文件" } else { "从乐谱库移除，保留原文件" });
+    let clicked = resp.clicked() && !remove_resp.hovered();
+    if !remove_resp.hovered() {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text_at_pointer(item.path.display().to_string());
     }
-    if resp.hovered() && !remove_resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    (resp.clicked() && !remove_resp.hovered(), remove_resp.clicked())
+    (clicked, remove_resp.clicked())
 }
 
 fn header_dot_label(ui: &mut Ui, text: &str, ready: bool) {

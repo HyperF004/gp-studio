@@ -214,6 +214,37 @@ fn paint_playhead(painter: &egui::Painter, stop: &Stop, strip_top: f32, paper_x:
     painter.circle_filled(Pos2::new(x, y1), 3.2, PLAYHEAD);
 }
 
+/// Keep part numbers from the name, independent of the track's position in the mixer.
+fn part_label(name: &str) -> String {
+    let name = name.trim();
+    let part = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    let number = &name[part.len()..];
+    let part = part.trim_end();
+    let short = match part.to_ascii_lowercase().as_str() {
+        "ele. guitar" | "electric guitar" | "电吉他" => "E.Gt.",
+        "acoustic guitar" | "木吉他" | "原声吉他" => "A.Gt.",
+        "lead guitar" | "主音吉他" => "Ld.Gt.",
+        "rhythm guitar" | "节奏吉他" => "Rh.Gt.",
+        "guitar" | "吉他" => "Gt.",
+        "ele. bass" | "electric bass" | "电贝斯" => "E.B.",
+        "bass" | "贝斯" => "Bs.",
+        "drum kit" | "drums" | "架子鼓" => "Dr.",
+        "piano" | "钢琴" => "Pno.",
+        "vocal" | "vocals" | "人声" => "Vox",
+        _ => part,
+    };
+    let mut label = if short.chars().count() > 7 && short.split_whitespace().count() > 1 {
+        short.split_whitespace().filter_map(|w| w.chars().next()).take(6).collect::<String>()
+    } else {
+        short.chars().take(if short.is_ascii() { 7 } else { 4 }).collect()
+    };
+    if !number.is_empty() {
+        if !label.is_empty() { label.push(' '); }
+        label.push_str(number);
+    }
+    label
+}
+
 /// In a stacked multi-track card, one closing barline runs down the left of
 /// the whole group. Individual rows already end at their own staff lines; this
 /// bridge fills the spaces between them so the system reads as one closed block.
@@ -375,7 +406,8 @@ impl GpStudio {
             self.linein_sidebar(ui);
         }
         self.settings_window(&ctx);
-        egui::CentralPanel::default().frame(Frame::NONE.fill(STAGE).inner_margin(Margin::same(0))).show(ui, |ui| {
+        let background = if self.current.is_some() { Color32::WHITE } else { STAGE };
+        egui::CentralPanel::default().frame(Frame::NONE.fill(background).inner_margin(Margin::same(0))).show(ui, |ui| {
             self.stage(ui);
         });
 
@@ -781,7 +813,7 @@ impl GpStudio {
                 ui.add_space(92.0);
                 ui.spinner();
                 ui.add_space(12.0);
-                ui.label(bold(if error.is_some() { "排版失败" } else { "正在排版" }, 17.0, TEXT));
+                ui.label(bold(if error.is_some() { "排版失败" } else { "正在排版" }, 17.0, Color32::BLACK));
                 if let Some(error) = error {
                     ui.add_space(4.0);
                     ui.label(RichText::new(error).size(12.0).color(RED));
@@ -805,12 +837,9 @@ impl GpStudio {
             let base_paper_w = view.paper_width_pt.min(avail_w - 8.0).max(120.0);
             let preview_scale = crate::view::zoom_preview_scale(view.key.zoom_milli, plan.key.zoom_milli);
             let paper_w = (base_paper_w * preview_scale).max(1.0);
-            let gutter = if multi { crate::view::TRACK_GUTTER_W } else { 0.0 };
-            let block_w = paper_w + gutter;
-            // Keep the paper's left anchor stable while it grows/shrinks. The
-            // crisp target still fills the stage width, so zooming in is anchored
-            // at the left and zooming out does not slide the preview sideways.
-            let anchor_block_w = base_paper_w + gutter;
+            // The paper has equal internal margins. Center its ink independently
+            // of the part names and the vertical scrollbar, including during zoom.
+            let paper_x = stage_rect.center().x - paper_w * 0.5;
             let top_pad = 16.0f32;
             // Mixed systems can contain a one-staff drum kit, piano and paired TAB.
             let scale = paper_w / view.total_width_mm as f32;
@@ -846,13 +875,18 @@ impl GpStudio {
             }
             let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
 
+            ui.spacing_mut().scroll.fade.strength = 0.0;
+            let labels: Vec<_> = visible.iter().filter(|_| multi).map(|&ti| {
+                let label = part_label(&self.mix[ti].name);
+                let font = if ti == self.track { bold_font(12.0) } else { FontId::proportional(12.0) };
+                ui.painter().layout_no_wrap(label, font, Color32::BLACK)
+            }).collect();
             egui::ScrollArea::vertical()
                 .id_salt("score-stage")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let (canvas, resp) = ui.allocate_exact_size(Vec2::new(avail_w, total_h.max(ui.available_height())), Sense::click_and_drag());
-                    let x0 = canvas.left() + ((avail_w - anchor_block_w) * 0.5).max(4.0);
-                    let paper_x = x0 + gutter;
+                    let staff_x = paper_x + crate::view::MARGIN_X_MM as f32 * scale;
                     let painter = ui.painter().clone();
                     let clip = painter.clip_rect();
                     let hit = |ptr: Pos2| {
@@ -893,7 +927,7 @@ impl GpStudio {
                                     self.loop_segments.iter().any(|&(a,b)| (a..b).contains(&s.t_sec))))
                                 .min_by(|a,b| distance(a).total_cmp(&distance(b))).map(|s| s.t_sec)
                                 .or_else(|| track.timeline.bars.iter().find(|b| b.mb == mb).map(|b| b.start_sec));
-                        } else if multi && (x0..paper_x).contains(&ptr.x) && (top_pad..top_pad + rows_n as f32 * block_h).contains(&(ptr.y - canvas.top())) {
+                        } else if multi && (stage_rect.left()..staff_x).contains(&ptr.x) && (top_pad..top_pad + rows_n as f32 * block_h).contains(&(ptr.y - canvas.top())) {
                             let k = strip_at((ptr.y - canvas.top() - top_pad) % block_h);
                             switch_request = visible.get(k).copied();
                         } else {
@@ -902,22 +936,17 @@ impl GpStudio {
                     }
                     for row in 0..rows_n {
                         let block_top = canvas.top() + top_pad + row as f32 * block_h;
-                        let block_rect = Rect::from_min_size(Pos2::new(x0, block_top), Vec2::new(block_w, block_h));
-                        let paper_rect = Rect::from_min_size(Pos2::new(paper_x, block_top), Vec2::new(paper_w, block_h));
+                        let block_rect = Rect::from_min_size(Pos2::new(paper_x, block_top), Vec2::new(paper_w, block_h));
                         if scroll_to_follow && current_stop.is_some_and(|s| s.page == row) {
                             ui.scroll_to_rect(block_rect.expand2(Vec2::new(0.0, 12.0)), Some(Align::Center));
                         }
                         if !block_rect.intersects(clip.expand(40.0)) { continue; }
 
-                        // One soft shadow under the white sheet (flat card).
-                        painter.rect_filled(Rect::from_min_size(Pos2::new(paper_x, block_top + 4.0), paper_rect.size()).expand(4.0), 8.0, Color32::from_black_alpha(90));
-                        painter.rect_filled(paper_rect, 4.0, Color32::WHITE);
 
                         for (k, &ti) in visible.iter().enumerate() {
                             let strip_top = block_top + offsets[k];
                             let strip_h = offsets[k + 1] - offsets[k];
                             let strip_rect = Rect::from_min_size(Pos2::new(paper_x, strip_top), Vec2::new(paper_w, strip_h));
-                            let ready = view.tracks.get(ti).and_then(|t| t.as_ref()).is_some();
                             let track_view = view.tracks.get(ti).and_then(|t| t.as_ref());
                             let mut painted = false;
                             if let Some(track_view) = track_view {
@@ -935,35 +964,15 @@ impl GpStudio {
                                 }
                             }
                             if !painted {
-                                painter.rect_filled(strip_rect, 0.0, Color32::from_rgb(248, 247, 244));
                                 painter.text(Pos2::new(paper_x + paper_w * 0.5, strip_top + strip_h * 0.5), Align2::CENTER_CENTER, "正在排版", FontId::new(11.5, FontFamily::Proportional), MUTED_2);
                             }
-                            if multi {
-                                let color = crate::TRACK_COLORS[ti % crate::TRACK_COLORS.len()];
-                                let cy = strip_top + strip_h * 0.485;
-                                if ti == self.track {
-                                    painter.rect_filled(Rect::from_min_max(Pos2::new(x0, cy - 10.0), Pos2::new(x0 + 3.0, cy + 10.0)), 1.5, color);
-                                }
-                                painter.circle_filled(Pos2::new(x0 + 11.0, cy), 3.8, color);
-                                let name = self.mix.get(ti).map(|t| t.name.as_str()).unwrap_or("");
-                                let label = format!("{:02}  {}", ti + 1, name);
-                                let fg = if ti == self.track { TEXT } else { TEXT_SOFT };
-                                let gal = fit_galley(&painter, &label, FontId::new(11.0, FontFamily::Name(FAMILY_BOLD.into())), fg, gutter - 22.0);
-                                painter.galley(Pos2::new(x0 + 19.0, cy - gal.size().y * 0.5).round(), gal, fg);
-                                if ti == self.track {
-                                    let underline = Rect::from_min_max(Pos2::new(x0 + 19.0, cy + 10.0), Pos2::new(x0 + 19.0 + 22.0, cy + 12.0));
-                                    painter.rect_filled(underline, 1.0, color);
-                                }
-                                let _ = ready;
+                            if let Some(label) = labels.get(k) {
+                                let cy = staff_spans[ti].get(row).copied().flatten()
+                                    .map_or(strip_h * 0.5, |(top, bottom)| (top + bottom) as f32 * 0.5 * scale);
+                                let pos = Pos2::new(staff_x - 10.0 - label.size().x, strip_top + cy - label.size().y * 0.5);
+                                painter.galley(pos.round(), label.clone(), Color32::BLACK);
                             }
                         }
-                        // Quiet rules separate stacked staves without breaking
-                        // the single white system card.
-                        for k in 1..visible.len() {
-                            let y = block_top + offsets[k];
-                            painter.line_segment([Pos2::new(paper_x, y), Pos2::new(paper_x + paper_w, y)], Stroke::new(1.0, Color32::from_black_alpha(24)));
-                        }
-
                         if multi {
                             if let Some(span) = stacked_staff_span(&visible, &staff_spans, row) {
                                 paint_group_spine(&painter, span, block_top, &offsets, paper_x, paper_w, view.total_width_mm);
@@ -1009,7 +1018,12 @@ impl GpStudio {
 
     // ------------------------------------------------------------- welcome
     fn welcome(&mut self, ui: &mut egui::Ui) {
-        let recent = &self.library[..self.library.len().min(10)];
+        const PREVIEW: usize = 10;
+        let count = self.library.len();
+        let expanded_id = ui.make_persistent_id("welcome-expanded");
+        let expanded = ui.data(|d| d.get_temp::<bool>(expanded_id).unwrap_or(false));
+        let dragging = ui.input(|i| !i.raw.hovered_files.is_empty());
+        let recent = &self.library[..if expanded { count } else { count.min(PREVIEW) }];
         let mut open_clicked = false;
         let mut pick: Option<std::path::PathBuf> = None;
 
@@ -1017,7 +1031,7 @@ impl GpStudio {
         egui::ScrollArea::vertical().id_salt("welcome-scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.with_layout(Layout::top_down(Align::Center), |ui| {
                 let avail = ui.available_width();
-                let w = (avail - 56.0).clamp(360.0, 720.0);
+                let w = (avail - 32.0).clamp(0.0, 720.0);
                 ui.add_space(((ui.available_height() - 470.0) * 0.26).clamp(20.0, 68.0));
                 ui.allocate_ui_with_layout(Vec2::new(w, list_height + 224.), Layout::top_down(Align::Center), |ui| {
                     // emblem
@@ -1027,18 +1041,26 @@ impl GpStudio {
                     ui.add_space(14.0);
                     ui.label(bold("GP Studio", 24.0, TEXT));
                     ui.add_space(24.0);
-                    if accent_button(ui, "打开乐谱", Vec2::new(212.0, 50.0), 15.0, true).clicked() {
-                        open_clicked = true;
-                    }
-                    ui.add_space(24.0);
+                    let label = if dragging { "松开以打开文件" } else { "打开乐谱" };
+                    open_clicked = accent_button(ui, label, Vec2::new(w.min(212.0), 50.0), 15.0, true).clicked();
+                    ui.add_space(4.0);
+                    let hint = if dragging { "仅打开第一个文件" } else { "可直接拖入文件，或按 Ctrl+O 选择" };
+                    ui.label(RichText::new(hint).size(12.0).color(if dragging { ACCENT_HOVER } else { MUTED }));
+                    ui.add_space(10.0);
 
                     if !recent.is_empty() {
                         ui.horizontal(|ui| {
                             ui.set_width(w);
-                            ui.label(eyebrow("最近乐谱", MUTED_2));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new(format!("{} 份", recent.len())).size(10.5).color(FAINT));
-                            });
+                            ui.label(bold("最近乐谱", 14.0, TEXT_SOFT));
+                            ui.label(RichText::new(format!("{} 份", recent.len())).size(11.5).color(MUTED));
+                            if count > PREVIEW {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let label = if expanded { "收起".to_owned() } else { format!("查看全部 ({count})") };
+                                    if soft_button(ui, &label, Vec2::new(108.0, 26.0), 12.0, true).clicked() {
+                                        ui.data_mut(|d| d.insert_temp(expanded_id, !expanded));
+                                    }
+                                });
+                            }
                         });
                         ui.add_space(7.0);
                         egui::ScrollArea::vertical()
@@ -1048,7 +1070,8 @@ impl GpStudio {
                             .show(ui, |ui| {
                                 let width = ui.available_width().min(w) - 10.;
                                 for doc in recent {
-                                    if recent_row(ui, width, &doc.title, &doc.artist, doc.bars, &doc.format).clicked() {
+                                    if recent_row(ui, width, &doc.title, &doc.artist, doc.bars, &doc.format)
+                                            .on_hover_text_at_pointer(doc.path.display().to_string()).clicked() {
                                         pick = Some(doc.path.clone());
                                     }
                                     ui.add_space(5.);
@@ -1259,6 +1282,16 @@ impl GpStudio {
     }
 
     fn tone_settings(&mut self, ui: &mut egui::Ui) {
+            ui.horizontal(|ui| {
+                ui.label(bold("实时音频性能", 14.0, TEXT));
+                if ui.small_button("清零").clicked() {
+                    self.audio.reset_performance();
+                }
+            });
+            ui.label(RichText::new(self.audio.performance_report()).size(12.).color(MUTED))
+                .on_hover_text("渲染耗时与当前缓冲区时限，不含设备延迟。音轨锁冲突时，事件推迟到下一次可用的渲染块。");
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            ui.separator();
             ui.label(bold("拟真音源", 14.0, TEXT));
             ui.add_space(2.0);
             ui.label(RichText::new("SONFORM Facet · Geoff's Guitar DI · WT-Duskboard").size(11.5).color(MUTED));
@@ -1473,7 +1506,7 @@ fn recent_row(ui: &mut egui::Ui, width: f32, title: &str, artist: &str, bars: us
     let rw = right.size().x;
     let rh = right.size().y;
     let tx = rect.left() + 70.0;
-    let text_w = (rect.right() - rw - 34.0 - tx).max(80.0);
+    let text_w = (rect.right() - rw - 26.0 - tx).max(0.0);
     let title_galley = fit_galley(ui.painter(), title, bold_font(13.5), if hovered { TEXT } else { TEXT_SOFT }, text_w);
     ui.painter().galley(Pos2::new(tx, rect.top() + 7.0), title_galley, if hovered { TEXT } else { TEXT_SOFT });
     let mut meta = String::new();
@@ -1494,6 +1527,15 @@ fn recent_row(ui: &mut egui::Ui, width: f32, title: &str, artist: &str, bars: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn part_labels_keep_guitar_numbers_and_abbreviate_long_names() {
+        assert_eq!(part_label("Ele. Guitar 1"), "E.Gt. 1");
+        assert_eq!(part_label("Ele. Guitar 2"), "E.Gt. 2");
+        assert_eq!(part_label("电吉他12"), "E.Gt. 12");
+        assert_eq!(part_label("Backing Vocals"), "BV");
+        assert_eq!(part_label("Bass"), "Bs.");
+    }
 
     fn stop(t: f64, page: usize, x: f64, x_end: f64, top: f64, bottom: f64) -> Stop {
         Stop {

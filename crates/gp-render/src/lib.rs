@@ -13,6 +13,7 @@
 //! coordinate contract and analysis/notes/gp-render-impl.md for the evidence.
 
 mod bravura;
+mod expression;
 pub mod glyphs;
 pub mod layout;
 pub mod model;
