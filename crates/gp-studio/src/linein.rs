@@ -322,6 +322,7 @@ impl LinearResampler {
 /// this state once for the whole output block; the input callback locks only
 /// this state, never AudioState, so the two orders cannot deadlock.
 pub struct LineInShared {
+    pub(crate) recording: Option<crate::recording::Tap>,
     params: LineInParams,
     /// `gate_linear_threshold(params.gate_threshold_db)`, cached at install
     /// time so the per-sample gate is a plain magnitude compare.
@@ -347,6 +348,7 @@ impl LineInShared {
         let rate = output_rate.max(1);
         let capacity = ((rate as f64 * RING_SECONDS) as usize).max(1);
         Self {
+            recording: None,
             params: LineInParams::default(),
             gate_linear: gate_linear_threshold(DEFAULT_GATE_THRESHOLD_DB),
             input_level: 0.0,
@@ -442,12 +444,20 @@ impl LineInShared {
 
     /// Record an asynchronous input-driver notification for the panel.
     pub(crate) fn report_stream_error(&mut self, message: String) {
+        self.interrupt_take();
         self.stream_error = Some(message);
+    }
+
+    fn interrupt_take(&mut self) {
+        if let Some(tap) = &mut self.recording {
+            tap.fault.get_or_insert("输入设备中断或采样率改变");
+        }
     }
 
     /// Prepare for a capture stream running at input_rate: reset the input
     /// envelope and resampler, clear the ring and any stale stream error.
     pub(crate) fn prepare_input(&mut self, input_rate: u32) {
+        self.interrupt_take();
         let input_rate = input_rate.max(1);
         let output_rate = self.output_rate.max(1);
         self.input_rate = input_rate;
@@ -461,6 +471,7 @@ impl LineInShared {
 
     /// Reset capture-side state when the input stream stops or fails to start.
     pub(crate) fn reset_input(&mut self) {
+        self.interrupt_take();
         let output_rate = self.output_rate.max(1);
         self.input_rate = output_rate;
         self.input_env.reset();
@@ -477,6 +488,10 @@ impl LineInShared {
         let mono = if mono.is_finite() { mono } else { 0.0 };
         let params = self.params;
         let gained = mono * params.input_gain;
+        // Record the native input clock independently of gate, monitor and playback.
+        if let Some(tap) = &mut self.recording {
+            tap.push(if gained.is_finite() { gained } else { 0.0 });
+        }
         self.input_level = self.input_env.update(gained);
         let gated = if params.gate_enabled {
             noise_gate_sample(gained, self.gate_linear)
@@ -583,10 +598,9 @@ impl LineInShared {
 /// How AudioEngine::linein_start selects a capture device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LineInDevice {
-    /// Host's default input device.
+    /// Preferred native ASIO driver on Windows, host default elsewhere.
     Default,
-    /// Index into the unified list returned by `LineInInput::devices`:
-    /// Windows shared inputs first, followed by registered native ASIO inputs.
+    /// Index into the list returned by `LineInInput::devices`.
     Index(usize),
     /// Exact display name from that unified list.
     Name(String),
@@ -610,6 +624,7 @@ impl From<String> for LineInDevice {
     }
 }
 
+#[cfg(not(windows))]
 struct DeviceList {
     names: Vec<String>,
     default_index: Option<usize>,
@@ -666,6 +681,7 @@ fn device_name(device: &cpal::Device) -> Result<String, cpal::Error> {
 
 /// Enumerate the default host's input devices and locate the default one by
 /// name. Devices whose name cannot be read are skipped.
+#[cfg(not(windows))]
 fn enumerate_input_devices() -> DeviceList {
     let host = cpal::default_host();
     let default_name = host.default_input_device().and_then(|device| device_name(&device).ok());
@@ -700,6 +716,18 @@ pub struct LineInInput {
     error: Option<String>,
 }
 
+#[cfg(windows)]
+fn preferred_asio(names: &[String]) -> Option<usize> {
+    // The LiveJack registers under Donner. Prefer the hardware driver over
+    // generic bridges, which may be configured to use the desktop microphone.
+    names.iter().position(|s| s.eq_ignore_ascii_case("ASIO · Donner USB Audio Device"))
+        .or_else(|| names.iter().position(|s| {
+            let name = s.to_ascii_lowercase();
+            !["asio4all", "flexasio", "generic low latency", "fl studio asio"]
+                .iter().any(|bridge| name.contains(bridge))
+        }))
+}
+
 impl LineInInput {
     pub fn new() -> Self {
         Self {
@@ -725,23 +753,23 @@ impl LineInInput {
         self.default_device
     }
 
-    /// Re-enumerate Windows shared inputs followed by installed native ASIO
-    /// drivers. ASIO entries carry a display prefix so the choice is explicit.
+    /// Windows LINE-IN exposes ASIO drivers only. In particular an empty
+    /// registry must not turn index 0 into the Windows default microphone.
     pub fn refresh_devices(&mut self) -> Arc<[String]> {
-        let list = enumerate_input_devices();
-        let mut names = list.names;
-        let mut sources: Vec<InputSource> = names.iter().cloned().map(InputSource::Cpal).collect();
         #[cfg(windows)]
-        for device in crate::asio_input::enumerate_devices() {
-            let display = device.display_name();
-            if !names.contains(&display) {
-                names.push(display);
-                sources.push(InputSource::Asio(device));
-            }
+        {
+            let drivers = crate::asio_input::enumerate_devices();
+            self.devices = drivers.iter().map(|d| d.display_name()).collect();
+            self.default_device = preferred_asio(&self.devices);
+            self.sources = drivers.into_iter().map(InputSource::Asio).collect();
         }
-        self.devices = Arc::from(names.as_slice());
-        self.sources = sources;
-        self.default_device = list.default_index;
+        #[cfg(not(windows))]
+        {
+            let list = enumerate_input_devices();
+            self.sources = list.names.iter().cloned().map(InputSource::Cpal).collect();
+            self.devices = list.names.into();
+            self.default_device = list.default_index;
+        }
         self.loaded = true;
         Arc::clone(&self.devices)
     }
@@ -831,7 +859,7 @@ impl LineInInput {
             LineInDevice::Default => self
                 .default_device
                 .and_then(pick)
-                .ok_or_else(|| "没有可用的默认系统输入设备；可选列表中的 ASIO 驱动".to_string()),
+                .ok_or_else(|| "没有默认输入，请手动选择驱动".to_string()),
             LineInDevice::Index(index) => pick(index).ok_or_else(|| format!("输入设备索引 {index} 不存在，请刷新设备列表")),
             LineInDevice::Name(wanted) => {
                 if let Some(index) = self.devices.iter().position(|name| name == &wanted) {
@@ -839,9 +867,7 @@ impl LineInInput {
                         return Ok(source);
                     }
                 }
-                // Backwards-compatible direct cpal device name for callers that
-                // bypassed the cached list.
-                Ok(InputSource::Cpal(wanted))
+                Err(format!("未找到输入设备 {wanted}，请刷新列表"))
             }
         }
     }
@@ -975,7 +1001,7 @@ where
                 let message = format!("输入流错误：{err}");
                 eprintln!("line-in {message}");
                 if let Ok(mut guard) = error_shared.lock() {
-                    guard.stream_error = Some(message);
+                    guard.report_stream_error(message);
                 }
             },
             None,
@@ -1316,6 +1342,22 @@ mod tests {
         assert_eq!(stronger_input_sample(0.2, f32::NAN), 0.2);
         assert_eq!(stronger_input_sample(0.2, f32::NEG_INFINITY), 0.2);
         assert!(stronger_input_sample(0.0, f32::NAN).is_finite());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn asio_defaults_never_pick_a_bridge_or_an_unknown_endpoint() {
+        let list = ["ASIO · ASIO4ALL v2", "ASIO · KATANA", "ASIO · Donner USB Audio Device"].map(String::from);
+        assert_eq!(preferred_asio(&list), Some(2));
+        assert_eq!(preferred_asio(&list[..2]), Some(1));
+        assert_eq!(preferred_asio(&list[..1]), None);
+        assert_eq!(preferred_asio(&[]), None);
+        let mut input = LineInInput::new();
+        let devices = input.refresh_devices();
+        for i in 0..devices.len() {
+            assert!(input.selector_uses_asio(&LineInDevice::Index(i)));
+        }
+        assert!(input.resolve_source(LineInDevice::Name("Realtek Microphone".into())).is_err());
     }
 
     #[cfg(windows)]

@@ -63,8 +63,9 @@ pub struct AppSettings {
     /// Master bus smart-mix assistant (adaptive loudness, tonal balance and
     /// gentle bass focus). Defaults on for a controlled, clear first listen.
     pub auto_mix: bool,
-    /// Parallel tube-style overtone richness on the guitar DI, 0..=1.
-    /// Default 0.55 adds audible upper partials without changing pitch/notation.
+    pub auto_mix_amount: f32,
+    /// Midrange overtone richness on the guitar DI, 0..=1.
+    /// Default 0.55 emphasizes existing partials without changing pitch/notation.
     pub overtone_amount: f32,
     /// Short plectrum/finger-contact noise on explicit guitar attacks, 0..=1.
     /// Default 0.4 adds a controlled click before pedals and cabinet.
@@ -99,6 +100,7 @@ impl Default for AppSettings {
             metro_volume: 0.75,
             facet_enabled: true,
             auto_mix: true,
+            auto_mix_amount: 0.75,
             overtone_amount: 0.55,
             pick_noise_amount: 0.4,
             steel_string_amount: 0.5,
@@ -133,6 +135,8 @@ pub struct Preferences {
     pub mixer_height: Option<f32>,
     // Independent of the bounded recent mixer/view history.
     pub score_pedals: BTreeMap<String, ScorePedals>,
+    pub linein_board: Option<TrackPedals>,
+    pub linein_driver: Option<String>,
     pub scores: BTreeMap<String, ScoreSettings>,
     pub app: AppSettings,
 }
@@ -212,7 +216,9 @@ mod tests {
         let mut prefs = Preferences::default();
         prefs.app.metro_volume = 0.32;
         prefs.app.facet_enabled = false;
+        prefs.linein_driver = Some("ASIO · KATANA".into());
         prefs.app.auto_mix = false;
+        prefs.app.auto_mix_amount = 0.38;
         prefs.app.overtone_amount = 0.8;
         prefs.app.pick_noise_amount = 0.25;
         prefs.app.steel_string_amount = 0.65;
@@ -231,6 +237,7 @@ mod tests {
         let legacy: ScoreSettings = serde_json::from_str(r#"{"staff":1,"tracks":{"0":{"program":0}}}"#).unwrap();
         assert_eq!(legacy.tracks[&0].staff, crate::score::StaffView::Auto);
         assert!(old.app.facet_enabled);
+        assert_eq!(old.app.auto_mix_amount, 0.75);
         assert!(old.app.auto_mix, "smart mix defaults on for legacy preferences");
         assert!((old.app.overtone_amount - 0.55).abs() < 1e-6, "legacy preferences get the default overtone richness");
         assert!((old.app.pick_noise_amount - 0.4).abs() < 1e-6, "legacy preferences get the default pick noise");

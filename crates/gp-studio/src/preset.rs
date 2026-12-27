@@ -149,9 +149,12 @@ impl GpStudio {
         let mut pick = false;
         let mut cancel = false;
         let tone = &import.tone;
-        let targets: Vec<_> = self.mix.iter().enumerate()
+        let mut targets: Vec<_> = self.mix.iter().enumerate()
             .filter(|(i, _)| self.audio.lane_exists(*i))
             .map(|(i,t)| (i,format!("{:02}  {}", i+1,t.name))).collect();
+        if self.audio.lane_exists(crate::audio::LIVE_BOARD) {
+            targets.push((crate::audio::LIVE_BOARD, "LINE-IN 自定义".into()));
+        }
         if !targets.iter().any(|(i,_)| *i == import.target) {
             import.target = targets.first().map_or(0,|t| t.0);
         }
@@ -167,16 +170,18 @@ impl GpStudio {
             });
             ui.separator();
             if !targets.is_empty() {
-                egui::ComboBox::from_label("目标电吉他轨").selected_text(targets.iter()
+                egui::ComboBox::from_label("应用目标").selected_text(targets.iter()
                     .find(|t| t.0==import.target).unwrap().1.clone()).show_ui(ui,|ui| {
                     for (i,name) in &targets { ui.selectable_value(&mut import.target,*i,name); }
                 });
             } else { ui.label("当前没有可用的电吉他轨"); }
-            ui.checkbox(&mut import.global,format!("应用全局增益 {:+.1} dB 和释放时间 {:.0} ms",tone.gain_db,tone.release_ms));
-            if !self.prefs.app.facet_enabled { ui.label("应用时将启用 Facet 拟真音源"); }
+            if import.target != crate::audio::LIVE_BOARD {
+                ui.checkbox(&mut import.global,format!("应用全局增益 {:+.1} dB 和释放时间 {:.0} ms",tone.gain_db,tone.release_ms));
+                if !self.prefs.app.facet_enabled { ui.label("应用时将启用 Facet 拟真音源"); }
+            }
             if let Some(err) = &import.error { ui.colored_label(egui::Color32::LIGHT_RED,err); }
             ui.horizontal(|ui|{
-                apply = ui.add_enabled(!targets.is_empty() && self.opening.is_none(),egui::Button::new("应用到音轨")).clicked();
+                apply = ui.add_enabled(!targets.is_empty() && self.opening.is_none(),egui::Button::new("应用预设")).clicked();
                 pick = ui.button("选择乐谱").clicked();
                 cancel = ui.button("取消").clicked();
             });
@@ -192,7 +197,7 @@ impl GpStudio {
             let lane = import.target;
             let result = (|| -> Result<()> {
                 let mut board = TrackPedals {
-                    geoff: tone.geoff,
+                    geoff: lane != crate::audio::LIVE_BOARD && tone.geoff,
                     cabinet: tone.cabinet.clone(), order:tone.order.clone(),
                     slots:tone.slots.clone(), ..Default::default()
                 };
@@ -201,15 +206,17 @@ impl GpStudio {
             })();
             match result {
                 Ok(()) => {
-                    self.prefs.app.facet_enabled=true;
-                    self.audio.set_facet_enabled(true);
-                    if import.global {
+                    if lane != crate::audio::LIVE_BOARD {
+                        self.prefs.app.facet_enabled=true;
+                        self.audio.set_facet_enabled(true);
+                    }
+                    if lane != crate::audio::LIVE_BOARD && import.global {
                         self.prefs.app.facet_gain_db=tone.gain_db;
                         self.prefs.app.facet_release_ms=tone.release_ms;
                         self.audio.set_facet_params(crate::db_to_linear(tone.gain_db),tone.release_ms);
                     }
                     self.capture_pedal_settings(lane);
-                    self.shell.reset_mix=true;
+                    if lane != crate::audio::LIVE_BOARD { self.shell.reset_mix=true; }
                     self.prefs_dirty_at=Some(std::time::Instant::now());
                     self.fx_track=Some(lane);
                     self.fx_selected_slot=None;

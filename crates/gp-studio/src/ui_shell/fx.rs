@@ -4,7 +4,7 @@ use crate::pedalhost::{PackDef, PedalUiState};
 impl GpStudio {
     pub(super) fn fx_editor_window(&mut self, ctx: &egui::Context) {
         let Some(lane) = self.fx_track else { return };
-        let title = format!("效果器 · {}", self.mix.get(lane).map(|t| t.name.as_str()).unwrap_or_default());
+        let title = format!("效果器 · {}", self.mix.get(lane).map(|t| t.name.as_str()).unwrap_or("LINE-IN 自定义"));
         let builder = egui::ViewportBuilder::default().with_title(title)
             .with_inner_size([1100., 650.]).with_min_inner_size([580., 380.])
             .with_resizable(true).with_maximize_button(true);
@@ -38,6 +38,7 @@ impl GpStudio {
         match self.audio.set_cabinet(lane, cab.clone()) {
             Ok(()) => {
                 self.fx_error = None;
+                self.shell.board_preview = None;
                 // Avoid taking multiple pedal locks on every slider movement.
                 let stored = self.current.as_ref().and_then(|doc| {
                     self.prefs.score_pedals.get_mut(&crate::preferences::score_key(&doc.info.path))

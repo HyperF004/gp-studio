@@ -62,10 +62,14 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, 
             painter.add(egui::Shape::line(pts.to_vec(), stroke2));
         }
         Icon::Input => {
-            painter.circle_stroke(p(0.0, 2.5), 6.0 * s, stroke);
-            painter.circle_filled(p(0.0, 2.5), 2.1 * s, color);
-            painter.line_segment([p(-3.0, -4.0), p(-3.0, -9.5)], stroke);
-            painter.line_segment([p(3.0, -4.0), p(3.0, -9.5)], stroke);
+            // 1/4-inch TS jack: angled tip, insulating ring, sleeve and cable.
+            let q = |x: f32, y: f32| p((x+y)*0.7071, (y-x)*0.7071);
+            let bar = |a, b, half: f32| fill_poly(painter, &[q(a,-half),q(b,-half),q(b,half),q(a,half)],color);
+            bar(1.0, 9.3, 1.55);
+            fill_poly(painter, &[q(10.5,-1.55),q(12.,-1.95),q(14.3,0.),q(12.,1.95),q(10.5,1.55)], color);
+            line(painter, &[q(-8.,-3.3),q(0.,-3.3),q(0.,3.3),q(-8.,3.3),q(-8.,-3.3)],stroke);
+            bar(-11., -8., 1.95);
+            line(painter, &[q(-11.,0.),p(-10.,10.),p(-12.,10.)],stroke);
         }
         Icon::Info => {
             painter.circle_stroke(p(0.0, 0.0), 9.0 * s, stroke);

@@ -1,12 +1,14 @@
 //! Settings pages for library, mixer, LINE-IN and plugins.
 
+mod linein_sidebar;
 use std::time::Duration;
 
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Sense, Ui, Vec2};
 
 use crate::linein;
 use crate::score::DocInfo;
-use crate::ui_shell::InputView;
+use crate::audio::LIVE_BOARD;
+use crate::ui_shell::WorkspaceTab;
 use crate::ui_theme::studio::*;
 use crate::ui_widgets::*;
 use crate::GpStudio;
@@ -126,25 +128,6 @@ fn meter_row(ui: &mut Ui, label: &str, level: f32, width: f32) {
     });
 }
 
-fn seg_button(ui: &mut Ui, label: &str, selected: bool, size: Vec2) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let hovered = resp.hovered();
-    let (fill, fg) = if selected {
-        (SURFACE_4, TEXT)
-    } else if hovered {
-        (SURFACE_3, TEXT)
-    } else {
-        (SURFACE_2, MUTED)
-    };
-    ui.painter().rect_filled(rect, 5.0, fill);
-    let g = ui.painter().layout_no_wrap(label.to_owned(), FontId::new(12.0, FontFamily::Name(FAMILY_BOLD.into())), fg);
-    ui.painter().galley((rect.center() - g.size() * 0.5).round(), g, fg);
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.clicked()
-}
-
 impl GpStudio {
     // ============================================================ library
     pub(crate) fn library_panel(&mut self, ui: &mut Ui) {
@@ -182,7 +165,10 @@ impl GpStudio {
                 self.current = None;
                 self.mix.clear();
                 self.audio.load_score_lanes(&[], None);
-                self.audio.linein_set_effect_track(None);
+                if self.audio.linein_params().effect_track != Some(LIVE_BOARD) {
+                    self.audio.linein_set_effect_track(None);
+                }
+                if self.fx_track != Some(LIVE_BOARD) { self.fx_track = None; }
             }
         }
         if let Some(path) = pick {
@@ -508,44 +494,105 @@ impl GpStudio {
         }
     }
 
-    pub(crate) fn input_panel(&mut self, ui: &mut Ui) {
-        drawer_heading(ui, "输入与插件", None);
-        ui.add_space(11.0);
-        let avail = ui.available_width();
-        let seg_w = ((avail - 6.0) / 2.0).floor();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if seg_button(ui, "LINE-IN 输入", self.shell.input_view == InputView::LineIn, Vec2::new(seg_w, 32.0)) {
-                self.shell.input_view = InputView::LineIn;
-            }
-            if seg_button(ui, "插件", self.shell.input_view == InputView::Plugins, Vec2::new(seg_w, 32.0)) {
-                self.shell.input_view = InputView::Plugins;
+    fn recording_card(&mut self, ui: &mut Ui) {
+        Frame::NONE.fill(SURFACE_2).corner_radius(8).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let active = self.recorder.active();
+            ui.horizontal(|ui| {
+                ui.label(bold("干声录音", 13.5, TEXT_SOFT));
+                if active {
+                    let t = self.recorder.seconds;
+                    ui.label(mono(format!("REC  {:02}:{:02}", t / 60, t % 60), 12., RED));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let enabled = active || (self.audio.linein_is_running() && self.audio.linein_error().is_none());
+                    let label = if active { "停止并保存" } else { "开始录音…" };
+                    if text_button(ui, label, Vec2::new(102., 30.), 12., ButtonTone::Soft, enabled).clicked() {
+                        if active {
+                            self.recorder.stop();
+                        } else {
+                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                            let name = format!("GPStudio-{}.wav", now.as_secs());
+                            if let Some(mut path) = rfd::FileDialog::new().add_filter("WAV", &["wav"])
+                                .set_file_name(&name).save_file() {
+                                if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
+                                    path.set_extension("wav");
+                                }
+                                if let Err(e) = self.audio.record_line_in(&mut self.recorder, path) {
+                                    self.recorder.failed = true;
+                                    self.recorder.message = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                        "文件已存在，请使用新文件名".into()
+                                    } else { format!("无法开始录音 · {e}") };
+                                }
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    }
+                });
+            });
+            let description = if ui.available_width() < 320. {
+                "单声道 WAV · 32 位浮点 · 仅录输入"
+            } else {
+                "单声道 WAV · 32 位浮点 · 保留输入增益，不录效果、伴奏或节拍器"
+            };
+            ui.label(RichText::new(description).size(11.).color(MUTED));
+            if !self.recorder.message.is_empty() {
+                let color = if self.recorder.failed { RED } else { TEXT_SOFT };
+                ui.add(egui::Label::new(RichText::new(&self.recorder.message).size(11.).color(color)).wrap());
             }
         });
-        ui.add_space(12.0);
-        match self.shell.input_view {
-            InputView::LineIn => self.linein_panel(ui),
-            InputView::Plugins => self.plugins_panel(ui),
+    }
+
+    fn linein_picker(&mut self, ui: &mut Ui, running: bool) -> Option<usize> {
+        let mut devices = self.audio.linein_devices();
+        let old = self.prefs.linein_driver.clone();
+        let mut selected = old.clone();
+        let mut refresh = false;
+        ui.add_enabled_ui(!running, |ui| {
+            ui.horizontal(|ui| {
+                if devices.is_empty() {
+                    let msg = if cfg!(windows) { "未检测到 ASIO 驱动" } else { "未发现输入设备" };
+                    ui.label(RichText::new(msg).size(12.).color(AMBER));
+                } else {
+                    let label = selected.as_deref()
+                        .or_else(|| self.audio.linein_default_device().and_then(|i| devices.get(i)).map(String::as_str))
+                        .unwrap_or("请选择输入驱动");
+                    egui::ComboBox::from_id_salt("linein-device")
+                        .width((ui.available_width()-38.).max(100.))
+                        .selected_text(RichText::new(truncate_chars(label, 31)).size(11.5))
+                        .show_ui(ui, |ui| {
+                            for name in devices.iter() {
+                                ui.selectable_value(&mut selected, Some(name.clone()), name);
+                            }
+                        });
+                }
+                refresh = icon_button(ui, Icon::Reset, 26., true, false).on_hover_text("刷新输入设备").clicked();
+            });
+        });
+        if refresh { devices = self.audio.linein_refresh(); }
+        if selected != old {
+            self.prefs.linein_driver = selected.clone();
+            self.prefs_dirty_at = Some(std::time::Instant::now());
+        }
+        match selected {
+            Some(name) => {
+                let idx = devices.iter().position(|n| n == &name);
+                if idx.is_none() {
+                    ui.colored_label(AMBER,"上次选择的驱动不可用，请重新选择");
+                }
+                idx
+            }
+            None => self.audio.linein_default_device(),
         }
     }
 
-    fn linein_panel(&mut self, ui: &mut Ui) {
+    pub(crate) fn linein_panel(&mut self, ui: &mut Ui) {
         let running = self.audio.linein_is_running();
-        // Tracks with a real native effects lane. These are the same boards
-        // edited in the mixer/FX views and saved with the score.
-        let effect_tracks: Vec<(usize, String)> = self.mix.iter().enumerate()
-            .filter(|(lane, track)| !track.drum && self.audio.lane_exists(*lane) && !track.name.is_empty())
-            .map(|(lane, track)| (lane, track.name.clone()))
-            .collect();
-        let active_track = self.track;
         egui::ScrollArea::vertical().id_salt("gp-linein-scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let mut selected = self.linein_device;
-            let mut devices = self.audio.linein_devices();
-            let mut default_idx = self.audio.linein_default_device();
+            let mut selected = None;
             let runtime_info = self.audio.linein_runtime_info();
             let monitor_on = self.audio.linein_params().monitor_enabled;
-            let mut refresh = false;
             let mut toggle = false;
 
             Frame::NONE.fill(SURFACE_2).corner_radius(8).inner_margin(Margin::symmetric(12, 11)).show(ui, |ui| {
@@ -557,62 +604,10 @@ impl GpStudio {
                     });
                 });
                 ui.add_space(8.0);
-                if devices.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("未发现输入设备").size(11.5).color(MUTED));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon_button(ui, Icon::Reset, 26.0, true, false).clicked() {
-                                refresh = true;
-                            }
-                        });
-                    });
-                } else {
-                    if selected >= devices.len() {
-                        selected = default_idx.unwrap_or(0).min(devices.len() - 1);
-                    }
-                    let selected_label = if Some(selected) == default_idx {
-                        format!("{}（默认）", devices[selected])
-                    } else {
-                        devices[selected].clone()
-                    };
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let cw = (ui.available_width() - 36.0).max(120.0);
-                        egui::ComboBox::from_id_salt("linein-device").width(cw)
-                            .selected_text(RichText::new(truncate_chars(&selected_label, 30)).size(11.5))
-                            .show_ui(ui, |ui| {
-                                for (idx, name) in devices.iter().enumerate() {
-                                    let label = if Some(idx) == default_idx { format!("{name}（默认）") } else { name.clone() };
-                                    ui.selectable_value(&mut selected, idx, label);
-                                }
-                            });
-                        if icon_button(ui, Icon::Reset, 28.0, true, false).clicked() {
-                            refresh = true;
-                        }
-                    });
-                }
-                if refresh {
-                    let previous_name = devices.get(selected).cloned();
-                    devices = self.audio.linein_refresh();
-                    let refreshed_default = self.audio.linein_default_device();
-                    default_idx = refreshed_default;
-                    selected = previous_name
-                        .and_then(|name| devices.iter().position(|candidate| *candidate == name))
-                        .unwrap_or_else(|| refreshed_default.unwrap_or(0).min(devices.len().saturating_sub(1)));
-                }
-                // A shared LiveJack selection can transparently hand over to
-                // its native ASIO driver when WASAPI reports it busy. Reflect
-                // the backend that is actually running in the selector.
-                if let Some(info) = runtime_info.as_ref().filter(|info| info.is_asio) {
-                    let active_name = format!("ASIO · {}", info.driver.as_deref().unwrap_or(""));
-                    if let Some(index) = devices.iter().position(|name| *name == active_name) {
-                        selected = index;
-                    }
-                }
-                self.linein_device = selected;
+                selected = self.linein_picker(ui, running);
                 ui.add_space(10.0);
                 let label = if running { "停止输入" } else { "启用输入" };
-                let enabled = running || !devices.is_empty();
+                let enabled = running || selected.is_some();
                 let bw = ui.available_width();
                 let resp = if running {
                     text_button(ui, label, Vec2::new(bw, 36.0), 12.5, ButtonTone::Soft, true)
@@ -625,13 +620,14 @@ impl GpStudio {
             });
             if toggle {
                 if running {
+                    self.recorder.stop();
                     self.audio.linein_stop();
-                } else if default_idx == Some(selected) {
-                    let _ = self.audio.linein_start(linein::LineInDevice::Default);
-                } else {
+                } else if let Some(selected) = selected {
                     let _ = self.audio.linein_start(selected);
                 }
             }
+            ui.add_space(8.0);
+            self.recording_card(ui);
             if let Some(error) = self.audio.linein_error() {
                 ui.add_space(6.0);
                 ui.label(RichText::new(error).size(11.0).color(RED));
@@ -653,7 +649,7 @@ impl GpStudio {
                 } else {
                     (
                         format!(
-                            "系统共享输入/输出 · {:.1} kHz · {} 声道；选 ASIO 条目可降低延迟",
+                            "系统音频 · {:.1} kHz · {} 声道",
                             info.input_rate as f32 / 1000.0,
                             info.input_channels
                         ),
@@ -683,25 +679,7 @@ impl GpStudio {
                     ui.add_space(7.0);
                     ui.label(RichText::new("外接输入经过").size(11.0).color(MUTED));
                     ui.add_space(3.0);
-                    if let Some(lane) = params.effect_track {
-                        if !effect_tracks.iter().any(|(candidate, _)| *candidate == lane) {
-                            params.effect_track = None;
-                        }
-                    }
-                    let route_text = match params.effect_track.and_then(|lane| effect_tracks.iter().find(|(idx, _)| *idx == lane)) {
-                        Some((lane, name)) => format!("音轨 {} · {}{}", lane + 1, name, if *lane == active_track { "（当前）" } else { "" }),
-                        None => "直通 · 不经过音轨效果器".to_string(),
-                    };
-                    egui::ComboBox::from_id_salt("linein-effect-track")
-                        .width(ui.available_width())
-                        .selected_text(RichText::new(truncate_chars(&route_text, 29)).size(11.5))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut params.effect_track, None, "直通 · 不经过音轨效果器");
-                            for (lane, name) in &effect_tracks {
-                                let label = format!("音轨 {} · {}{}", lane + 1, name, if *lane == active_track { "（当前）" } else { "" });
-                                ui.selectable_value(&mut params.effect_track, Some(*lane), label);
-                            }
-                        });
+                    self.linein_route(ui, &mut params.effect_track);
                     ui.add_space(8.0);
                     toggle_chip(ui, "监听输出", &mut params.monitor_enabled, true);
                     if params.monitor_enabled {
@@ -750,7 +728,7 @@ impl GpStudio {
                     let gate_changed = params.gate_enabled != before.gate_enabled || params.gate_threshold_db != before.gate_threshold_db;
                     let limiter_changed = params.limiter_enabled != before.limiter_enabled || params.limiter_threshold != before.limiter_threshold;
                     let changed_count = [monitor_changed, input_gain_changed, output_gain_changed, gate_changed, limiter_changed].iter().filter(|changed| **changed).count();
-                    if changed_count == 1 {
+                    if changed_count == 1 && before.effect_track == params.effect_track {
                         if monitor_changed {
                             self.audio.linein_set_monitor(params.monitor_enabled);
                         } else if input_gain_changed {
@@ -785,7 +763,7 @@ impl GpStudio {
         });
     }
 
-    fn plugins_panel(&mut self, ui: &mut Ui) {
+    pub(crate) fn plugins_panel(&mut self, ui: &mut Ui) {
         let has_doc = self.current.is_some();
         let mut pending: Option<(usize, String)> = None;
         let mut reload = false;

@@ -13,17 +13,18 @@ use crate::geoff::Articulation;
 
 const MAX_VOICES: usize = 16;
 const HP_HZ: f32 = 1_100.0;
-const BRIGHT_LP_HZ: f32 = 6_500.0;
+const BRIGHT_LP_HZ: f32 = 4_800.0;
 const BODY_LP_HZ: f32 = 520.0;
 const FAST_DECAY_SEC: f32 = 0.0028;
-const BODY_DECAY_SEC: f32 = 0.012;
-const BASE_GAIN: f32 = 0.085;
-const BODY_GAIN: f32 = 1.15;
+const BODY_DECAY_SEC: f32 = 0.008;
+const BASE_GAIN: f32 = 0.036;
+const BODY_GAIN: f32 = 0.85;
 
 #[derive(Clone, Copy, Default)]
 struct Voice {
     seed: u64,
     gain: f32,
+    attack: f32,
     fast: f32,
     body: f32,
     hp: f32,
@@ -42,6 +43,7 @@ pub struct PickNoise {
     hp_alpha: f32,
     bright_alpha: f32,
     low_alpha: f32,
+    rise: f32,
     fast_decay: f32,
     body_decay: f32,
 }
@@ -49,7 +51,7 @@ pub struct PickNoise {
 fn next_noise(seed: &mut u64) -> f32 {
     *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
     let bits = (*seed >> 40) as u32;
-    (bits as f32 / 16_777_216.0) - 1.0
+    (bits as f32 / 8_388_608.0) - 1.0
 }
 
 fn alpha(hz: f32, rate: f32) -> f32 {
@@ -64,6 +66,7 @@ impl PickNoise {
             hp_alpha: alpha(HP_HZ, rate),
             bright_alpha: alpha(BRIGHT_LP_HZ, rate),
             low_alpha: alpha(BODY_LP_HZ, rate),
+            rise: 1.0 - (-1.0 / (0.00035 * rate)).exp(),
             fast_decay: (-1.0 / (FAST_DECAY_SEC * rate)).exp(),
             body_decay: (-1.0 / (BODY_DECAY_SEC * rate)).exp(),
         }
@@ -86,14 +89,14 @@ impl PickNoise {
             return;
         }
         let vel = (velocity as f32 / 127.0).clamp(0.02, 1.0);
-        let contact = if art.is_dead() || art.is_mute() { 1.32 } else { 1.0 };
+        let contact = if art.is_dead() || art.is_mute() { 1.12 } else { 1.0 };
         let gain = BASE_GAIN * amount * (0.25 + 0.75 * vel) * contact;
         let mut seed = id
             ^ ((key as u64).rotate_left(21))
             ^ ((channel as u64).rotate_left(7))
             ^ 0x9e37_79b9_7f4a_7c15;
         seed = seed.wrapping_mul(2862933555777941757).wrapping_add(1);
-        let voice = Voice { seed, gain, fast: 1.0, body: 1.0, hp: 0.0, bright: 0.0, low: 0.0 };
+        let voice = Voice { seed, gain, attack: 0.0, fast: 1.0, body: 1.0, hp: 0.0, bright: 0.0, low: 0.0 };
         let slot = if let Some(i) = self.voices.iter().position(Option::is_none) {
             i
         } else {
@@ -126,10 +129,11 @@ impl PickNoise {
                 next_event += 1;
             }
             let mut sum = 0f32;
+            let mut overlap = 0.0f32;
             for slot in &mut self.voices {
                 let Some(v) = slot else { continue };
                 let white = next_noise(&mut v.seed);
-                // Broad 1.1–6.5 kHz contact click. The one-pole sections are
+                // Broad 1.1–4.8 kHz contact click. The one-pole sections are
                 // intentionally gentle: enough air for a plectrum without a
                 // fizzy white-noise hiss.
                 v.hp += self.hp_alpha * (white - v.hp);
@@ -137,13 +141,18 @@ impl PickNoise {
                 v.bright += self.bright_alpha * (high - v.bright);
                 // Short low-frequency body knock gives the pick some weight.
                 v.low += self.low_alpha * (white - v.low);
-                sum += v.gain * (v.bright * v.fast + v.low * v.body * BODY_GAIN);
+                // Normalize coincident contacts by their remaining energy.
+                // Decayed voices should not attenuate the next pick.
+                overlap += v.body * v.body;
+                sum += v.attack * v.gain * (v.bright * v.fast + v.low * v.body * BODY_GAIN);
+                v.attack += self.rise * (1.0 - v.attack);
                 v.fast *= self.fast_decay;
                 v.body *= self.body_decay;
                 if v.fast < 2.0e-4 && v.body < 2.0e-4 {
                     *slot = None;
                 }
             }
+            if overlap > 1.0 { sum /= overlap.sqrt(); }
             left[frame] += sum;
             right[frame] += sum;
         }
@@ -185,6 +194,19 @@ mod tests {
         PickNoise::new(48_000).process_add(&events, &mut left, &mut right, 0.0);
         assert_eq!(left, ol);
         assert_eq!(right, or);
+    }
+
+    #[test]
+    fn contact_noise_is_centered_and_chord_peaks_are_bounded() {
+        let mut seed = 42;
+        let mean = (0..48000).map(|_| super::next_noise(&mut seed)).sum::<f32>() / 48000.0;
+        assert!(mean.abs() < 0.01, "noise bias: {mean}");
+        let chord: Vec<_> = (0..6).map(|i| note_on(45 + i, 127, false, None, i as u64 + 1)).collect();
+        let one = render(&chord[..1], 1.0, 960);
+        let six = render(&chord, 1.0, 960);
+        assert_eq!(six[0], 0.0);
+        assert!(rms(&six) < rms(&one) * 1.65);
+        assert!(six.iter().all(|v| v.abs() < 0.045));
     }
 
     #[test]

@@ -22,6 +22,7 @@ mod pick_noise;
 mod plugins;
 mod preferences;
 mod preset;
+mod recording;
 mod score;
 mod soundfont;
 mod steel_string;
@@ -480,7 +481,7 @@ struct GpStudio {
     /// Plugin discovery, commands and the report window state.
     plugins: plugins::PluginPanel,
     /// Selected LINE-IN device.
-    linein_device: usize,
+    recorder: recording::Recorder,
     /// Playback dock and settings state.
     shell: ui_shell::ShellState,
     /// Persisted per-score mixer/view state.
@@ -524,10 +525,6 @@ impl GpStudio {
         ui_theme::setup_look(&cc.egui_ctx);
         let audio = audio::AudioEngine::new();
         let prefs = preferences::load();
-        // Populate the cached input-device list once at startup and preselect
-        // the host default input.
-        let _ = audio.linein_devices();
-        let linein_device = audio.linein_default_device().unwrap_or(0);
         let mut app = Self {
             library: load_library(),
             current: None,
@@ -572,7 +569,7 @@ impl GpStudio {
             preset_import: None,
             follow_key: None,
             plugins: plugins::PluginPanel::new(),
-            linein_device,
+            recorder: Default::default(),
             shell: ui_shell::ShellState::default(),
             prefs,
             prefs_dirty_at: None,
@@ -602,6 +599,7 @@ impl GpStudio {
         let app = self.prefs.app.clone();
         self.audio.set_facet_enabled(app.facet_enabled);
         self.audio.set_facet_params(db_to_linear(app.facet_gain_db.clamp(-12.0, 12.0)), app.facet_release_ms);
+        self.audio.set_auto_mix_amount(app.auto_mix_amount);
         self.audio.set_auto_mix(app.auto_mix);
         self.audio.set_overtone_amount(app.overtone_amount);
         self.audio.set_steel_string_amount(app.steel_string_amount);
@@ -609,9 +607,8 @@ impl GpStudio {
     }
 
     fn capture_pedal_settings(&mut self, lane: usize) {
-        let Some(doc) = &self.current else { return };
+        self.shell.board_preview = None;
         if !self.audio.lane_exists(lane) { return; }
-        let key = preferences::score_key(&doc.info.path);
         let board = preferences::TrackPedals {
             geoff: self.audio.uses_geoff(lane),
             slots: self.audio.pedal_slots(lane),
@@ -619,7 +616,12 @@ impl GpStudio {
             order: self.audio.pedal_chain_stems(lane),
             settings: self.audio.pedal_settings_snapshot(lane),
         };
-        self.prefs.score_pedals.entry(key).or_default().insert(lane, board);
+        if lane == audio::LIVE_BOARD {
+            self.prefs.linein_board = Some(board);
+        } else if let Some(doc) = &self.current {
+            let key = preferences::score_key(&doc.info.path);
+            self.prefs.score_pedals.entry(key).or_default().insert(lane, board);
+        }
     }
 
     fn open_dialog(&mut self, ctx: &egui::Context) {
@@ -766,7 +768,9 @@ impl GpStudio {
         } else {
             slots.iter().position(|enabled| *enabled)
         };
-        self.audio.linein_set_effect_track(linein_lane);
+        if self.audio.linein_params().effect_track != Some(audio::LIVE_BOARD) {
+            self.audio.linein_set_effect_track(linein_lane);
+        }
         self.restart_audio_epoch();
         self.apply_mix();
         self.reset_note_cursors();
@@ -1626,6 +1630,10 @@ impl GpStudio {
 impl eframe::App for GpStudio {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.recorder.active() {
+            self.recorder.poll();
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         self.handle_keys(&ctx);
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if let Some(path) = dropped.first() {
@@ -1642,6 +1650,7 @@ impl eframe::App for GpStudio {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.recorder.stop();
         // Last chance to persist debounced preference changes.
         if self.prefs_dirty_at.is_some() {
             self.prefs_dirty_at = None;
@@ -1913,7 +1922,7 @@ mod bend_tests {
             preset_import: None,
             follow_key: None,
             plugins: plugins::PluginPanel::new(),
-            linein_device: 0,
+            recorder: Default::default(),
             shell: ui_shell::ShellState::default(),
             prefs: preferences::Preferences::default(),
             prefs_dirty_at: None,
@@ -2112,6 +2121,21 @@ mod bend_tests {
         };
         for _ in 0..4 { frame(&mut app, false, 1100., vec![]); }
         let settings = app.shell.settings_rect.expect("settings button").center();
+        let plug = settings - egui::vec2(44., 0.);
+        click_at(&mut app, false, plug);
+        assert!(app.shell.linein_open);
+        let side = frame(&mut app, false, 1100., vec![]);
+        #[cfg(windows)]
+        if let Some(i) = app.audio.linein_default_device() {
+            let devices = app.audio.linein_devices();
+            let expected = crate::ui_widgets::truncate_chars(&devices[i], 31);
+            assert!(side.iter().any(|t| t.0 == expected), "selected ASIO driver not visible: {expected}");
+        }
+        for name in ["LINE-IN", "监听效果链", "干声录音"] {
+            assert!(side.iter().any(|t| t.0 == name && t.1.x > 780.), "missing {name}");
+        }
+        click_at(&mut app, false, plug);
+        assert!(!app.shell.linein_open);
         click_at(&mut app, false, settings);
         assert!(app.settings_open);
         app.settings_open = false;
@@ -2355,6 +2379,64 @@ mod bend_tests {
     }
 
     #[test]
+    fn welcome_scrolls_to_tenth_recent_score_only() {
+        let mut app = scheduling_fixture();
+        let info = app.current.take().unwrap().info;
+        for i in 1..=14 {
+            let mut doc = info.clone();
+            doc.title = format!("Recent {i}");
+            app.library.push(doc);
+        }
+        let ctx = egui::Context::default();
+        ui_theme::setup_look(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100., 680.));
+        let frame = |app: &mut GpStudio, events| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| app.shell_ui(ui));
+            output.textures_delta.clear();
+            output.shapes.into_iter().filter_map(|item| {
+                if let egui::Shape::Text(t) = item.shape {
+                    if item.clip_rect.contains(t.pos + t.galley.size() * 0.5) {
+                        return Some(t.galley.text().to_owned());
+                    }
+                }
+                None
+            }).collect::<Vec<_>>()
+        };
+        for _ in 0..3 { frame(&mut app, vec![]); }
+        let first = frame(&mut app, vec![]);
+        assert!(first.iter().any(|t|t=="Recent 1"));
+        assert!(!first.iter().any(|t|t=="逐轨混音" || t=="标准 MIDI 音源" || t=="LINE-IN 输入"));
+        for _ in 0..12 {
+            frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(500.,420.)),egui::Event::MouseWheel {
+                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.,-80.), modifiers: Default::default(),
+            }]);
+        }
+        let last = frame(&mut app,vec![]);
+        assert!(last.iter().any(|t|t=="Recent 10"), "{last:?}");
+        assert!(!last.iter().any(|t|t=="Recent 11"));
+        assert_eq!(app.library.len(),14);
+    }
+
+    #[test]
+    fn custom_chain_preferences_do_not_touch_the_score() {
+        if !cfg!(facet_linked) { return; }
+        let mut app = scheduling_fixture();
+        app.audio.load_score_lanes(&[true], None);
+        let original = app.audio.cabinet_settings(0).unwrap();
+        app.audio.ensure_live_board(None).unwrap();
+        let mut custom = original.clone();
+        custom.enabled = !original.enabled;
+        app.audio.set_cabinet(audio::LIVE_BOARD,custom.clone()).unwrap();
+        app.capture_pedal_settings(audio::LIVE_BOARD);
+        assert_eq!(app.prefs.linein_board.as_ref().unwrap().cabinet,custom);
+        assert!(app.prefs.score_pedals.is_empty());
+        assert_eq!(app.audio.cabinet_settings(0),Some(original));
+        app.audio.load_score_lanes(&[], None);
+        assert_eq!(app.audio.cabinet_settings(audio::LIVE_BOARD),Some(custom));
+    }
+
+    #[test]
     fn settings_fit_minimum_window_with_many_tracks() {
         use ui_shell::WorkspaceTab::*;
         let mut app = scheduling_fixture();
@@ -2371,7 +2453,7 @@ mod bend_tests {
         let ctx = egui::Context::default();
         ui_theme::setup_look(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100., 680.));
-        for tab in [Mixer, Practice, Tone, Score, Library, Input] {
+        for tab in [Mixer, Practice, Tone, Score, Library, Input, Plugins] {
             app.shell.tab = tab;
             for _ in 0..3 {
                 let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };

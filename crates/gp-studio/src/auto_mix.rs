@@ -13,7 +13,9 @@ const AIR_CROSSOVER_HZ: f32 = 4_200.0;
 /// Target RMS for the gentle level ride. Quiet passages receive at most
 /// +1.4 dB and loud ones at most -2.6 dB, avoiding the pumping caused by hard
 /// loudness normalisation.
-const LEVEL_TARGET: f32 = 0.18;
+// A neutral zone avoids chasing every small change in picking intensity.
+const LEVEL_LOW: f32 = 0.105;
+const LEVEL_HIGH: f32 = 0.18;
 const MIN_LEVEL_GAIN: f32 = 0.74;
 const MAX_LEVEL_GAIN: f32 = 1.18;
 const LEVEL_GATE_RMS: f32 = 0.006;
@@ -48,14 +50,15 @@ fn tau_coeff(tau_seconds: f32, rate: f32) -> f32 {
 #[derive(Clone, Copy, Debug)]
 pub struct AutoMix {
     pub enabled: bool,
+    pub amount: f32,
+    wet: f32,
+    ramp_step: f32,
     low_alpha: f32,
     air_alpha: f32,
-    level_attack: f32,
-    level_release: f32,
+    hp_norm: f32,
+    power_coeff: f32,
     gain_attack: f32,
     gain_release: f32,
-    tone_attack: f32,
-    tone_release: f32,
     tone_smooth: f32,
     width_smooth: f32,
     /// Exponentially averaged signal power (mean of L^2 and R^2).
@@ -79,16 +82,20 @@ pub struct AutoMix {
 impl AutoMix {
     pub fn new(sample_rate: u32) -> Self {
         let rate = sample_rate.max(1) as f32;
+        // Normalize the cascaded detector at Nyquist. Without this, the
+        // same upper harmonics read much quieter on 44.1 kHz devices.
+        let pole = (-std::f32::consts::TAU * (AIR_CROSSOVER_HZ / rate).min(0.45)).exp();
         Self {
             enabled: false,
             low_alpha: 1.0 - (-std::f32::consts::TAU * LOW_CROSSOVER_HZ / rate).exp(),
-            air_alpha: 1.0 - (-std::f32::consts::TAU * AIR_CROSSOVER_HZ / rate).exp(),
-            level_attack: tau_coeff(0.008, rate),
-            level_release: tau_coeff(0.18, rate),
-            gain_attack: tau_coeff(0.025, rate),
-            gain_release: tau_coeff(0.32, rate),
-            tone_attack: tau_coeff(0.045, rate),
-            tone_release: tau_coeff(0.18, rate),
+            air_alpha: 1.0 - pole,
+            hp_norm: ((1.0 + pole) / (2.0 * pole)).powi(2),
+            amount: 1.0,
+            wet: 0.0,
+            ramp_step: 1.0 / (0.020 * rate),
+            power_coeff: tau_coeff(0.085, rate),
+            gain_attack: tau_coeff(0.085, rate),
+            gain_release: tau_coeff(0.42, rate),
             tone_smooth: tau_coeff(0.16, rate),
             width_smooth: tau_coeff(0.35, rate),
             level_power: 0.0,
@@ -110,6 +117,7 @@ impl AutoMix {
     }
 
     pub fn reset(&mut self) {
+        self.wet = 0.0;
         self.level_power = 0.0;
         self.low_power = 0.0;
         self.high_power = 0.0;
@@ -129,24 +137,33 @@ impl AutoMix {
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         let n = left.len().min(right.len());
-        if !self.enabled || n == 0 {
-            return;
-        }
+        let target = if self.enabled { self.amount.clamp(0.0, 1.0) } else { 0.0 };
         for i in 0..n {
+            // A finite ramp returns to bit-exact bypass, even mid-block.
+            if target == 0.0 && self.wet <= self.ramp_step {
+                if self.wet > 0.0 { self.reset(); }
+                return;
+            }
+            self.wet += (target - self.wet).clamp(-self.ramp_step, self.ramp_step);
             let l = if left[i].is_finite() { left[i] } else { 0.0 };
             let r = if right[i].is_finite() { right[i] } else { 0.0 };
 
             // ---- stereo-linked RMS detector and slow level ride ----------------
             let power = 0.5 * (l * l + r * r);
-            let level_a = if power > self.level_power { self.level_attack } else { self.level_release };
-            self.level_power += level_a * (power - self.level_power);
+            // Integrate all bands with the same window. Asymmetric per-sample
+            // attack/release biases RMS towards peaks and skews band ratios.
+            self.level_power += self.power_coeff * (power - self.level_power);
             if self.level_power < 1.0e-12 { self.level_power = 0.0; }
             let rms = self.level_power.sqrt();
-            let target_gain = if rms > LEVEL_GATE_RMS {
-                (LEVEL_TARGET / rms).clamp(MIN_LEVEL_GAIN, MAX_LEVEL_GAIN)
+            // Fade out the lift near the noise floor and avoid compensating
+            // for a whole dynamic change with inverse gain.
+            let activity = ((rms - LEVEL_GATE_RMS) / 0.012).clamp(0.0, 1.0);
+            let correction = if rms > LEVEL_HIGH {
+                -0.60 * (1.0 - LEVEL_HIGH / rms)
             } else {
-                1.0
+                0.30 * (1.0 - rms / LEVEL_LOW).max(0.0)
             };
+            let target_gain = (1.0 + activity * correction).clamp(MIN_LEVEL_GAIN, MAX_LEVEL_GAIN);
             let gain_a = if target_gain < self.gain { self.gain_attack } else { self.gain_release };
             self.gain += gain_a * (target_gain - self.gain);
 
@@ -172,15 +189,13 @@ impl AutoMix {
             let first_hp_r = r - self.split_r;
             self.detect_hp_l += self.air_alpha * (first_hp_l - self.detect_hp_l);
             self.detect_hp_r += self.air_alpha * (first_hp_r - self.detect_hp_r);
-            let detect_high_l = first_hp_l - self.detect_hp_l;
-            let detect_high_r = first_hp_r - self.detect_hp_r;
+            let detect_high_l = (first_hp_l - self.detect_hp_l) * self.hp_norm;
+            let detect_high_r = (first_hp_r - self.detect_hp_r) * self.hp_norm;
 
             let low_p = 0.5 * (low_l * low_l + low_r * low_r);
             let high_p = 0.5 * (detect_high_l * detect_high_l + detect_high_r * detect_high_r);
-            let ta = if low_p > self.low_power { self.tone_attack } else { self.tone_release };
-            self.low_power += ta * (low_p - self.low_power);
-            let ta = if high_p > self.high_power { self.tone_attack } else { self.tone_release };
-            self.high_power += ta * (high_p - self.high_power);
+            self.low_power += self.power_coeff * (low_p - self.low_power);
+            self.high_power += self.power_coeff * (high_p - self.high_power);
             if self.low_power < 1.0e-12 { self.low_power = 0.0; }
             if self.high_power < 1.0e-12 { self.high_power = 0.0; }
 
@@ -188,13 +203,14 @@ impl AutoMix {
             let mut low_target = 0.0f32;
             let mut high_target = 0.0f32;
             let mut width_target = 1.0f32;
-            if rms > LEVEL_GATE_RMS {
+            if activity > 0.0 {
                 let total = self.level_power.max(1.0e-12);
                 let low_share = (self.low_power / total).sqrt();
                 let high_share = (self.high_power / total).sqrt();
                 low_target = -((low_share - LOW_SHARE_START).max(0.0) * LOW_SHARE_CUT)
                     .clamp(0.0, MAX_LOW_CUT);
-                if self.high_power.sqrt() > AIR_DETECT_FLOOR_RMS {
+                // Reject bass leakage and stop lifting treble on bright mixes.
+                if self.high_power > AIR_DETECT_FLOOR_RMS.powi(2) && high_share > 0.008 {
                     high_target = ((AIR_SHARE_FLOOR - high_share).max(0.0) * AIR_RESTORE)
                         .clamp(0.0, MAX_AIR_LIFT);
                 }
@@ -204,9 +220,9 @@ impl AutoMix {
                     width_target = 1.0 - t * (1.0 - NARROW_BASS_WIDTH);
                 }
             }
-            self.low_gain += self.tone_smooth * (low_target - self.low_gain);
-            self.high_gain += self.tone_smooth * (high_target - self.high_gain);
-            self.bass_width += self.width_smooth * (width_target - self.bass_width);
+            self.low_gain += self.tone_smooth * (activity * low_target - self.low_gain);
+            self.high_gain += self.tone_smooth * (activity * high_target - self.high_gain);
+            self.bass_width += self.width_smooth * (1.0 + activity * (width_target - 1.0) - self.bass_width);
 
             // ---- reconstruct ---------------------------------------------------
             let mid_l = self.air_l - low_l;
@@ -221,8 +237,8 @@ impl AutoMix {
             let or = (narrow_r * (1.0 + self.low_gain)
                 + mid_r
                 + high_r * (1.0 + self.high_gain)) * self.gain;
-            left[i] = soft_ceiling(ol);
-            right[i] = soft_ceiling(or);
+            left[i] = l + self.wet * (soft_ceiling(ol) - l);
+            right[i] = r + self.wet * (soft_ceiling(or) - r);
         }
     }
 }
@@ -411,6 +427,59 @@ mod tests {
         }
         assert_eq!(soft_ceiling(-2.0), -soft_ceiling(2.0));
         assert!(soft_ceiling(f32::NEG_INFINITY).abs() <= 1.22);
+    }
+
+    #[test]
+    fn strength_and_bypass_are_smooth_and_return_to_exact_dry() {
+        let mut mix = AutoMix::new(48_000);
+        mix.enabled = true;
+        let mut l = vec![0.45; 48000];
+        let mut r = l.clone();
+        mix.process(&mut l, &mut r);
+        let processed = l[47999];
+        assert!(processed < 0.35);
+        for (enabled, amount, expected) in [(true, 0.5, (0.45 + processed) * 0.5),
+                                             (false, 0.5, 0.45), (true, 0.0, 0.45)] {
+            mix.enabled = enabled;
+            mix.amount = amount;
+            l.fill(0.45);
+            r.fill(0.45);
+            mix.process(&mut l, &mut r);
+            assert!(l.windows(2).all(|x| (x[1] - x[0]).abs() < 0.001));
+            assert!((l[47999] - expected).abs() < 0.001);
+            if !enabled || amount == 0.0 { assert_eq!(l[1000], 0.45); }
+        }
+    }
+
+    #[test]
+    fn a_single_pick_peak_does_not_duck_the_next_note() {
+        for rate in [44100, 48000, 96000] {
+            let mut mix = AutoMix::new(rate);
+            mix.enabled = true;
+            let (mut l, mut r) = stereo_sine(720.0, 0.2, 1.2, rate);
+            l[rate as usize] = 1.0;
+            r[rate as usize] = 1.0;
+            mix.process(&mut l, &mut r);
+            assert!((mix.gain - 1.0).abs() < 0.005);
+        }
+    }
+
+    #[test]
+    fn quiet_harmonics_are_restored_consistently_without_lifting_noise() {
+        for rate in [44100, 48000, 96000] {
+            let mut mix = AutoMix::new(rate);
+            mix.enabled = true;
+            let (mut l, _) = stereo_sine(700.0, 0.025, 1.2, rate);
+            let (air, _) = stereo_sine(6000.0, 0.003, 1.2, rate);
+            for (x, h) in l.iter_mut().zip(air) { *x += h; }
+            let mut r = l.clone();
+            mix.process(&mut l, &mut r);
+            assert!((0.075..0.105).contains(&mix.high_gain), "{} Hz: {}", rate, mix.high_gain);
+            mix.reset();
+            let (mut l, mut r) = stereo_sine(6000.0, 0.004, 0.5, rate);
+            mix.process(&mut l, &mut r);
+            assert_eq!((mix.gain, mix.high_gain), (1.0, 0.0));
+        }
     }
 
     #[test]

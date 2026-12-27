@@ -18,11 +18,6 @@ pub enum WorkspaceTab {
     Library,
     Mixer,
     Input,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum InputView {
-    LineIn,
     Plugins,
 }
 
@@ -31,18 +26,21 @@ const SETTINGS: &[(WorkspaceTab, &str)] = &[
     (WorkspaceTab::Score, "谱面显示"),
     (WorkspaceTab::Mixer, "音轨与混音"),
     (WorkspaceTab::Tone, "音源与音色"),
-    (WorkspaceTab::Input, "输入与插件"),
+    (WorkspaceTab::Input, "LINE-IN 输入"),
+    (WorkspaceTab::Plugins, "插件"),
 ];
 
 /// Pure-UI state for the shell. Never touches audio state directly: panels set
 /// these flags and the frame-end reconciliation applies them through the
 /// existing mixer / reload / transport methods.
 pub struct ShellState {
+    pub board_preview: Option<crate::audio::BoardPreview>,
     pub tab: WorkspaceTab,
     resize_origin: f32,
     pub(crate) track_popup: Option<usize>,
     pub(crate) meters: dock::Meters,
-    pub input_view: InputView,
+    pub linein_open: bool,
+    pub route_error: Option<String>,
     pub reload: bool,
     pub reset_mix: bool,
     pub live_mix: bool,
@@ -61,6 +59,7 @@ pub struct ShellState {
 impl ShellState {
     pub fn reset_dock(&mut self) {
         self.track_popup = None;
+        self.board_preview = None;
         self.meters = Default::default();
     }
 }
@@ -69,10 +68,12 @@ impl Default for ShellState {
     fn default() -> Self {
         Self {
             tab: WorkspaceTab::Practice,
+            board_preview: None,
             resize_origin: 0.,
             track_popup: None,
             meters: Default::default(),
-            input_view: InputView::LineIn,
+            linein_open: false,
+            route_error: None,
             reload: false,
             reset_mix: false,
             live_mix: false,
@@ -145,7 +146,7 @@ fn transport_icon_button(ui: &mut egui::Ui, icon: Icon, active: bool, enabled: b
     if hovered {
         ui.painter().circle_filled(center, 15.5, Color32::from_white_alpha(if active { 60 } else { 36 }));
     }
-    paint_icon(ui.painter(), center, 17.0, icon, fg, 1.9);
+    paint_icon(ui.painter(), center, if icon == Icon::Input { 21.0 } else { 17.0 }, icon, fg, 1.9);
     if active {
         ui.painter().hline(rect.left() + 7.0..=rect.right() - 7.0, rect.bottom() - 3.0, Stroke::new(2.0, TRANSPORT_ACCENT));
     }
@@ -370,6 +371,9 @@ impl GpStudio {
         let ctx = ui.ctx().clone();
         workspace_style(ui);
         self.transport_panel(ui);
+        if self.shell.linein_open {
+            self.linein_sidebar(ui);
+        }
         self.settings_window(&ctx);
         egui::CentralPanel::default().frame(Frame::NONE.fill(STAGE).inner_margin(Margin::same(0))).show(ui, |ui| {
             self.stage(ui);
@@ -415,6 +419,19 @@ impl GpStudio {
                     transport_style(ui);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.;
+                        if self.recorder.active() {
+                            let t = self.recorder.seconds;
+                            let stop = RichText::new(format!("■  REC {:02}:{:02}", t / 60, t % 60)).monospace().color(RED);
+                            if ui.button(stop).on_hover_text("停止录音并保存 WAV").clicked() {
+                                self.recorder.stop();
+                            }
+                        } else if self.recorder.failed {
+                            if ui.button(RichText::new("录音异常").color(RED)).on_hover_text(&self.recorder.message).clicked() {
+                                self.shell.tab = WorkspaceTab::Input;
+                                self.settings_open = true;
+                                self.recorder.failed = false;
+                            }
+                        }
                         if self.current.is_some() {
                             if play_button(ui, self.playing)
                                 .on_hover_text("播放 / 暂停   Space")
@@ -428,7 +445,7 @@ impl GpStudio {
                             }
                             let total = self.total();
                             let timeline = &self.current.as_ref().unwrap().timeline;
-                            let width = (ui.available_width() - 312.).max(180.);
+                            let width = (ui.available_width() - 356.).max(180.);
                             if let Some(pos) = timeline_bar(ui, self.pos, timeline, width) {
                                 self.seek_to(pos);
                             }
@@ -460,6 +477,16 @@ impl GpStudio {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let settings = transport_icon_button(ui, Icon::Gear, false, true).on_hover_text("设置");
                             self.shell.settings_rect = Some(settings.rect);
+                            let plug = transport_icon_button(ui, Icon::Input, self.shell.linein_open, true)
+                                .on_hover_text("LINE-IN · 监听、效果链与录音");
+                            if self.audio.linein_is_running() {
+                                ui.painter().circle_filled(plug.rect.right_top() + Vec2::new(-3., 4.), 2.5, METER_GREEN);
+                            }
+                            if plug.clicked() {
+                                self.shell.linein_open = !self.shell.linein_open;
+                                self.shell.speed_popup_open = false;
+                                self.shell.metro_volume_open = false;
+                            }
                             if settings.clicked() {
                                 self.settings_open = true;
                             }
@@ -982,18 +1009,17 @@ impl GpStudio {
 
     // ------------------------------------------------------------- welcome
     fn welcome(&mut self, ui: &mut egui::Ui) {
-        let recent: Vec<(String, String, usize, String, std::path::PathBuf)> = self.library.iter().take(2).map(|d| {
-            (d.title.clone(), d.artist.clone(), d.bars, d.format.clone(), d.path.clone())
-        }).collect();
+        let recent = &self.library[..self.library.len().min(10)];
         let mut open_clicked = false;
         let mut pick: Option<std::path::PathBuf> = None;
 
+        let list_height = (ui.available_height() - 322.).clamp(116., 610.);
         egui::ScrollArea::vertical().id_salt("welcome-scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.with_layout(Layout::top_down(Align::Center), |ui| {
                 let avail = ui.available_width();
                 let w = (avail - 56.0).clamp(360.0, 720.0);
                 ui.add_space(((ui.available_height() - 470.0) * 0.26).clamp(20.0, 68.0));
-                ui.allocate_ui_with_layout(Vec2::new(w, 10.0), Layout::top_down(Align::Center), |ui| {
+                ui.allocate_ui_with_layout(Vec2::new(w, list_height + 224.), Layout::top_down(Align::Center), |ui| {
                     // emblem
                     let (badge, _) = ui.allocate_exact_size(Vec2::new(52.0, 52.0), Sense::hover());
                     ui.painter().circle_filled(badge.center(), 24.0, ACCENT);
@@ -1006,32 +1032,28 @@ impl GpStudio {
                     }
                     ui.add_space(24.0);
 
-                    // Feature names only.
-                    let gap = 10.0;
-                    let cw = ((w - gap * 2.0) / 3.0).floor();
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        welcome_feature(ui, cw, Icon::Mixer, "逐轨混音");
-                        welcome_feature(ui, cw, Icon::Tone, "标准 MIDI 音源");
-                        welcome_feature(ui, cw, Icon::Input, "LINE-IN 输入");
-                    });
-
                     if !recent.is_empty() {
-                        ui.add_space(22.0);
                         ui.horizontal(|ui| {
                             ui.set_width(w);
                             ui.label(eyebrow("最近乐谱", MUTED_2));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new(format!("{} 份", self.library.len())).size(10.5).color(FAINT));
+                                ui.label(RichText::new(format!("{} 份", recent.len())).size(10.5).color(FAINT));
                             });
                         });
                         ui.add_space(7.0);
-                        for (title, artist, bars, format, path) in &recent {
-                            if recent_row(ui, w, title, artist, *bars, format).clicked() {
-                                pick = Some(path.clone());
-                            }
-                            ui.add_space(6.0);
-                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("recent-scores")
+                            .max_height(list_height)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                let width = ui.available_width().min(w) - 10.;
+                                for doc in recent {
+                                    if recent_row(ui, width, &doc.title, &doc.artist, doc.bars, &doc.format).clicked() {
+                                        pick = Some(doc.path.clone());
+                                    }
+                                    ui.add_space(5.);
+                                }
+                            });
                     }
                     ui.add_space(18.0);
                 });
@@ -1097,7 +1119,8 @@ impl GpStudio {
                                 });
                                 self.mixer_panel(ui);
                             }
-                            WorkspaceTab::Input => self.input_panel(ui),
+                            WorkspaceTab::Input => self.linein_panel(ui),
+                            WorkspaceTab::Plugins => self.plugins_panel(ui),
                             WorkspaceTab::Tone => {
                                 egui::ScrollArea::vertical()
                                     .id_salt("tone")
@@ -1296,7 +1319,7 @@ impl GpStudio {
             ui.add_space(8.0);
             ui.label(bold("混音处理", 14.0, TEXT));
             ui.add_space(2.0);
-            ui.label(RichText::new("主总线自动响度与音色整理").size(11.5).color(MUTED));
+            ui.label(RichText::new("平衡乐器响度与频段，节拍器独立输出").size(11.5).color(MUTED));
             ui.add_space(10.0);
             let mut auto_mix = self.audio.auto_mix_enabled();
             if toggle_chip(ui, "智能混音", &mut auto_mix, true) {
@@ -1304,7 +1327,20 @@ impl GpStudio {
                 self.prefs.app.auto_mix = auto_mix;
                 changed = true;
             }
-            ui.add_space(6.0);
+            if auto_mix {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new("混音强度").size(11.5).color(TEXT_SOFT));
+                    let sw = (ui.available_width() - 52.0).max(80.0);
+                    let amount = &mut self.prefs.app.auto_mix_amount;
+                    if flat_slider(ui, amount, sw, 20.0, true, false).changed() {
+                        self.audio.set_auto_mix_amount(*amount);
+                        changed = true;
+                    }
+                    ui.label(mono(format!("{:.0}%", *amount * 100.0), 10.5, MUTED));
+                });
+            }
             ui.add_space(10.0);
             let mut overtone = self.prefs.app.overtone_amount.clamp(0.0, 1.0);
             ui.horizontal(|ui| {
@@ -1422,24 +1458,6 @@ impl GpStudio {
             }
         }
     }
-}
-
-fn welcome_feature(ui: &mut egui::Ui, width: f32, icon: Icon, title: &str) {
-    Frame::NONE
-        .fill(SURFACE_2)
-        .corner_radius(8)
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_width(width - 24.0);
-            ui.vertical(|ui| {
-                ui.set_width(width - 24.0);
-                let (tile, _) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::hover());
-                ui.painter().rect_filled(tile, 5.0, ACCENT_SOFT);
-                paint_icon(ui.painter(), tile.center(), 16.0, icon, ACCENT_HOVER, 1.7);
-                ui.add_space(6.0);
-                ui.label(bold(title, 13.5, TEXT));
-            });
-        });
 }
 
 fn recent_row(ui: &mut egui::Ui, width: f32, title: &str, artist: &str, bars: usize, format: &str) -> Response {

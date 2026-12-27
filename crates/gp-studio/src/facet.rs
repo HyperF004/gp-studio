@@ -252,13 +252,13 @@ pub struct FacetParams {
     /// harder instead of merely making the bus louder.
     pub gain_linear: f32,
     pub release_ms: f32,
-    /// Parallel tube-style overtone richness on the instrument DI, 0..=1.
+    /// Midrange overtone richness on the instrument DI, 0..=1.
     /// 0 is bit-exact bypass; the app default comes from preferences.
     pub overtone_amount: f32,
     /// Short plectrum/finger contact noise on explicit guitar attacks, 0..=1.
     pub pick_noise_amount: f32,
     /// Bright upper-partial layer inspired by steel-string hardness, 0..=1.
-    /// Runs after the tube overtones and before the rig; 0 is true bypass.
+    /// Runs after the presence band and before the rig; 0 is true bypass.
     pub steel_string_amount: f32,
 }
 
@@ -284,12 +284,12 @@ pub struct LaneEngine {
     pub geoff: Option<crate::geoff::Player>,
     /// Modal harmonic source shared by the Facet and sampled-guitar paths.
     harmonics: crate::harmonics::HarmonicSynth,
-    /// Adds upper partials to ordinary plucked notes (not score harmonics).
-    overtones: crate::overtones::OvertoneEnhancer,
+    /// Emphasizes upper partials to ordinary plucked notes (not score harmonics).
+    overtones: crate::overtones::ToneBand,
     /// Adds short pick-contact transients on explicit attacks.
     pick_noise: crate::pick_noise::PickNoise,
-    /// Adds the bright upper partials that give steel strings their hardness.
-    steel_string: crate::steel_string::SteelStringEnhancer,
+    /// Emphasizes the bright upper partials that give steel strings their hardness.
+    steel_string: crate::overtones::ToneBand,
     /// Reused event list with harmonic attacks/releases removed before feeding
     /// the ordinary pluck engine (so they are heard once, as overtones).
     non_harmonic_events: Vec<MidiEvent>,
@@ -424,9 +424,9 @@ impl LaneEngine {
                 .expect("built-in cabinet"),
             geoff: None,
             harmonics: Default::default(),
-            overtones: crate::overtones::OvertoneEnhancer::new(facet.sample_rate),
+            overtones: crate::overtones::ToneBand::overtones(facet.sample_rate),
             pick_noise: crate::pick_noise::PickNoise::new(facet.sample_rate),
-            steel_string: crate::steel_string::SteelStringEnhancer::new(facet.sample_rate),
+            steel_string: crate::overtones::ToneBand::steel(facet.sample_rate),
             non_harmonic_events: Vec::with_capacity(64),
             facet,
             pedals,
@@ -629,18 +629,16 @@ impl LaneEngine {
         // it adds musical upper partials to ordinary notes and feeds the same
         // DI trim/pedal/cabinet chain, never changing their notation or pitch.
         self.harmonics.process_add(events, &mut self.scratch_l[..frames], &mut self.scratch_r[..frames], rate);
-        // Sampled DI already carries the recording's plectrum transient, so it
-        // receives a lighter addition than the smoother physical-model DI.
-        let pick_scale = if self.geoff.is_some() { 0.65 } else { 1.0 };
-        self.pick_noise.process_add(events, &mut self.scratch_l[..frames], &mut self.scratch_r[..frames], params.pick_noise_amount * pick_scale);
-        self.overtones.process(&mut self.scratch_l[..frames], &mut self.scratch_r[..frames], params.overtone_amount);
-        // Steel-string character is a tonal layer, not another noise source:
-        // rectified upper strings generate bright partials which stay locked
-        // to the sounding notes. The sampled DI is already a real steel-string
-        // recording, so it receives a lighter parallel amount than the warm,
-        // low-order physical model.
-        let steel_scale = if self.geoff.is_some() { 0.6 } else { 1.0 };
-        self.steel_string.process(&mut self.scratch_l[..frames], &mut self.scratch_r[..frames], params.steel_string_amount * steel_scale);
+        // Keep the contact transient out of both presence bands. Sampled DI
+        // already includes the string shimmer and pick in the recording.
+        let sampled = self.geoff.is_some();
+        let steel = params.steel_string_amount * if sampled { 0.6 } else { 1.0 };
+        let pick = params.pick_noise_amount * if sampled { 0.65 } else { 1.0 };
+        let l = &mut self.scratch_l[..frames];
+        let r = &mut self.scratch_r[..frames];
+        self.overtones.process(l, r, params.overtone_amount);
+        self.steel_string.process(l, r, steel);
+        self.pick_noise.process_add(events, l, r, pick);
         if !self.pedals.is_empty() {
             for i in 0..frames {
                 self.scratch_l[i] = self.tighten_l.process(self.scratch_l[i], rate);
