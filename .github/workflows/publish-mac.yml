@@ -13,8 +13,9 @@ jobs:
       GH_REPO: HyperF004/gp-studio
     steps:
       - run: |
-          gh run download 53123651703 -n GPStudio-macOS
-          echo '25bdb56d00557e5a8902f70067c19171e61fc695dca412139d1f02b77c9c4f12  GPStudio-0.3.0-macOS-universal.zip' | sha256sum -c -
+          gh run download 53151247879 -n GPStudio-macOS
+          echo 'cab3570d749632a0128e7f65b491de131b5bbeb5992dd247107b117b2beeec7e  GPStudio-0.3.0-macOS-universal.zip' | sha256sum -c -
           unzip -t GPStudio-0.3.0-macOS-universal.zip
-          test "$(gh release view v0.3.0 --json isDraft --jq .isDraft)" = true
-          gh release upload v0.3.0 GPStudio-0.3.0-macOS-universal.zip
+          test "$(gh api repos/HyperF004/gp-studio/releases/tags/v0.3.0 --jq .id)" = 506348726
+          mv GPStudio-0.3.0-macOS-universal.zip GPStudio-0.3.0-macOS-universal-1318e1f.zip
+          gh release upload v0.3.0 GPStudio-0.3.0-macOS-universal-1318e1f.zip
