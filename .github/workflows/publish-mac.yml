@@ -4,7 +4,7 @@ on:
     branches: [codex/publish-mac-v0.3.0]
 permissions:
   actions: read
-  contents: read
+  contents: write
 jobs:
   windows:
     runs-on: ubuntu-latest
