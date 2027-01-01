@@ -262,10 +262,12 @@ impl Pitch {
     /// sharps. That is what the corpus shows Guitar Pro doing (only `''` and
     /// `'#'` occur, but flats are accepted on input).
     pub fn transpose(self, semitones: i32) -> Pitch {
-        let total = self.absolute() + semitones;
+        Self::from_absolute(self.absolute() + semitones, matches!(self.accidental, "b" | "bb"))
+    }
+
+    pub(crate) fn from_absolute(total: i32, prefer_flat: bool) -> Pitch {
         let octave = total.div_euclid(12);
         let pc = total.rem_euclid(12);
-        let prefer_flat = matches!(self.accidental, "b" | "bb");
         let (step, accidental) = spell(pc, prefer_flat);
         Pitch { step, accidental, octave }
     }
