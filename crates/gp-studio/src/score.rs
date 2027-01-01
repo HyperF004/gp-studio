@@ -398,7 +398,7 @@ fn build_track_audio(
         for slot in gp_render::staff_slots_of_track(layout, ti) {
           // One active tie map per voice index, persistent across performed bars.
           // Ties must stay independent for each hand, so start a fresh map per staff.
-          let mut ties: Vec<std::collections::HashMap<i32, usize>> = Vec::new();
+          let mut ties: Vec<std::collections::HashMap<(i32, i32), usize>> = Vec::new();
           // The source and destination can straddle a barline.
           let mut slides = std::collections::HashMap::new();
           for (instance, step) in timeline.order.iter().enumerate() {
@@ -489,16 +489,18 @@ fn build_track_audio(
                             });
                             continue;
                         }
+                        // Two strings can sustain the same pitch independently.
+                        let tie_key = (pitch, n.string);
                         if n.tie_destination {
                             // Continue an already sounding note: no second attack.
-                            if let Some(&idx) = ties[vi].get(&pitch) {
+                            if let Some(&idx) = ties[vi].get(&tie_key) {
                                 let end = beat_start + dur_sec;
                                 let sounding_until = pitch_notes[idx].start + pitch_notes[idx].dur;
                                 if end > sounding_until {
                                     pitch_notes[idx].dur = end - pitch_notes[idx].start;
                                 }
                                 if !n.tie_origin {
-                                    ties[vi].remove(&pitch);
+                                    ties[vi].remove(&tie_key);
                                 }
                                 continue;
                             }
@@ -597,9 +599,9 @@ fn build_track_audio(
                             expression::expand(&mut pitch_notes,event,n,voice,bi,&tuning,transposition)
                         };
                         if n.tie_origin {
-                            ties[vi].insert(pitch, idx);
+                            ties[vi].insert(tie_key, idx);
                         } else {
-                            ties[vi].remove(&pitch);
+                            ties[vi].remove(&tie_key);
                         }
                     }
                 }

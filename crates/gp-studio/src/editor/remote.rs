@@ -33,7 +33,7 @@ impl GpStudio {
                     Op::Redo
                 }
             }
-            "edit_tab" => operation(d, a)?,
+            "edit_tab" | "set_track" => operation(d, a)?,
             _ => bail!("Unsupported command"),
         };
         self.submit_edit(ctx, op);
@@ -51,6 +51,32 @@ fn operation(d: &score::LoadedDoc, a: &V) -> Result<Op> {
     let slot = *gp_render::staff_slots_of_track(&d.layout, ti)
         .first()
         .context("No staff")?;
+    if let Some(tuning) = a.get("tuning") {
+        ensure!(
+            a.as_object().unwrap().len() == 3,
+            "调弦请单独提交，不能同时修改混音或显示"
+        );
+        let pitches: Vec<i32> = serde_json::from_value(tuning.clone())?;
+        ensure!(
+            pitches.len() == tr.tuning.len(),
+            "调弦需要 {} 个空弦音高",
+            tr.tuning.len()
+        );
+        ensure!(pitches != tr.tuning, "调弦未变化");
+        ensure!(
+            pitches
+                .iter()
+                .all(|n| (0..=127).contains(&n.saturating_add(tr.capo))),
+            "变调夹后超出 MIDI 音域"
+        );
+        return Ok(Op::Edit(
+            Target {
+                slot,
+                ..Default::default()
+            },
+            Change::Retune { track: ti, pitches },
+        ));
+    }
     let measure = index(a, "measure");
     ensure!(measure < d.info.bars, "Unknown measure");
     let action = a["action"].as_str().unwrap_or("");
@@ -58,7 +84,7 @@ fn operation(d: &score::LoadedDoc, a: &V) -> Result<Op> {
         "put" => &[
             "string", "fret", "left", "right", "muted", "palm", "ring", "tap", "vibrato", "short",
         ],
-        "delete" | "bend_half" | "bend_full" => &["string"],
+        "delete" | "tie" | "untie" | "bend_half" | "bend_full" => &["string"],
         "duration" => &["denominator", "dots"],
         "tempo" => &["bpm"],
         "lyrics" | "text" => &["text"],
@@ -137,6 +163,59 @@ fn operation(d: &score::LoadedDoc, a: &V) -> Result<Op> {
                 fingers,
             }
         }
+        "tie" | "untie" => {
+            let voice_at = |m| d.score_model.bar_of(m, slot)?.voices.get(t.voice);
+            let beats = voice_at(measure).context("找不到声部")?;
+            let first = beats.get(t.beat).context("找不到起始节拍")?;
+            let next = if t.beat + 1 < beats.len() {
+                Target {
+                    beat: t.beat + 1,
+                    ..t
+                }
+            } else {
+                Target {
+                    measure: measure + 1,
+                    beat: 0,
+                    ..t
+                }
+            };
+            let second = voice_at(next.measure)
+                .and_then(|v| v.get(next.beat))
+                .context("没有下一拍")?;
+            let a = first
+                .notes
+                .iter()
+                .find(|n| n.string == string as i32)
+                .context("起始弦位没有音符")?;
+            let b = second
+                .notes
+                .iter()
+                .find(|n| n.string == string as i32)
+                .context("下一拍同弦没有音符")?;
+            let on = action == "tie";
+            if on {
+                ensure!(
+                    !first.rest
+                        && !second.rest
+                        && !a.dead
+                        && !b.dead
+                        && a.fret == b.fret
+                        && a.midi.zip(b.midi).is_none_or(|(x, y)| x == y),
+                    "延音线需要相邻的同弦同音高音符"
+                );
+                ensure!(!a.tie_origin && !b.tie_destination, "音符已连接延音线");
+            } else {
+                ensure!(
+                    a.tie_origin && b.tie_destination,
+                    "这两个音符之间没有延音线"
+                );
+            }
+            Change::Pair(
+                Box::new(Change::Note(Mark::Tie(true, on))),
+                next,
+                Box::new(Change::Note(Mark::Tie(false, on))),
+            )
+        }
         "delete" => Change::Delete,
         "rest" => Change::Rest,
         "duration" => Change::Rhythm {
@@ -149,7 +228,10 @@ fn operation(d: &score::LoadedDoc, a: &V) -> Result<Op> {
         },
         "insert_rest" => Change::InsertRest,
         "remove_beat" => Change::RemoveBeat,
-        "insert_bar" => Change::InsertBars { before: false, count: 1 },
+        "insert_bar" => Change::InsertBars {
+            before: false,
+            count: 1,
+        },
         "remove_bar" => Change::RemoveBars(1),
         "tempo" => Change::Tempo(Some(a["bpm"].as_u64().context("Missing bpm")? as u16)),
         "bend_half" => Change::Note(Mark::Bend(50)),

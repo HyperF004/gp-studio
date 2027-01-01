@@ -305,7 +305,7 @@ impl GpStudio {
                     }
                 }
             }
-            "set_track" => {
+            "set_track" if a.get("tuning").is_none() => {
                 let t = self
                     .mix
                     .get_mut(index(a, "track"))
@@ -485,5 +485,126 @@ mod tests {
             app.read_measures(&read).unwrap()["measures"][0]["beats"][0]["notes"],
             json!([])
         );
+    }
+    #[test]
+    fn retune_and_tie_across_bars_roundtrip() {
+        let mut app = crate::bend_tests::scheduling_fixture();
+        let ctx = egui::Context::default();
+        app.mcp.write = true;
+        app.command(&ctx, "new_score", &json!({"revision":app.revision()}))
+            .unwrap();
+        let edit = |app: &mut GpStudio, name: &str, mut args: V| {
+            args["revision"] = json!(app.revision());
+            run(&ctx, app, name, &args);
+        };
+        let tuning = json!([38, 45, 50, 55, 59, 64]);
+        let read = |app: &GpStudio| {
+            app.read_measures(&json!({"track":1,"measure":2})).unwrap()["measures"][0]["beats"][0]
+                ["notes"][0]
+                .clone()
+        };
+        for (m, b) in [(1, 4), (2, 1), (2, 2)] {
+            edit(
+                &mut app,
+                "edit_tab",
+                json!({"action":"put","track":1,"measure":m,"beat":b,"string":6,"fret":2}),
+            );
+        }
+        for (m, b) in [(1, 4), (2, 1)] {
+            edit(
+                &mut app,
+                "edit_tab",
+                json!({"action":"tie","track":1,"measure":m,"beat":b,"string":6}),
+            );
+        }
+        assert_eq!(read(&app)["tie_in"], true);
+        assert_eq!(read(&app)["tie_out"], true);
+        edit(&mut app, "set_track", json!({"track":1,"tuning":tuning}));
+        assert_eq!(app.status()["tracks"][0]["tuning"], tuning);
+        assert_eq!(read(&app)["midi"], 40);
+        assert_eq!(read(&app)["fret"], 2);
+        let doc = app.current.as_ref().unwrap();
+        let saved = doc.source.export().unwrap();
+        let reopened =
+            crate::score::from_bytes(&doc.info.path, std::sync::Arc::from(saved.as_ref())).unwrap();
+        assert_eq!(
+            reopened.score_model.tracks[0].tuning,
+            vec![38, 45, 50, 55, 59, 64]
+        );
+        let n = &reopened.score_model.bar_of(1, 0).unwrap().voices[0][0].notes[0];
+        assert!(n.tie_origin && n.tie_destination);
+        assert_eq!(reopened.tracks_audio[0].notes.len(), 1);
+        assert_eq!(reopened.tracks_audio[0].notes[0].pitches[0].midi, 40);
+        edit(&mut app, "history", json!({"action":"undo"}));
+        assert_eq!(read(&app)["midi"], 42);
+        edit(&mut app, "history", json!({"action":"redo"}));
+        assert_eq!(read(&app)["midi"], 40);
+        edit(
+            &mut app,
+            "edit_tab",
+            json!({"action":"untie","track":1,"measure":1,"beat":4,"string":6}),
+        );
+        assert_eq!(read(&app)["tie_in"], false);
+        assert_eq!(read(&app)["tie_out"], true);
+        assert_eq!(app.current.as_ref().unwrap().tracks_audio[0].notes.len(), 2);
+    }
+    #[test]
+    fn invalid_retunes_and_ties_leave_no_partial_changes() {
+        let mut app = crate::bend_tests::scheduling_fixture();
+        let ctx = egui::Context::default();
+        app.mcp.write = true;
+        app.command(&ctx, "new_score", &json!({"revision":app.revision()}))
+            .unwrap();
+        for b in 1..=2 {
+            let put = json!({"action":"put","track":1,"measure":1,"beat":b,"string":1,"fret":b,"revision":app.revision()});
+            run(&ctx, &mut app, "edit_tab", &put);
+        }
+        let rev = app.revision();
+        for arr in [
+            json!([38]),
+            json!([38, 45, 50, 55, 59, 128]),
+            json!([38, 45, 50, 55, 59, 1.5]),
+        ] {
+            assert!(app
+                .command(
+                    &ctx,
+                    "set_track",
+                    &json!({"track":1,"revision":rev,"tuning":arr})
+                )
+                .is_err());
+        }
+        assert!(app
+            .command(
+                &ctx,
+                "set_track",
+                &json!({"track":1,"revision":rev,"tuning":[38,45,50,55,59,64],"mute":true})
+            )
+            .is_err());
+        for b in [1, 2, 3] {
+            assert!(app.command(&ctx,"edit_tab",&json!({"action":"tie","track":1,"measure":1,"beat":b,"string":1,"revision":rev})).is_err());
+        }
+        assert!(!app.shell.editor.busy());
+        assert_eq!(rev, app.revision());
+    }
+
+    #[test]
+    fn same_pitch_ties_keep_strings_independent() {
+        let mut app = crate::bend_tests::scheduling_fixture();
+        let ctx = egui::Context::default();
+        app.mcp.write = true;
+        app.command(&ctx, "new_score", &json!({"revision":app.revision()}))
+            .unwrap();
+        for (string, fret) in [(1, 0), (2, 5)] {
+            for beat in [1, 2] {
+                let put = json!({"action":"put","track":1,"measure":1,"beat":beat,"string":string,"fret":fret,"revision":app.revision()});
+                run(&ctx, &mut app, "edit_tab", &put);
+            }
+            let tie = json!({"action":"tie","track":1,"measure":1,"beat":1,"string":string,"revision":app.revision()});
+            run(&ctx, &mut app, "edit_tab", &tie);
+        }
+        let events = &app.current.as_ref().unwrap().tracks_audio[0].notes;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].pitches.len(), 2);
+        assert!(events[0].pitches.iter().all(|p| p.midi == 64));
     }
 }

@@ -5,6 +5,7 @@ use anyhow::{ensure, Context, Result};
 
 mod ranges;
 mod tracks;
+mod tuning;
 pub use tracks::TrackSource;
 pub use ranges::BarClip;
 pub const MAX_INSERT_BARS: usize = 256;
@@ -32,6 +33,7 @@ pub struct Target {
 #[derive(Clone)]
 pub enum Change {
     Pair(Box<Change>, Target, Box<Change>),
+    Retune { track: usize, pitches: Vec<i32> },
     Put {
         fret: i32,
         open: i32,
@@ -748,6 +750,9 @@ impl Patch<'_> {
     }
 }
 pub fn edit(source: &[u8], t: Target, action: Change) -> Result<Vec<u8>> {
+    if let Change::Retune { track, pitches } = action {
+        return tuning::apply(source, track, t.slot, &pitches);
+    }
     if let Change::AddTrack {name,instrument}=action {return tracks::add(source,&name,instrument);}
     if let Change::ExtendBar = action {
         return ranges::extend(source, t);
@@ -1244,10 +1249,16 @@ impl Patch<'_> {
     fn finish(mut self) -> Result<Vec<u8>> {
         self.edits.sort_by_key(|e| e.0);
         let source = self.source;
-        let mut out = source.to_vec();
-        for (a, b, text) in self.edits.into_iter().rev() {
-            out.splice(a..b, text.bytes());
+        // Retuning may replace thousands of notes. Copy each unchanged span once.
+        let mut out = Vec::with_capacity(source.len());
+        let mut cursor = 0;
+        for (a, b, text) in self.edits {
+            ensure!(cursor <= a && a <= b && b <= source.len(), "GPIF 编辑范围冲突");
+            out.extend_from_slice(&source[cursor..a]);
+            out.extend_from_slice(text.as_bytes());
+            cursor = b;
         }
+        out.extend_from_slice(&source[cursor..]);
         Ok(out)
     }
 }

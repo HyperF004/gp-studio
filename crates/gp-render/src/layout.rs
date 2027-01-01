@@ -937,8 +937,9 @@ pub fn render_page(
                                     last_chord = Some(name);
                                 }
                             }
+                            let lyric_offset = if staff.tab && beat.tuplet.is_some() { 5.0 } else { 4.5 };
                             for (text,y,class) in [(labels.join(" "),line_ys[0]-space*2.6,"annotation"),
-                                (beat.lyric.clone(),line_ys[line_ys.len()-1]+space*4.5,"lyric")] {
+                                (beat.lyric.clone(),line_ys[line_ys.len()-1]+space*lyric_offset,"lyric")] {
                                 if !text.is_empty(){items.push(Item::Text{x,y,size_mm:space*0.86,text,anchor:"start",class,
                                     data:vec![("mb",mb.to_string()),("beat",bi.to_string()),("system",s.to_string())]})}
                             }
@@ -1317,6 +1318,9 @@ fn tab_block_metrics(beat: &BeatModel, x: f64, x_end: f64, space: f64, line_ys: 
         .iter()
         .map(|n| fret_width(n, space))
         .fold(0.0, f64::max);
+    let widest = if circled_tab_value(beat) {
+        2.0 * long_fret_radius(&beat.notes[0], space)
+    } else { widest };
     let slot = (x_end - x).max(0.0);
     let anchor_y = beat
         .notes
@@ -2022,6 +2026,19 @@ fn draw_beat(
             };
             let (text_x, block_width, _) = tab_block
                 .unwrap_or((x, fret_width(n, space), line_ys.last().copied().unwrap_or(y)));
+            // A single long value has room for the GP-style open outline.
+            // Keep stacked chord digits and technique marks unobstructed.
+            if circled_tab_value(beat) {
+                items.push(Item::Ellipse {
+                    cx: text_x,
+                    cy: y + baseline_shift - 0.36 * fret_size_mm(space),
+                    rx: long_fret_radius(n, space),
+                    ry: 0.54 * fret_size_mm(space),
+                    filled: false,
+                    class: "tab-long-value",
+                    data: vec![("mb", mb.to_string()), ("beat", beat_index.to_string())],
+                });
+            }
             items.push(Item::Text {
                 x: text_x,
                 y: y + baseline_shift,
@@ -2095,10 +2112,8 @@ fn draw_beat(
                 midi: n.midi.or(n.fret),
                 slide: n.slide,
             });
-            // Tablature carries no noteheads, so the **stem is the only cue for
-            // the note value**. GP8 draws it from the note's own string line down
-            // to one common rhythm baseline below the staff, so every stem in a
-            // bar ends on the same y and stays attached to its number.
+            // A half note has a detached stroke on the rhythm baseline.
+            // Quarter and shorter stems reach the lowest fret of the chord.
             if !stem_drawn && nominal < 4.0 - 1e-9 {
                 let bottom = line_ys.last().copied().unwrap_or(y);
                 // Common baseline: measured on GP8's own export at 2.5 staff
@@ -2108,13 +2123,14 @@ fn draw_beat(
                 // Start below the digit's baseline, not at the string line:
                 // the glyph hangs 0.856 mm below the line, so starting at the
                 // line would cut through the centre of the number.
-                let start_y = beat
-                    .notes
-                    .iter()
-                    .filter_map(|n| line_ys.get(tab_line(n.string, line_ys.len())).copied())
-                    .fold(y, f64::max)
-                    + baseline_shift
-                    + 0.20 * space;
+                let start_y = if nominal >= 2.0 - 1e-9 {
+                    baseline - space
+                } else {
+                    beat.notes.iter()
+                        .filter_map(|n| line_ys.get(tab_line(n.string, line_ys.len())).copied())
+                        .fold(y, f64::max)
+                        + baseline_shift + 0.20 * space
+                };
                 // The stem is centred on the number, like GP8: the number sits
                 // above the string line, so the stem starts below it and never
                 // crosses the glyph.
@@ -2165,12 +2181,13 @@ fn draw_beat(
                 tie_destination: n.tie_destination,
                 is_rest: false,
             });
+            let tie_width = if beat.notes.len() == 1 { block_width } else { fret_width(n, space) };
             push_tie(
                 ties,
                 n,
                 format!("s{}", n.string),
-                text_x - fret_width(n, space) * 0.5,
-                fret_width(n, space),
+                text_x - tie_width * 0.5,
+                tie_width,
                 slot_end,
                 y,
                 true,
@@ -2642,24 +2659,24 @@ fn draw_tuplet_marks(
         let group_len = num as usize;
         let mut start = i;
         while start < run_end {
-            let end = (start + group_len).min(run_end);
+            let end = start.saturating_add(group_len).min(run_end);
             // Collect the stems belonging to this group (rests have none).
             let group_spans: Vec<&StemSpan> = spans
                 .iter()
                 .filter(|s| s.beat >= start && s.beat < end)
                 .collect();
-            let x = if let (Some(a), Some(b)) = (group_spans.first(), group_spans.last()) {
-                if group_spans.len() >= 2 {
-                    (a.x + b.x) * 0.5
-                } else {
-                    a.x + space * 0.9
-                }
-            } else if let (Some(a), Some(b)) = (marks.get(start), marks.get(end - 1)) {
-                (a.x_mm + b.x_end_mm) * 0.5 + if tab { 0.0 } else { -space * 0.4 }
-            } else {
+            // Include rests at either end in the bracket, even without stems.
+            let anchor = |index: usize| {
+                group_spans.iter().find(|s| s.beat == index).map(|s| s.x)
+                    .or_else(|| marks.get(index).map(|m| {
+                        if m.centered { (m.x_mm + m.x_end_mm) * 0.5 } else { m.x_mm }
+                    }))
+            };
+            let (Some(left), Some(right)) = (anchor(start), anchor(end - 1)) else {
                 start = end;
                 continue;
             };
+            let x = (left + right) * 0.5;
             let y = if tab {
                 // TAB stems hang below the strings; the number goes underneath
                 // the lowest stem tip / beam stack so it never touches digits.
@@ -2668,7 +2685,7 @@ fn draw_tuplet_marks(
                     .map(|s| s.y_end + (s.beams.saturating_sub(1) as f64) * 0.75 * space)
                     .fold(f64::NEG_INFINITY, f64::max);
                 if bottom.is_finite() {
-                    bottom + space * 1.25
+                    bottom + space * 1.45
                 } else {
                     last_line + 3.75 * space
                 }
@@ -2679,7 +2696,7 @@ fn draw_tuplet_marks(
                             .iter()
                             .map(|s| s.y_end + (s.beams.saturating_sub(1) as f64) * 0.75 * space)
                             .fold(f64::NEG_INFINITY, f64::max);
-                        bottom + space * 1.15
+                        bottom + space * 1.45
                     }
                     Some(stems::StemDirection::Up) => {
                         let top = group_spans.iter().map(|s| s.y_end).fold(f64::INFINITY, f64::min);
@@ -2689,10 +2706,25 @@ fn draw_tuplet_marks(
                     None => first_line - space * 1.4,
                 }
             };
+            let size = (space * 1.25).max(1.2);
+            let down = tab || matches!(group_spans.first().map(|s| s.direction), Some(stems::StemDirection::Down));
+            let mid = y - size * 0.36;
+            let gap = (0.22 + 0.33 * num.to_string().len() as f64) * size;
+            if right - left > 2.0 * (gap + 0.2 * space) {
+                for (edge, inner) in [(left, x - gap), (right, x + gap)] {
+                    let hook = if down { -0.36 } else { 0.36 };
+                    items.push(Item::Polyline {
+                        points: vec![(edge, mid + hook * space), (edge, mid), (inner, mid)],
+                        width_mm: space * 0.095,
+                        class: "tuplet-bracket",
+                        data: vec![("mb", mb.to_string()), ("beat", start.to_string())],
+                    });
+                }
+            }
             items.push(Item::Text {
                 x,
                 y,
-                size_mm: (space * 1.05).max(1.2),
+                size_mm: size,
                 text: num.to_string(),
                 anchor: "middle",
                 class: "tuplet",
@@ -2710,13 +2742,22 @@ fn draw_tuplet_marks(
     }
 }
 
-fn beam_join(beat:Option<&BeatModel>,same_group:bool)->bool{
-    match beat.and_then(|b|b.beam.as_deref()){
-        Some("Begin"|"Continue")=>true,
-        Some("End")=>false,
-        _=>same_group,
+/// Explicit breaks take priority. Automatic beams follow the same groups as
+/// the tuplet brackets even when the group straddles a metrical boundary.
+fn beam_join(voice: &[BeatModel], left: usize, same_bucket: bool) -> bool {
+    let Some(beat) = voice.get(left) else { return same_bucket };
+    match beat.beam.as_deref() {
+        Some("Begin" | "Continue") => return true,
+        Some("End") => return false,
+        _ => {}
     }
+    let next = voice.get(left + 1).and_then(|b| b.tuplet);
+    if beat.tuplet != next { return false; }
+    let Some((num, _)) = next.filter(|(n, _)| *n > 0) else { return same_bucket };
+    let run_len = voice[..=left].iter().rev().take_while(|b| b.tuplet == next).count();
+    run_len % num as usize != 0
 }
+
 fn draw_beams(
     voice:&[BeatModel],
     items: &mut Vec<Item>,
@@ -2745,7 +2786,7 @@ fn draw_beams(
         while j + 1 < spans.len()
             && spans[j + 1].beams > 0
             && spans[j + 1].beat == spans[j].beat + 1
-            && beam_join(voice.get(spans[j].beat),bucket(spans[j+1].onset)==bucket(spans[j].onset))
+            && beam_join(voice, spans[j].beat, bucket(spans[j+1].onset)==bucket(spans[j].onset))
         {
             j += 1;
         }
@@ -2755,8 +2796,6 @@ fn draw_beams(
             continue;
         }
 
-        let x1 = spans[i].x;
-        let x2 = spans[j].x;
         let level = spans[i..=j].iter().map(|s| s.beams).max().unwrap_or(0);
         let direction = spans[i].direction;
         // Notation: beams are horizontal, so all stems of the group must reach
@@ -2795,57 +2834,69 @@ fn draw_beams(
         } else {
             direction.sign()
         };
-        // Rolled back to the pre-syncopation engraving: every beam level spans
-        // the complete beamed group. The later per-level partial-beam rewrite
-        // made the apparent note values disagree with the written durations, so
-        // it is intentionally absent here; timing data itself stays untouched.
+        let thickness = if stack_away { style.stroke_spaces * space * 3.0 } else { 0.5 * space };
+        let gap = stack_sign * style.beam_gap_spaces * space;
+        let stroke = style.stroke_spaces * space;
+
+        // Each level joins only consecutive stems that carry that value.
+        // An isolated higher level gets a short hook, never a full bridge.
         for k in 0..level {
-            // Horizontal beams (beam_slope_max = 0), so every stem end shares a
-            // y; extra beams stack toward the notehead the way flags do.
-            // Notated staff: extra beams go toward the noteheads (engraving
-            // rule). Tablature: they stack away from the staff, which is what
-            // every tab engine draws and what reads as a rhythm block.
-            let y = beam_y + stack_sign * k as f64 * style.beam_gap_spaces * space;
-            let thickness = if stack_away {
-                style.stroke_spaces * space * 3.0
-            } else {
-                0.5 * space
-            };
-            items.push(Item::Rect {
-                x: x1,
-                y: y - thickness * 0.5,
-                w: (x2 - x1).max(style.stroke_spaces * space),
-                h: thickness,
-                class: "beam",
-                data: vec![
-                    ("mb", mb.to_string()),
-                    ("beat", spans[i].beat.to_string()),
-                    ("level", k.to_string()),
-                ],
-            });
+            let mut first = i;
+            while first <= j {
+                if spans[first].beams <= k {
+                    first += 1;
+                    continue;
+                }
+                let mut last = first;
+                while last < j && spans[last + 1].beams > k {
+                    last += 1;
+                }
+                let mut x1 = spans[first].x;
+                let mut x2 = spans[last].x;
+                if first == last {
+                    // Point inward at group edges. Within a group prefer the
+                    // neighbour sharing more levels, then the metrical pair.
+                    let right = first == i || (first < j && {
+                        let before = spans[first - 1].beams;
+                        let after = spans[first + 1].beams;
+                        let unit = 1.0 / (1usize << k) as f64;
+                        after > before || (after == before
+                            && (spans[first].onset / unit + 1e-8).fract() < 0.5)
+                    });
+                    let neighbor = if right { first + 1 } else { first - 1 };
+                    let len = (1.15 * space).min((spans[neighbor].x - x1).abs() * 0.4);
+                    if right { x2 += len; } else { x1 -= len; }
+                }
+                items.push(Item::Rect {
+                    x: x1,
+                    y: beam_y + gap * k as f64 - thickness * 0.5,
+                    w: (x2 - x1).max(stroke),
+                    h: thickness,
+                    class: "beam",
+                    data: vec![
+                        ("mb", mb.to_string()),
+                        ("beat", spans[first].beat.to_string()),
+                        ("level", k.to_string()),
+                    ],
+                });
+                first = last + 1;
+            }
         }
-        // Close the beam stack at both ends. Stems stop at the *first* beam, so
-        // without a cap the lower beams of a 16th/32nd group end in mid-air; an
-        // engraver draws the outer stems through the whole stack.
-        let stack_end = beam_y
-            + stack_sign * (level.saturating_sub(1)) as f64 * style.beam_gap_spaces * space;
-        let cap_thickness = if stack_away {
-            style.stroke_spaces * space * 3.0
-        } else {
-            0.5 * space
-        };
-        let top = stack_end.min(beam_y) - cap_thickness * 0.5;
-        let bottom = stack_end.max(beam_y) + cap_thickness * 0.5;
-        for (side, x) in [("left", x1), ("right", x2)] {
+        // TAB beams stack away from the fret. Extend each stem only as
+        // far as its own last beam, including stems inside a mixed group.
+        for (index, stem) in spans[i..=j].iter().enumerate() {
+            let side = if index == 0 { "left" } else if i + index == j { "right" }
+                else if stack_away && stem.beams > 1 { "inner" } else { continue };
+            let extension = gap * (stem.beams - 1) as f64;
             items.push(Item::Rect {
-                x: x - style.stroke_spaces * space * 0.5,
-                y: top,
-                w: style.stroke_spaces * space,
-                h: bottom - top,
+                x: stem.x - stroke * 0.5,
+                y: beam_y + extension.min(0.0) - thickness * 0.5,
+                w: stroke,
+                h: extension.abs() + thickness,
                 class: "beam-end",
                 data: vec![
                     ("mb", mb.to_string()),
-                    ("beat", spans[i].beat.to_string()),
+                    ("beat", stem.beat.to_string()),
                     ("side", side.to_string()),
                 ],
             });
@@ -2882,10 +2933,10 @@ fn beam_group_quarters(time: Option<&str>) -> f64 {
 }
 
 /// Flags for a stem that is not beamed. Notation uses the real SMuFL flag
-/// glyphs from Bravura; TAB keeps its simple tapered hooks.
+/// glyphs from Bravura. Scale the isolated TAB eighth to clear the low string.
 fn draw_flags(items: &mut Vec<Item>, span: &StemSpan, space: f64, mb: usize, opts: &RenderOptions, tab: bool) {
     let style = &opts.stems;
-    if !tab {
+    if !tab || span.beams == 1 {
         if let Some(code) = glyphs::flag_for(span.beams, span.direction.sign() < 0.0) {
             items.push(Item::Glyph {
                 code,
@@ -2893,7 +2944,7 @@ fn draw_flags(items: &mut Vec<Item>, span: &StemSpan, space: f64, mb: usize, opt
                 // so the flag grows out of the centre of the stem line.
                 x: span.x - style.stroke_spaces * 0.5 * space,
                 y: span.y_end,
-                space_mm: space,
+                space_mm: if tab { 0.72 * space } else { space },
                 rotate_deg: 0.0,
                 class: "flag",
                 data: vec![
@@ -2966,6 +3017,19 @@ pub(super) fn bend_tail_offset(n: &NoteModel, space: f64) -> f64 {
     fret_width(n, space) * 0.5 + (0.12 + 0.5 * finger_label(n).len() as f64) * space
 }
 
+fn circled_tab_value(beat: &BeatModel) -> bool {
+    beat.nominal_quarters() >= 2.0 - 1e-9 && beat.notes.len() == 1 && {
+        let n = &beat.notes[0];
+        n.fret.is_some() && !n.dead && !n.ghost && !n.tie_destination
+            && n.harmonic.is_none() && n.bend.is_none() && n.slide.is_none()
+            && !n.accent.is_staccato() && finger_label(n).is_empty()
+    }
+}
+
+fn long_fret_radius(n: &NoteModel, space: f64) -> f64 {
+    fret_ink_half(n, space) + 0.26 * fret_size_mm(space)
+}
+
 /// A chord shares one centre. Keep a small gap between adjacent outlines.
 pub fn tab_slot_min_mm(beat: &BeatModel, space: f64) -> f64 {
     if beat.rest || (beat.notes.is_empty() && !beat.dead_slapped) {
@@ -2974,6 +3038,10 @@ pub fn tab_slot_min_mm(beat: &BeatModel, space: f64) -> f64 {
     }
     if beat.notes.is_empty() || (beat.slashed && !beat.notes.iter().any(|n| n.tie_destination)) {
         return 1.2 * space;
+    }
+    if circled_tab_value(beat) {
+        let dot_room = beat.dots.clamp(0, 2) as f64 * 1.2;
+        return 2.0 * long_fret_radius(&beat.notes[0], space) + (0.42 + dot_room) * space;
     }
     let widest = beat.notes.iter().map(|n| fret_width(n, space)+finger_label(n).len() as f64*space).fold(0.0, f64::max);
     // The bend lives to the right of the centred fret, not above the whole slot.
@@ -3331,7 +3399,7 @@ fn notation_stem_directions(
                 break;
             }
             let bj_bucket = (onsets[j] / group_q + 1e-9).floor() as i64;
-            if j>i && !beam_join(voice.get(j-1),bj_bucket==(onsets[j-1]/group_q+1e-9).floor() as i64){break;}
+            if j>i && !beam_join(voice, j-1, bj_bucket==(onsets[j-1]/group_q+1e-9).floor() as i64){break;}
             indices.push(j);
             j += 1;
         }
@@ -3450,7 +3518,7 @@ fn notation_has_beam_neighbor(
             && !bj.notes.is_empty()
             && nj < 4.0 - 1e-9
             && stems::beam_count(nj) > 0
-            && beam_join(voice.get(j.min(i)),bucket(onsets[j]) == target)
+            && beam_join(voice, j.min(i), bucket(onsets[j]) == target)
     };
     (i > 0 && good(i - 1)) || (i + 1 < voice.len() && good(i + 1))
 }
@@ -4068,27 +4136,55 @@ mod tests {
     }
 
     #[test]
-    fn syncopated_beams_keep_the_rolled_back_full_group_engraving() {
-        let span = |beat: usize, x: f64, beams: usize, onset: f64| StemSpan {
-            beat, x, y_end: 20.0, direction: stems::StemDirection::Down, beams, onset,
-        };
-        // One quarter-note group: 16th (2 beams), 8th (1 beam), 16th (2 beams).
-        let spans = [span(0, 10.0, 2, 0.0), span(1, 22.0, 1, 0.25), span(2, 34.0, 2, 0.5)];
-        let mut items = Vec::new();
-        draw_beams(&[],&mut items, &spans, 1.0, 1.5, 7, &RenderOptions::default(), true);
-        let beams: Vec<(usize, f64, f64)> = items.iter().filter_map(|item| {
-            let Item::Rect { class: "beam", x, w, data, .. } = item else { return None };
-            assert!(!data.iter().any(|(k, _)| *k == "partial"), "partial beam rewrite stays rolled back");
-            let level = data.iter().find(|(k, _)| *k == "level")?.1.parse().ok()?;
-            Some((level, *x, *w))
-        }).collect();
-        assert_eq!(beams.len(), 2, "both beam levels belong to the whole group");
-        assert!(beams.iter().all(|(_, x, w)| (*x - 10.0).abs() < 1e-6 && (*w - 24.0).abs() < 1e-6));
-        let ends: Vec<_> = items.iter().filter_map(|item| {
-            let Item::Rect { class: "beam-end", data, .. } = item else { return None };
-            Some(data.iter().find(|(k, _)| *k == "beat")?.1.as_str())
-        }).collect();
-        assert_eq!(ends, vec!["0", "0"], "only the outer stems are capped");
+    fn consecutive_triplets_keep_separate_beams_and_respect_manual_breaks() {
+        let mut beat = tab_test_beat(1, false);
+        beat.tuplet = Some((3, 2));
+        let mut beats = vec![beat; 6];
+        assert!(beam_join(&beats, 1, false));
+        assert!(!beam_join(&beats, 2, true));
+        assert!(beam_join(&beats, 3, false));
+        beats[3].beam = Some("End".into());
+        assert!(!beam_join(&beats, 3, true));
+        beats[4].tuplet = None;
+        assert!(!beam_join(&beats, 4, true));
+    }
+
+    #[test]
+    fn mixed_beams_cover_only_the_written_values() {
+        for tab in [true, false] {
+            for counts in [[2,1,2], [2,2,1], [1,2,2], [2,2,2], [3,2,3], [1,2,1]] {
+                let mut onset = 0.0;
+                let spans: Vec<_> = counts.iter().enumerate().map(|(beat, &beams)| {
+                    let span = StemSpan {
+                        beat, x: 10.0 + beat as f64 * 12.0, y_end: 20.0,
+                        direction: stems::StemDirection::Down, beams, onset,
+                    };
+                    onset += 1.0 / (1 << beams) as f64;
+                    span
+                }).collect();
+                let mut items = Vec::new();
+                draw_beams(&[], &mut items, &spans, 2.0, 1.5, 7, &RenderOptions::default(), tab);
+                let beams: Vec<_> = items.iter().filter_map(|item| match item {
+                    Item::Rect { class: "beam", x, w, .. } => Some((*x, x + w)),
+                    _ => None,
+                }).collect();
+                assert_eq!(beams[0], (10.0, 34.0));
+                for stem in &spans {
+                    assert_eq!(beams.iter().filter(|&&(a,b)| a <= stem.x && stem.x <= b).count(), stem.beams);
+                }
+                match counts {
+                    [2,1,2] => {
+                        assert_eq!(beams.len(), 3);
+                        assert!(beams[1].0 == 10.0 && beams[1].1 < 16.0);
+                        assert!(beams[2].0 > 28.0 && beams[2].1 == 34.0);
+                    }
+                    [2,2,1] => assert_eq!(beams[1..], [(10.0,22.0)]),
+                    [1,2,2] => assert_eq!(beams[1..], [(22.0,34.0)]),
+                    [2,2,2] => assert_eq!(beams[1..], [(10.0,34.0)]),
+                    _ => {}
+                }
+            }
+        }
     }
 
     #[test]

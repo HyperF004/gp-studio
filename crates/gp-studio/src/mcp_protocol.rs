@@ -30,12 +30,12 @@ pub fn tools() -> Vec<V> {
  tool("set_settings","Patch practice, display, smart mix and guitar settings. Speed and zoom are ratios. App preferences persist.",json!({
  "volume":unit,"speed":number(0.3,1.7),"zoom":number(0.5,4.),"follow":b,"metro":b,"sound":b,"strum":b,
  "metro_volume":unit,"show_chords":b,"recognize_chords":b,"chord_diagrams":b,"auto_mix":b,"auto_mix_amount":unit,"overtone_amount":unit,"steel_string_amount":unit,"pick_noise_amount":unit,"facet_gain_db":number(-12.,12.)}),&[],false),
- tool("set_track","Patch one track. Pan 0 left, 0.5 center, 1 right.",json!({"revision":rev,"track":idx,"activate":{"type":"boolean","enum":[true]},"staff":{"type":"string","enum":["Auto","Tab","Dual","Notation"]},"mute":b,"solo":b,"volume":unit,"pan":unit}),&["revision","track"],false),
+ tool("set_track","Patch one track. Pan 0 left, 0.5 center, 1 right. Supply tuning alone for an undoable GP8/GPIF retune: open MIDI keys in existing low-to-high string order, without capo. Preserves frets and updates pitches.",json!({"revision":rev,"track":idx,"tuning":{"type":"array","minItems":1,"maxItems":32,"items":int(0,127)},"activate":{"type":"boolean","enum":[true]},"staff":{"type":"string","enum":["Auto","Tab","Dual","Notation"]},"mute":b,"solo":b,"volume":unit,"pan":unit}),&["revision","track"],false),
  tool("transport","Control playback. Seek requires seconds.",json!({"action":{"type":"string","enum":["play","pause","seek"]},"seconds":number(0.,86400.)}),&["action"],false),
  tool("new_score","Create a blank GP8 document in memory. Refuses dirty documents.",json!({"revision":rev}),&["revision"],false),
- tool("edit_tab","One undoable GP8/GPIF edit. All indices 1-based. beat is event index, string 1 highest. put requires string and fret, delete/bend require string. duration requires denominator (resets tuplets), tempo requires bpm, lyrics/text require text. Insert after target. Read back after edits.",json!({
+ tool("edit_tab","One undoable GP8/GPIF edit. All indices 1-based. beat is event index, string 1 highest. put requires string and fret, delete/bend require string. tie/untie connect/disconnect the specified string to the next event in this voice (same fret, across barlines). Both notes must exist. duration requires denominator (resets tuplets), tempo requires bpm, lyrics/text require text. Insert after target. Read back after edits.",json!({
  "revision":rev,"track":idx,"measure":idx,"voice":int(1,4),"beat":idx,"string":int(1,32),
- "action":{"type":"string","enum":["put","delete","rest","duration","insert_rest","remove_beat","insert_bar","remove_bar","tempo","bend_half","bend_full","lyrics","text"]},
+ "action":{"type":"string","enum":["put","tie","untie","delete","rest","duration","insert_rest","remove_beat","insert_bar","remove_bar","tempo","bend_half","bend_full","lyrics","text"]},
  "fret":int(0,36),"denominator":{"type":"integer","enum":[1,2,4,8,16,32,64]},"dots":int(0,2),"bpm":int(20,300),
  "text":{"type":"string","maxLength":256},"left":hand,"right":hand,"muted":b,"palm":b,"ring":b,"tap":b,"vibrato":b,"short":b
  }),&["revision","track","measure","action"],false),
@@ -57,6 +57,14 @@ pub fn validate(name: &str, a: &V) -> Result<bool> {
     for (k, v) in fields {
         let rule = &schema["properties"][k];
         let ok = match rule["type"].as_str() {
+            Some("array") => v.as_array().is_some_and(|values| {
+                let len = values.len() as u64;
+                len >= rule["minItems"].as_u64().unwrap()
+                    && len <= rule["maxItems"].as_u64().unwrap()
+                    && values.iter().all(|item| item.as_u64().is_some_and(|n|
+                        n >= rule["items"]["minimum"].as_u64().unwrap()
+                            && n <= rule["items"]["maximum"].as_u64().unwrap()))
+            }),
             Some("boolean") => v.is_boolean(),
             Some("string") => v
                 .as_str()
