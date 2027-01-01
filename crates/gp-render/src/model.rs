@@ -253,6 +253,9 @@ fn kit_marks(track: &Element) -> Vec<Option<DrumMark>> {
 /// One drawn note.
 #[derive(Clone, Debug, Default)]
 pub struct NoteModel {
+    pub ornament: Option<String>,
+    pub left_finger: String,
+    pub right_finger: String,
     pub articulation_index: Option<usize>,
     pub drum_mark: Option<DrumMark>,
     /// 0-based index from the **lowest** string.
@@ -290,6 +293,7 @@ pub struct NoteModel {
     pub hopo_destination: bool,
     /// Sound produced by tapping (GPIF Tapped / LeftHandTapped).
     pub tapped: bool,
+    pub left_tapped: bool,
     /// Note may ring across following beats (GPIF <LetRing />).
     pub let_ring: bool,
     /// Resolved display mark on a HOPO origin: "H" or "P".
@@ -329,7 +333,14 @@ pub struct BeatModel {
     /// This is GP8's own engraving choice, preferred over the staff-position
     /// heuristic when it is present.
     pub stem_orientation: Option<String>,
+    pub chord_id: Option<String>,
     pub has_freetext: bool,
+    pub text: String,
+    pub lyric: String,
+    pub annotations: Vec<String>,
+    pub performance: Performance,
+    pub hairpin: Option<String>,
+    pub fade: Option<String>,
     /// GPIF `<Slashed/>`: rhythmic slash notation. Guitar Pro still stores the
     /// sounding notes on these beats; only the engraved noteheads are omitted.
     /// The renderer substitutes a slash while playback uses the real notes.
@@ -353,6 +364,74 @@ pub struct BeatModel {
     pub legato_destination: bool,
 }
 
+#[derive(Default,Clone,Debug)]
+pub struct Performance {
+    pub slap:bool,pub pop:bool,pub rasgueado:bool,pub brush:Option<ArpeggioDirection>,
+    pub golpe:Option<String>,pub grace:Option<String>,pub wah:Option<bool>,
+    pub bar_vibrato:Vibrato,pub whammy:Option<BendData>,pub octave:i32,
+
+}
+impl Performance{
+    fn read(b:&Element)->Self{
+        let prop=|k:&str|b.child("Properties")?.children_named("Property").find(|p|p.attr("name")==Some(k));
+        Self{
+            slap:prop("Slapped").is_some(),pop:prop("Popped").is_some(),rasgueado:prop("Rasgueado").is_some(),
+            brush:prop("Brush").and_then(|p|match p.child_text_ref("Direction")?{
+                "Up"=>Some(ArpeggioDirection::Up),"Down"=>Some(ArpeggioDirection::Down),_=>None}),
+            golpe:b.child_text("Golpe"),grace:b.child_text("GraceNotes"),
+            wah:b.child_text_ref("Wah").map(|s|s=="Open"),
+            octave:match b.child_text_ref("Ottavia"){Some("8va")=>12,Some("8vb")=>-12,Some("15ma")=>24,Some("15mb")=>-24,_=>0},
+            bar_vibrato:match prop("VibratoWTremBar").and_then(|p|p.child_text_ref("Strength")){
+                Some("Wide")=>Vibrato::Wide,Some("Slight")=>Vibrato::Slight,_=>Vibrato::None},
+            whammy:b.child("Whammy").map(|w|{
+                let val=|k:&str,default:f32|w.attr(k).and_then(|s|s.parse::<f32>().ok()).filter(|x|x.is_finite()).unwrap_or(default);
+                BendData{origin:val("originValue",0.),middle:val("middleValue",-100.),dest:val("destinationValue",0.),
+                    origin_offset:val("originOffset",0.),middle_offset1:val("middleOffset1",50.),middle_offset2:val("middleOffset2",50.),dest_offset:val("destinationOffset",100.)}
+            }),
+
+        }
+    }
+}
+fn beat_annotations(b:&gp_gpif::Element)->Vec<String>{
+    let mut out=Vec::new();
+    for k in ["Hairpin","Fadding","Ottavia","GraceNotes"] {
+        if let Some(v)=b.child_text_ref(k){
+            out.push(match v.trim(){
+                "Crescendo" | "FadeIn"=>"<", "Decrescendo" | "FadeOut"=>">","VolumeSwell"=>"<>",
+                "BeforeBeat"=>"gr.", "OnBeat"=>"gr+",s=>s
+            }.to_owned());
+        }
+    }
+    if let Some(ms)=b.child_text_ref("Timer").and_then(|s|s.parse::<u64>().ok()){out.push(format!("{}:{:02}",ms/60000,ms/1000%60))}
+    if let Some(g)=b.child_text_ref("Golpe"){out.push(if g=="Thumb"{"golpe p"}else{"golpe i"}.into())}
+    if let Some(w)=b.child_text_ref("Wah"){out.push(if w=="Open"{"wah o"}else{"wah +"}.into())}
+    if b.child("Whammy").is_some(){out.push("dip".into())}
+    if let Some(props)=b.child("Properties"){
+        for p in props.children_named("Property"){
+            match p.attr("name"){
+                Some("Slapped")=>out.push("S".into()),Some("Popped")=>out.push("P".into()),
+                Some("VibratoWTremBar")=>out.push(if p.child_text_ref("Strength")==Some("Wide"){"bar ~~"}else{"bar ~"}.into()),
+                Some("BarreFret")=>{
+                    let half=props.children_named("Property").any(|q|q.attr("name")==Some("BarreString") && q.child_text_ref("String")==Some("1"));
+                    out.push(format!("{}{}",if half{"1/2 B"}else{"B"},p.child_text_ref("Fret").unwrap_or("")))
+                }
+                Some("Rasgueado")=>out.push("rasg.".into()),
+                Some("Brush")=>out.push(if p.child_text_ref("Direction")==Some("Up"){"↑"}else{"↓"}.into()),
+                _=>{}
+            }
+        }
+    }
+    out
+}
+fn measure_marks(m:&Element)->Vec<String>{
+    let mut marks=Vec::new();
+    if let Some(v)=m.child_text("AlternateEndings"){marks.push(format!("{v}."))}
+    if m.child("FreeTime").is_some(){marks.push("Free".into())}
+    if m.child_text_ref("TripletFeel").is_some_and(|s|s.trim()!="NoTripletFeel"){marks.push("Swing".into())}
+    if let Some(d)=m.child("Directions"){marks.extend(d.children.iter().map(|c|c.text.clone()))}
+
+    marks
+}
 impl BeatModel {
     /// Written note value before the tuplet scaling, in quarter notes.
     ///
@@ -385,6 +464,10 @@ pub struct MasterBarModel {
     pub accidentals: i64,
     /// Bars ids, one per track slot.
     pub bar_ids: Vec<i64>,
+    pub section: String,
+    pub double_bar: bool,
+    pub marks: Vec<String>,
+    pub fermatas: Vec<Rat>,
     pub repeat_start: bool,
     pub repeat_end: bool,
     pub anacrusis: bool,
@@ -422,6 +505,10 @@ pub fn drum_note(element: Option<i32>, variation: Option<i32>) -> Option<i32> {
 /// One track: display name, tuning, and whether it looks like a stringed staff.
 #[derive(Clone, Debug, Default)]
 pub struct TrackModel {
+    pub diagrams: BTreeMap<usize, BTreeMap<String,crate::chords::Shape>>,
+    pub chords: BTreeMap<usize, BTreeMap<String,String>>,
+    pub pedals: BTreeMap<usize,Vec<(f64,bool)>>,
+    pub capo: i32,
     pub instrument_type: String,
     pub name: String,
     pub strings: usize,
@@ -460,9 +547,7 @@ impl ScoreModel {
                 let nv = r.child("NoteValue").map(|c| c.text.trim().to_string());
                 let dots = r
                     .child("AugmentationDot")
-                    .and_then(|d| d.attr("count"))
-                    .and_then(|c| c.trim().parse::<i64>().ok())
-                    .unwrap_or(0);
+                    .map_or(0, |d| d.attr("count").and_then(|c| c.trim().parse::<i64>().ok()).unwrap_or(1));
                 // GP8: <PrimaryTuplet num="3" den="2"/> / <SecondaryTuplet .../>;
                 // legacy: <Tuplet><Num>3</Num><Den>2</Den></Tuplet>.
                 let tuplet = gp_layout::score::rhythm_tuplet(r);
@@ -534,7 +619,14 @@ impl ScoreModel {
                         stem_orientation: b
                             .child_text("TransposedPitchStemOrientation")
                             .map(|s| s.trim().to_string()),
+                        chord_id: b.child_text("Chord").map(|s| s.trim().to_owned()),
                         has_freetext: b.child("FreeText").is_some(),
+                        text: b.child_text("FreeText").unwrap_or_default(),
+                        lyric: b.child("Lyrics").and_then(|l|l.child_text("Line")).unwrap_or_default(),
+                        annotations: beat_annotations(b),
+                        performance: Performance::read(b),
+                        hairpin:b.child_text("Hairpin"),
+                        fade:b.child_text("Fadding"),
                         slashed: b.child("Slashed").is_some(),
                         palm_mute_start: false,
                         palm_mute_end: false,
@@ -646,6 +738,12 @@ impl ScoreModel {
                         .and_then(|s| s.trim().parse::<i64>().ok())
                         .unwrap_or(0),
                     bar_ids: mb.child_text_ref("Bars").map(ints).unwrap_or_default(),
+                    double_bar: mb.child("DoubleBar").is_some(),
+                    marks: measure_marks(mb),
+                    fermatas: mb.child("Fermatas").into_iter().flat_map(|f|f.children_named("Fermata"))
+                        .filter_map(|f| {let (a,b)=f.child_text_ref("Offset")?.split_once('/')?;
+                            let d=b.parse::<i64>().ok()?; (d>0).then(||Rat::new(a.parse::<i64>().ok()?.checked_mul(4)?,d).into()).flatten()}).collect(),
+                    section: mb.child("Section").and_then(|s|s.child_text("Text")).unwrap_or_default(),
                     repeat_start: repeat
                         .and_then(|r| r.attr("start"))
                         .map(|v| v.eq_ignore_ascii_case("true"))
@@ -770,8 +868,33 @@ impl ScoreModel {
                         }
                     }
                 }
+                let mut chords = BTreeMap::new();
+                let mut diagrams = BTreeMap::new();
+                let mut staff_list = t.child("Staves").into_iter().flat_map(|s| s.children_named("Staff"));
+                for slot in first_slot..first_slot + staves {
+                    let mut shapes = BTreeMap::new();
+                    let names = crate::chords::collection(t, staff_list.next(), &mut shapes);
+                    if !shapes.is_empty() { diagrams.insert(slot, shapes); }
+                    if !names.is_empty() { chords.insert(slot, names); }
+                }
                 first_slot += staves;
+                let capo=t.child("Staves").and_then(|s|s.child("Staff")).unwrap_or(t)
+                    .child("Properties").and_then(|p|p.children_named("Property").find(|v|v.attr("name")==Some("CapoFret")))
+                    .and_then(|v|v.child_text_ref("Fret")).and_then(|v|v.trim().parse::<i32>().ok()).unwrap_or(0).clamp(0,36);
+                let mut pedals=BTreeMap::<usize,Vec<(f64,bool)>>::new();
+                if let Some(pool)=t.child("Automations"){
+                    for a in pool.children_named("Automation").filter(|a|a.child_text_ref("Type")==Some("SustainPedal")){
+                        let Some(mb)=a.child_text_ref("Bar").and_then(|s|s.parse::<usize>().ok()) else{continue};
+                        let Some(p)=a.child_text_ref("Position").and_then(|s|s.parse::<f64>().ok()).filter(|p|(0.0..=1.0).contains(p)) else{continue};
+                        let down=match a.child_text_ref("Value"){Some("0 1")=>true,Some("0 3")=>false,_=>continue};
+                        pedals.entry(mb).or_default().push((p,down));
+                    }
+                }
                 tracks.push(TrackModel {
+                    chords,
+                    diagrams,
+                    pedals,
+                    capo,
                     instrument_type,
                     name: t.child_text("Name").unwrap_or_default().trim().to_string(),
                     strings,
@@ -834,6 +957,9 @@ impl ScoreModel {
 
 fn note_from(n: &Element) -> NoteModel {
     let mut out = NoteModel::default();
+    out.ornament = n.child_text("Ornament");
+    out.left_finger = n.child_text("LeftFingering").unwrap_or_default();
+    out.right_finger = n.child_text("RightFingering").unwrap_or_default();
     out.articulation_index = n.child_text_ref("InstrumentArticulation").and_then(|v| v.trim().parse().ok());
     let mut concert_midi = None;
     let mut bended = false;
@@ -917,6 +1043,7 @@ fn note_from(n: &Element) -> NoteModel {
                 "Tapped" | "LeftHandTapped" | "RightHandTapped" => {
                     if prop.child("Enable").is_some() || prop.children.is_empty() || !prop.text.trim().is_empty() {
                         out.tapped = true;
+                        out.left_tapped |= name == "LeftHandTapped";
                     }
                 }
                 "LetRing" => {
@@ -1059,7 +1186,8 @@ fn note_from(n: &Element) -> NoteModel {
     if n.child("LetRing").is_some() {
         out.let_ring = true;
     }
-    if n.child("Tapped").is_some() {
+    out.left_tapped |= n.child("LeftHandTapped").is_some();
+    if out.left_tapped || n.child("Tapped").is_some() || n.child("RightHandTapped").is_some() {
         out.tapped = true;
     }
     if n.child("PalmMuted").is_some() || n.child("PalmMute").is_some() {
@@ -1089,6 +1217,8 @@ fn prop_float(prop: &Element) -> Option<f32> {
 /// Accidental text -> semitone offset.
 pub fn acc_from_text(s: &str) -> i32 {
     match s.trim() {
+        "##" | "x" => 2,
+        "bb" => -2,
         "Sharp" | "#" | "♯" => 1,
         "Flat" | "b" | "♭" => -1,
         _ => 0,
@@ -1177,10 +1307,14 @@ fn song_metadata(root: &Element) -> (Option<String>, Option<String>) {
 /// Load container bytes into the layout model, engraving model and metadata.
 pub fn load_models_from_bytes(data: &[u8], source: &str) -> Result<LoadedModels> {
     let members = gp_container::members(data).with_context(|| format!("listing {source}"))?;
-    let xml = gp_gpif::extract_score_xml(data)
-        .with_context(|| format!("score.gpif of {source}"))?;
-    let layout = gp_layout::Score::from_gpif(&xml, Some(&members), source)?;
-    let root = gp_gpif::xml::parse(&xml).context("parsing GPIF XML")?;
+    let xml=members.iter().find(|(k,_)|k.ends_with("/score.gpif")).map(|(_,v)|v).context("缺少 score.gpif")?;
+    load_models_from_gpif(xml, &members, source)
+}
+
+/// Parse an in-memory revision using the original layout assets, without a container round trip.
+pub fn load_models_from_gpif(xml: &[u8], members: &BTreeMap<String, Vec<u8>>, source: &str) -> Result<LoadedModels> {
+    let root=gp_gpif::xml::parse(xml).context("parsing GPIF XML")?;
+    let layout=gp_layout::Score::from_dom(&root,Some(members),source)?;
     let (title, artist) = song_metadata(&root);
     let model = ScoreModel::from_dom(&root)?;
     Ok(LoadedModels { layout, model, title, artist })

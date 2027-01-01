@@ -1175,6 +1175,8 @@ dependencies = [
  "eframe",
  "egui",
  "fontdb",
+ "getrandom 0.4.4",
+ "gp-container",
  "gp-gpif",
  "gp-layout",
  "gp-plugin-api",

@@ -33,6 +33,7 @@ pub mod patch;
 pub mod report;
 pub mod span;
 pub mod structure;
+pub mod tab;
 pub mod xml;
 
 pub use container::extract_score_xml;

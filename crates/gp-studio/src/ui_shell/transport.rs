@@ -64,11 +64,8 @@ fn position(bars: &[BarClock], sec: f64) -> Option<(usize, usize)> {
         .checked_sub(1)?;
     let bar = &bars[i];
     let beats = bar.beats.max(1);
-    let fraction = (sec - bar.start_sec) / bar.seconds.max(f64::EPSILON);
-    Some((
-        bar.mb + 1,
-        1 + ((fraction * beats as f64).floor() as usize).min(beats - 1),
-    ))
+    let beat=(1..beats).take_while(|i|bar.offset(*i as f64*bar.quarters/beats as f64)<=sec-bar.start_sec+1e-9).count();
+    Some((bar.mb+1,1+beat))
 }
 
 pub(super) fn timeline_bar(
@@ -180,6 +177,7 @@ mod tests {
     #[test]
     fn ruler_follows_repeats_meter_changes_and_song_end() {
         let bar = |mb, pass, instance, start_sec, seconds, beats| BarClock {
+            swing:false, holds:vec![],
             mb,
             pass,
             instance,

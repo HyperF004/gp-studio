@@ -281,6 +281,7 @@ impl Default for FacetParams {
 /// value", so once the lane's last held note releases the bus fades out
 /// over the global `release_ms`; a fresh note-on cancels the fade.
 pub struct LaneEngine {
+    expression:lane_expression::LaneExpression,
     pub geoff: Option<crate::geoff::Player>,
     /// Modal harmonic source shared by the Facet and sampled-guitar paths.
     harmonics: crate::harmonics::HarmonicSynth,
@@ -430,6 +431,7 @@ impl LaneEngine {
             non_harmonic_events: Vec::with_capacity(64),
             facet,
             pedals,
+            expression:Default::default(),
             gate_left: 0,
             held_notes: 0,
             volume: 1.0,
@@ -639,6 +641,7 @@ impl LaneEngine {
         self.overtones.process(l, r, params.overtone_amount);
         self.steel_string.process(l, r, steel);
         self.pick_noise.process_add(events, l, r, pick);
+        self.expression.process(events,l,r,rate);
         if !self.pedals.is_empty() {
             for i in 0..frames {
                 self.scratch_l[i] = self.tighten_l.process(self.scratch_l[i], rate);
@@ -775,6 +778,7 @@ impl LaneEngine {
         self.overtones.reset();
         self.pick_noise.reset();
         self.steel_string.reset();
+        self.expression=Default::default();
         self.cabinet.reset();
         self.tighten_l.reset();
         self.tighten_r.reset();
@@ -995,3 +999,6 @@ mod tests {
         assert!(rms_level(&diff) > rig_rms * 0.1, "real pedals must change the monitored signal, not only the cabinet");
     }
 }
+
+#[path="lane_expression.rs"]
+mod lane_expression;

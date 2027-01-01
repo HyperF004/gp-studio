@@ -19,6 +19,7 @@ pub enum WorkspaceTab {
     Mixer,
     Input,
     Plugins,
+    Mcp,
 }
 
 const SETTINGS: &[(WorkspaceTab, &str)] = &[
@@ -28,12 +29,14 @@ const SETTINGS: &[(WorkspaceTab, &str)] = &[
     (WorkspaceTab::Tone, "音源与音色"),
     (WorkspaceTab::Input, "LINE-IN 输入"),
     (WorkspaceTab::Plugins, "插件"),
+    (WorkspaceTab::Mcp, "智能体 MCP"),
 ];
 
 /// Pure-UI state for the shell. Never touches audio state directly: panels set
 /// these flags and the frame-end reconciliation applies them through the
 /// existing mixer / reload / transport methods.
 pub struct ShellState {
+    pub editor: crate::editor::Editor,
     pub board_preview: Option<crate::audio::BoardPreview>,
     pub tab: WorkspaceTab,
     resize_origin: f32,
@@ -68,6 +71,7 @@ impl Default for ShellState {
     fn default() -> Self {
         Self {
             tab: WorkspaceTab::Practice,
+            editor: Default::default(),
             board_preview: None,
             resize_origin: 0.,
             track_popup: None,
@@ -401,14 +405,16 @@ impl GpStudio {
     pub fn shell_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         workspace_style(ui);
+        self.edit_panel(ui);
         self.transport_panel(ui);
         if self.shell.linein_open {
             self.linein_sidebar(ui);
         }
         self.settings_window(&ctx);
-        let background = if self.current.is_some() { Color32::WHITE } else { STAGE };
+        self.new_track_dialog(&ctx);
+        let background = if self.current.is_some() || self.shell.editor.chart_visible() { Color32::WHITE } else { STAGE };
         egui::CentralPanel::default().frame(Frame::NONE.fill(background).inner_margin(Margin::same(0))).show(ui, |ui| {
-            self.stage(ui);
+            if self.shell.editor.chart_visible(){self.shell.editor.preview(ui)} else {self.stage(ui);}
         });
 
         if let Some(index) = self.shell.switch_track.take() {
@@ -477,7 +483,7 @@ impl GpStudio {
                             }
                             let total = self.total();
                             let timeline = &self.current.as_ref().unwrap().timeline;
-                            let width = (ui.available_width() - 356.).max(180.);
+                            let width = (ui.available_width() - 424.).max(180.);
                             if let Some(pos) = timeline_bar(ui, self.pos, timeline, width) {
                                 self.seek_to(pos);
                             }
@@ -516,8 +522,15 @@ impl GpStudio {
                             }
                             if plug.clicked() {
                                 self.shell.linein_open = !self.shell.linein_open;
+                                if self.shell.linein_open {self.shell.editor.open=false;}
                                 self.shell.speed_popup_open = false;
                                 self.shell.metro_volume_open = false;
+                            }
+                            let edit=transport_icon_button(ui,Icon::Pencil,self.shell.editor.open,true)
+                                .on_hover_text(if self.current.is_some(){"编辑乐谱"}else{"台湾谱"});
+                            if self.shell.editor.dirty(){ui.painter().circle_filled(edit.rect.right_top()+Vec2::new(-3.,4.),2.5,AMBER);}
+                            if edit.clicked(){
+                                self.toggle_editor();
                             }
                             if settings.clicked() {
                                 self.settings_open = true;
@@ -724,15 +737,22 @@ impl GpStudio {
                 self.zoom.to_bits(),
                 dpr.to_bits(),
             );
+            use gp_render::chords::Mode;
+            let chords = if !self.prefs.app.show_chords { Mode::Off }
+                else if self.prefs.app.recognize_chords { Mode::Recognize }
+                else { Mode::Written };
+            let diagrams = self.prefs.app.chord_diagrams && chords != Mode::Off;
             let hit = self
                 .plan_cache
                 .as_ref()
-                .filter(|(k, _)| *k == cache_key)
+                .filter(|(k, p)| *k == cache_key && p.key.chords == chords && p.key.diagrams == diagrams)
                 .map(|(_, p)| p.clone());
             match hit {
                 Some(cached) => cached,
                 None => {
-                    let fresh = crate::view::plan_layout(&doc.layout, &doc.score_model, self.voice, &cache_key.2, raw_w, self.zoom, dpr, focus);
+                    let mut fresh = crate::view::plan_layout(&doc.layout, &doc.score_model, self.voice, &cache_key.2, raw_w, self.zoom, dpr, focus);
+                    fresh.key.chords = chords;
+                    fresh.key.diagrams = diagrams;
                     self.plan_cache = Some((cache_key, fresh.clone()));
                     fresh
                 }
@@ -822,6 +842,7 @@ impl GpStudio {
             return;
         }
 
+        let mut bar_edit = None;
         let mut seek_request: Option<f64> = None;
         let mut switch_request: Option<usize> = None;
         let mut cancel_loop = false;
@@ -829,6 +850,7 @@ impl GpStudio {
         let mut scroll_to_follow = false;
         {
             let Some(view) = self.prepared.as_ref() else { return; };
+            if view.key.revision == plan.key.revision { self.shell.editor.retire_preview(); }
             let rows_n = view.rows_count;
             // Live frames already carry the latest reflowed layout. If the
             // pointer moves again before the next frame lands, scale that tiny
@@ -857,7 +879,13 @@ impl GpStudio {
             let current_stop = timeline.stops.get(current_idx);
             // Each visible part follows the shared transport on its own
             // timeline, so its cursor lands on its own engraved beats.
-            let playheads: Vec<Option<&Stop>> = view.tracks.iter().map(|track| {
+            let tail_stop=self.shell.editor.tail_stop(self.pos).cloned();
+            let playheads: Vec<Option<&Stop>> = view.tracks.iter().enumerate().map(|(ti,track)| {
+                if ti==self.track && self.shell.editor.editing_tab() && !self.playing {
+                    if let Some(s)=tail_stop.as_ref().or_else(||self.current.as_ref().and_then(|d|stop_at_time(&d.timeline,self.pos))) {
+                        return Some(s);
+                    }
+                }
                 track.as_ref().and_then(|track| stop_at_time(&track.timeline, self.pos))
             }).collect();
             // Per-track staff extents per row are precomputed on the track
@@ -868,6 +896,9 @@ impl GpStudio {
             let staff_spans: Vec<&Vec<Option<(f64, f64)>>> = view.tracks.iter().map(|track| {
                 track.as_ref().map(|t| &t.staff_spans).unwrap_or(&empty_spans)
             }).collect();
+            if view.key.revision==plan.key.revision && current_stop.is_some_and(|s|self.shell.editor.reveal_new_bar(s.mb)) {
+                scroll_to_follow=true;
+            }
             let follow_key_now = if self.follow && self.playing && self.drag_bars.is_none() { current_stop.map(|s| (s.page, s.system)) } else { None };
             if follow_key_now.is_some() && follow_key_now != self.follow_key {
                 self.follow_key = follow_key_now;
@@ -900,6 +931,11 @@ impl GpStudio {
                         let (mb, _) = track.bars.get(row)?.iter().find(|(_, rect)| rect.expand2(Vec2::new(0.0, 2.0)).contains(local))?;
                         Some((*mb, row, k, local.x))
                     };
+                    if let Some(doc) = self.current.as_ref() {
+                        let target = resp.interact_pointer_pos().and_then(hit).map(|(mb, ..)| mb);
+                        let ready = self.opening.is_none() && view.key.revision == plan.key.revision;
+                        bar_edit = self.shell.editor.measure_menu(&resp, target, doc, ready, self.loop_bars);
+                    }
                     let primary = egui::PointerButton::Primary;
                     if resp.drag_started_by(primary) {
                         self.drag_bars = ui.input(|i| i.pointer.press_origin()).and_then(hit).map(|(mb, ..)| (mb, mb));
@@ -916,6 +952,20 @@ impl GpStudio {
                     if let Some(ptr) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
                         if let Some((mb, row, k, x)) = hit(ptr) {
                             let track = view.tracks[visible[k]].as_ref().unwrap();
+                            if self.shell.editor.open {
+                                let ti=visible[k];
+                                switch_request=Some(ti);
+                                if matches!(self.mix[ti].display_staff(),crate::StaffView::Tab|crate::StaffView::Dual) {
+                                    if let Some((_,bottom))=staff_spans[ti].get(row).copied().flatten() {
+                                        let y=((ptr.y-canvas.top()-top_pad)%block_h-offsets[k])/scale;
+                                        let string=((bottom-y as f64)/crate::view::TAB_SPACE_MM).round();
+                                        let count=self.current.as_ref().and_then(|d|d.score_model.tracks.get(ti)).map_or(0,|t|t.tuning.len());
+                                        if string>=0. && string<count as f64 {
+                                            self.shell.editor.select_string(string as usize);
+                                        }
+                                    }
+                                }
+                            }
                             let inside = self.loop_bars.is_some_and(|(a,b)| (a..=b).contains(&mb));
                             cancel_loop = self.loop_bars.is_some() && !inside;
                             let distance = |s: &Stop| {
@@ -963,6 +1013,17 @@ impl GpStudio {
                                     painted = true;
                                 }
                             }
+                            if painted {
+                                if let Some(diagrams) = track_view.and_then(|t| t.diagrams.get(row)) {
+                                    crate::chord_diagram::paint_row(&painter,diagrams,strip_rect.left_top(),paper_w,scale);
+                                }
+                                if matches!(self.mix[ti].display_staff(), crate::StaffView::Tab | crate::StaffView::Dual) {
+                                    if let (Some(track),Some(doc))=(track_view,self.current.as_ref()) {
+                                        self.shell.editor.paint_preview(&painter,if ti==self.track{&doc.timeline}else{&track.timeline},doc.layout.staff_slot_of_track(ti),
+                                            view.key.voice,strip_rect,row,scale);
+                                    }
+                                }
+                            }
                             if !painted {
                                 painter.text(Pos2::new(paper_x + paper_w * 0.5, strip_top + strip_h * 0.5), Align2::CENTER_CENTER, "正在排版", FontId::new(11.5, FontFamily::Proportional), MUTED_2);
                             }
@@ -985,8 +1046,33 @@ impl GpStudio {
                             let Some(stop) = playheads.get(ti).and_then(|stop| *stop).filter(|stop| stop.page == row) else { continue; };
                             let strip_top = block_top + offsets[k];
                             paint_playhead(&painter, stop, strip_top, paper_x, paper_w, view.total_width_mm, scale);
+                            if ti==self.track && !self.playing && matches!(self.mix[ti].display_staff(),crate::StaffView::Tab|crate::StaffView::Dual) {
+                                if let Some(s)=self.shell.editor.selected_string() {
+                                    let sx=if stop.center {(stop.x_mm+stop.x_end_mm)*0.5}else{stop.x_mm};
+                                    let x=paper_x+(sx/view.total_width_mm) as f32*paper_w;
+                                    let y=strip_top+(stop.y_bottom_mm-s as f64*crate::view::TAB_SPACE_MM) as f32*scale;
+                                    let h=crate::view::TAB_SPACE_MM as f32*scale;
+                                    painter.rect_stroke(Rect::from_center_size(egui::pos2(x,y),egui::vec2(1.65*h,1.05*h)),2.,Stroke::new(1.6,PLAYHEAD),egui::StrokeKind::Outside);
+                                }
+                            }
                         }
 
+                        if self.shell.editor.editing_tab(){
+                            if let Some(doc)=self.current.as_ref(){
+                                for (k,&ti) in visible.iter().enumerate(){
+                                    let Some(bars)=view.tracks[ti].as_ref().and_then(|t|t.bars.get(row)) else{continue};
+                                    let Some(&slot)=gp_render::staff_slots_of_track(&doc.layout,ti).first() else{continue};
+                                    for &(mb,rect) in bars{
+                                        let Some((_,_,true))=crate::editor::meter(doc,mb,slot,self.voice) else{continue};
+                                        let map=|p:Pos2| Pos2::new(paper_x+p.x*paper_w/view.total_width_mm as f32,block_top+offsets[k]+p.y*scale);
+                                        let area=Rect::from_min_max(map(rect.min),map(rect.max)).expand2(Vec2::new(0.,4.));
+                                        let red=Color32::from_rgb(200,38,48);
+                                        painter.rect_filled(area,0.,Color32::from_rgba_unmultiplied(235,30,38,22));
+                                        painter.hline(area.x_range(),area.bottom(),Stroke::new(2.,red));
+                                    }
+                                }
+                            }
+                        }
                         if let Some((a,b)) = range {
                             for (k, &ti) in visible.iter().enumerate() {
                                 let Some(bars) = view.tracks[ti].as_ref().and_then(|t| t.bars.get(row)) else { continue };
@@ -1004,9 +1090,13 @@ impl GpStudio {
                     }
                 });
         }
+        if let Some((measure, change)) = bar_edit {
+            self.edit_measures(&ctx, measure, change);
+            return;
+        }
         if cancel_loop { self.clear_loop(); }
         if let Some((a,b)) = selected { self.select_loop(a,b); }
-        if let Some(t) = seek_request { self.seek_to(t); }
+        if let Some(t) = seek_request { if self.shell.editor.open {self.pause();} self.seek_to(t); }
         if let Some(ti) = switch_request {
             if ti != self.track {
                 self.track = ti;
@@ -1025,6 +1115,7 @@ impl GpStudio {
         let dragging = ui.input(|i| !i.raw.hovered_files.is_empty());
         let recent = &self.library[..if expanded { count } else { count.min(PREVIEW) }];
         let mut open_clicked = false;
+        let mut new_clicked = false;
         let mut pick: Option<std::path::PathBuf> = None;
 
         let list_height = (ui.available_height() - 322.).clamp(116., 610.);
@@ -1039,7 +1130,13 @@ impl GpStudio {
                     ui.label(bold("GP Studio", 24.0, TEXT));
                     ui.add_space(24.0);
                     let label = if dragging { "松开以打开文件" } else { "打开乐谱" };
-                    open_clicked = accent_button(ui, label, Vec2::new(w.min(212.0), 50.0), 15.0, true).clicked();
+                    let actions = w.min(360.);
+                    ui.allocate_ui_with_layout(Vec2::new(actions, 46.), Layout::left_to_right(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.;
+                        let size = Vec2::new(((actions - 10.) / 2.).max(1.), 46.);
+                        new_clicked = soft_button(ui, "新建 GP8", size, 15., true).on_hover_text("Ctrl+N").clicked();
+                        open_clicked = accent_button(ui, label, size, 15., true).clicked();
+                    });
                     ui.add_space(4.0);
                     let hint = if dragging { "仅打开第一个文件" } else { "可直接拖入文件，或按 Ctrl+O 选择" };
                     ui.label(RichText::new(hint).size(12.0).color(if dragging { ACCENT_HOVER } else { MUTED }));
@@ -1079,6 +1176,7 @@ impl GpStudio {
                 });
             });
         });
+        if new_clicked { self.new_score(ui.ctx()); }
         if open_clicked {
             self.open_dialog(ui.ctx());
         }
@@ -1106,8 +1204,11 @@ impl GpStudio {
                 ui.set_width(962.);
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(Vec2::new(140., 470.), Layout::top_down(Align::Min), |ui| {
-                        ui.spacing_mut().item_spacing.y = 8.;
-                        ui.spacing_mut().interact_size.y = 32.;
+                        ui.spacing_mut().item_spacing.y = 6.;
+                        ui.spacing_mut().interact_size.y = 30.;
+                        if ui.button("新建 GP8").on_hover_text("Ctrl+N").clicked() {
+                            self.new_score(ui.ctx());
+                        }
                         if ui.button("打开乐谱…").on_hover_text("Ctrl+O").clicked() {
                             self.open_dialog(ui.ctx());
                         }
@@ -1141,6 +1242,7 @@ impl GpStudio {
                             }
                             WorkspaceTab::Input => self.linein_panel(ui),
                             WorkspaceTab::Plugins => self.plugins_panel(ui),
+                            WorkspaceTab::Mcp => self.mcp.panel(ui),
                             WorkspaceTab::Tone => {
                                 egui::ScrollArea::vertical()
                                     .id_salt("tone")
@@ -1157,7 +1259,7 @@ impl GpStudio {
                                         .width(70.0)
                                         .selected_text(format!("声部 {}", self.voice + 1))
                                         .show_ui(ui, |ui| {
-                                            for v in 0..2usize {
+                                            for v in 0..4usize {
                                                 if ui
                                                     .selectable_value(&mut self.voice, v, format!("声部 {}", v + 1))
                                                     .changed()
@@ -1193,6 +1295,14 @@ impl GpStudio {
                                 });
 
                                 toggle_chip(ui, "播放时自动跟随", &mut self.follow, true);
+                                ui.separator();
+                                let app = &mut self.prefs.app;
+                                let show = toggle_chip(ui, "显示和弦名称", &mut app.show_chords, true);
+                                let guess = toggle_chip(ui, "自动识别未标注的和弦", &mut app.recognize_chords, app.show_chords);
+                                let diagrams = toggle_chip(ui, "六弦和弦指法图与横按", &mut app.chord_diagrams, app.show_chords);
+                                if show || guess || diagrams {
+                                    self.prefs_dirty_at = Some(std::time::Instant::now());
+                                }
                             }
                         }
                     });

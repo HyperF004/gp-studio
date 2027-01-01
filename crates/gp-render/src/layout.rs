@@ -40,6 +40,7 @@ pub enum StaffChoice {
 /// Everything the page builder needs.
 #[derive(Clone, Debug)]
 pub struct RenderOptions {
+    pub chords: crate::chords::Mode,
     /// 0-based page index.
     pub page: usize,
     /// Render only this system (index inside the whole score).
@@ -118,6 +119,7 @@ pub struct RenderOptions {
 impl Default for RenderOptions {
     fn default() -> Self {
         RenderOptions {
+            chords: crate::chords::Mode::Written,
             page: 0,
             only_system: None,
             staff: StaffChoice::Auto,
@@ -461,6 +463,16 @@ pub fn render_page(
             continue;
         }
 
+        // Keep names on a common baseline. A plain TAB row needs less
+        // clearance than a staff with bends, vibrato or a second text lane.
+        let chord_gap = if staff.tab && opts.chords != crate::chords::Mode::Off
+            && (*start..(*start + *len).min(n_bars)).all(|mb| {
+                let plain = model.master_bars.get(mb).is_none_or(|m| m.section.is_empty() && m.marks.is_empty());
+                plain && model.bar_of(mb,slot).and_then(|b|b.voices.get(opts.voice)).is_none_or(|v|
+                    v.iter().all(|b| b.annotations.is_empty() && b.text.is_empty() && b.pick_stroke.is_none()
+                        && b.dynamic.as_deref().is_none_or(|d|d=="MF")
+                        && b.notes.iter().all(|n| n.bend.is_none() && !n.let_ring && n.vibrato==crate::model::Vibrato::None)))
+            }) { 5.5 } else { 11.3 };
         // ---- horizontal: fixed sums, then the uniform content budget ----
         let mut hdrs: Vec<BarHeader> = Vec::with_capacity(*len);
         let mut rhythm_weights: Vec<f64> = Vec::with_capacity(*len);
@@ -829,7 +841,10 @@ pub fn render_page(
                             key_alters, space, opts,
                         );
                         let required: f64 = metrics.slots_mm.iter().sum();
-                        let content_mm = b.content_mm.max(required);
+                        // A single bar may exceed the viewport even on its own line.
+                        // Respect its allotted width on both halves of a paired system.
+                        let content_mm = b.content_mm.max(0.0);
+                        let fit = (content_mm / required.max(1e-9)).min(1.0);
                         let extra = (content_mm - required).max(0.0);
                         let weights: Vec<f64> = voice.iter().map(|bb| bb.duration.to_f64().max(1e-6)).collect();
                         let total_weight: f64 = weights.iter().sum::<f64>().max(1e-9);
@@ -838,17 +853,18 @@ pub fn render_page(
                         let mut acc = x0;
                         for i in 0..voice.len() {
                             let req = metrics.slots_mm.get(i).copied().unwrap_or(0.0);
-                            let w = req + extra * (weights[i] / total_weight);
+                            let w = req * fit + extra * (weights[i] / total_weight);
                             beat_x.push(acc);
                             widths.push(w);
                             acc += w;
                         }
                     }
+                    let mut last_chord = None;
                     let mut onset = Rat::ZERO;
                     for (bi, beat) in voice.iter().enumerate() {
                         // TAB finds its slot on the exact onset grid. Notation
                         // indexes the engraved widths computed above directly.
-                        let slot = if !staff.tab || opts.paired_tab {
+                        let beat_slot = if !staff.tab || opts.paired_tab {
                             beat_x.get(bi).copied().map(|p| (p, p + widths.get(bi).copied().unwrap_or(0.0)))
                         } else {
                             slots
@@ -863,7 +879,7 @@ pub fn render_page(
                                     })
                                 })
                         };
-                        let (x, x_end) = match slot {
+                        let (x, x_end) = match beat_slot {
                             Some(pair) => pair,
                             None => {
                                 let px = if grid.end.is_zero() {
@@ -874,6 +890,59 @@ pub fn render_page(
                                 (px, px)
                             }
                         };
+                        if !opts.paired_tab || !staff.tab {
+                            let mut labels=beat.annotations.clone();
+                            if let Some(m)=model.master_bars.get(mb){
+                                if bi==0 {
+                                    if mb>0{if let Some((_,bpm))=layout.tempo.iter().find(|(i,_)|*i==mb){labels.push(format!("{bpm:.0} bpm"))}}
+                                    if !m.section.is_empty(){labels.push(m.section.clone())}
+                                    labels.extend(m.marks.iter().cloned());
+                                }
+                                if m.fermatas.contains(&onset){
+                                    let cx=(x+x_end)*0.5;
+                                    let cy=line_ys[0]-space*1.85;
+                                    items.push(Item::Glyph{code:GlyphCode::AugDot,x:cx,y:cy,space_mm:space,rotate_deg:0.,class:"fermata-dot",data:vec![]});
+                                    items.push(Item::Curve{x1:cx-space*0.85,x2:cx+space*0.85,y1:cy+space*0.1,y2:cy+space*0.1,bulge_mm:-space*0.9,thickness_mm:space*0.13,class:"fermata",data:vec![]});
+                                }
+                            }
+                            for n in &beat.notes {
+                                if let Some(v)=n.ornament.as_deref(){
+                                    labels.push(match v{"Turn"=>"turn","InvertedTurn"=>"inv.turn","UpperMordent"=>"mord.","LowerMordent"=>"inv.mord.",s=>s}.into())
+                                }
+                            }
+                            if let Some(markers)=track_model.and_then(|t|t.pedals.get(&mb)){
+                                let ratio=onset.to_f64()/grid.end.to_f64().max(1e-8);
+                                for &(p,down) in markers{
+                                    if (p-ratio).abs()<1e-6{labels.push(if down{"Ped."}else{"*"}.into())}
+                                }
+                            }
+                            if let Some(pick)=beat.pick_stroke{labels.push(match pick{crate::model::PickStroke::Up=>"V",crate::model::PickStroke::Down=>"Π"}.to_owned())}
+                            if let Some(v)=beat.dynamic.as_deref().filter(|v|*v!="MF"){
+                                if bi==0 || voice[bi-1].dynamic.as_deref()!=Some(v){labels.push(v.to_lowercase())}
+                            }
+                            if !beat.text.is_empty() && !crate::chords::legacy(beat) {
+                                labels.push(beat.text.clone());
+                            }
+                            if let Some(name) = track_model.and_then(|track| crate::chords::name(
+                                beat, track, slot, opts.chords, key_alters < 0,
+                            )) {
+                                if last_chord.as_ref() != Some(&name) {
+                                    let cx = if staff.tab || opts.paired_tab { (x+x_end)*0.5 } else { x };
+                                    let size = ((x_end-x)*1.45 / name.chars().count().max(1) as f64).clamp(1.6, 2.95);
+                                    items.push(Item::Text {
+                                        x: cx, y: line_ys[0] - chord_gap, size_mm: size,
+                                        text: name.clone(), anchor: "middle", class: "chord-name",
+                                        data: vec![("mb", mb.to_string()), ("beat", bi.to_string())],
+                                    });
+                                    last_chord = Some(name);
+                                }
+                            }
+                            for (text,y,class) in [(labels.join(" "),line_ys[0]-space*2.6,"annotation"),
+                                (beat.lyric.clone(),line_ys[line_ys.len()-1]+space*4.5,"lyric")] {
+                                if !text.is_empty(){items.push(Item::Text{x,y,size_mm:space*0.86,text,anchor:"start",class,
+                                    data:vec![("mb",mb.to_string()),("beat",bi.to_string()),("system",s.to_string())]})}
+                            }
+                        }
                         let x_end_of_beat = x_end;
                         marks.push(BeatMark {
                             mb,
@@ -924,7 +993,7 @@ pub fn render_page(
                             .get(mb)
                             .and_then(|m| m.time.as_deref()),
                     );
-                    draw_beams(&mut items, &spans, group, space, mb, opts, staff.tab);
+                    draw_beams(voice,&mut items, &spans, group, space, mb, opts, staff.tab);
                     draw_tuplet_marks(
                         &mut items,
                         voice,
@@ -954,6 +1023,26 @@ pub fn render_page(
                     ("pos", "right".into()),
                 ],
             });
+            if let Some(m)=model.master_bars.get(mb){
+                if let Some(n) = layout.master_bars.get(mb).and_then(|v|v.repeat_count).filter(|&n| m.repeat_end && n>2) {
+                    items.push(Item::Text {
+                        x:right-0.9, y:line_ys[0]-1.25, size_mm:2.1, text:format!("×{n}"),
+                        anchor:"end",class:"repeat-count",data:vec![("mb",mb.to_string())],
+                    });
+                }
+                for (edge,dir,repeat) in [(bx,1.,m.repeat_start),(right,-1.,m.repeat_end)]{
+                    if repeat || (dir<0. && m.double_bar){
+                        items.push(Item::Rect{x:edge+dir*space*0.42-w*0.5,y:line_ys[0],w:BARLINE_W_MM,h:staff_h,class:"double-bar",data:vec![("mb",mb.to_string())]});
+                    }
+                    if repeat{
+                        let mid=line_ys[0]+staff_h*0.5;
+                        let gap=if line_ys.len()%2==0{space}else{space*0.5};
+                        for y in [mid-gap,mid+gap]{
+                            items.push(Item::Glyph{code:GlyphCode::AugDot,x:edge+dir*space*0.95,y,space_mm:space,rotate_deg:0.,class:"repeat-dot",data:vec![("mb",mb.to_string())]});
+                        }
+                    }
+                }
+            }
             sys.barlines_mm.push(right);
 
             // bar number above the staff [观测: 0.75 mm above the top line]
@@ -1008,7 +1097,7 @@ pub fn render_page(
 /// grand staff. Studio notation strips reserve this much extra height.
 pub const GRAND_STAFF_SHIFT_MM: f64 = 15.0;
 /// Leave room for lower ledger lines and the TAB technique lane between staves.
-pub const PAIRED_TAB_SHIFT_MM: f64 = 21.0;
+pub const PAIRED_TAB_SHIFT_MM: f64 = 23.0;
 
 /// Physical staff slots owned by one track. A normal instrument has one; the
 /// acoustic piano in a GP8 score owns two (treble right hand, bass left hand).
@@ -1129,8 +1218,8 @@ pub fn render_grand_page(
         combined.items.retain(|item| !matches!(item,
             Item::Text { class: "palm-mute" | "technique" | "beat-technique" | "bend-label", .. }
             | Item::DashedLine { class: "palm-mute-line", .. }
-            | Item::Line { class: "palm-mute-tick" | "bend-arrow", .. }
-            | Item::Polyline { class: "bend", .. }
+            | Item::Line { class: "palm-mute-tick", .. }
+            | Item::Polyline { class: "bend" | "bend-arrow", .. }
         ));
     }
     let sys_index = combined.systems[0].index;
@@ -1260,6 +1349,8 @@ fn technique_label(n: &NoteModel) -> Option<&'static str> {
         Some(harmonic.kind.label())
     } else if n.trill.is_some() {
         Some("tr")
+    } else if n.left_tapped {
+        Some("LH")
     } else if n.tapped {
         Some("T")
     } else {
@@ -1735,7 +1826,8 @@ fn draw_beat(
     // Written value (tuplet scaling removed): glyph, stem and flag choices
     // follow what the composer wrote, not the shortened performed length.
     let nominal = beat.nominal_quarters();
-    let x = if opts.paired_tab && (!staff.tab || beat.rest || beat.notes.is_empty()) {
+    let x = if (opts.paired_tab && !staff.tab)
+        || (staff.tab && (beat.rest || beat.notes.is_empty()) && (opts.paired_tab || opts.rhythm_justify)) {
         (x + x_end) * 0.5
     } else { x };
     let slot_end = x_end;
@@ -1933,7 +2025,7 @@ fn draw_beat(
             items.push(Item::Text {
                 x: text_x,
                 y: y + baseline_shift,
-                size_mm: space * FRET_EM,
+                size_mm: fret_size_mm(space),
                 text: fret_text(n),
                 anchor: "middle",
                 class: "fret",
@@ -1944,6 +2036,12 @@ fn draw_beat(
                     ("string", n.string.to_string()),
                 ],
             });
+            let fingers = finger_label(n);
+            if !fingers.is_empty() {
+                items.push(Item::Text { x:text_x+fret_width(n,space)*0.5+0.08*space,
+                    y:y-0.12*space, size_mm:0.64*space, text:fingers, anchor:"start",
+                    class:"tab-fingering",data:vec![("string",n.string.to_string())]});
+            }
             let top_line = line_ys.first().copied().unwrap_or(y);
             if n.accent.is_staccato() {
                 // A shared overhead position would collapse every chord dot into one.
@@ -2145,6 +2243,9 @@ fn draw_beat(
                         class: "accidental",
                         data: vec![("mb", mb.to_string()), ("beat", beat_index.to_string())],
                     });
+                    if sp.alter.abs()==2{
+                        items.push(Item::Glyph{code,x:acc_x-acc_adv*space,y,space_mm:space,rotate_deg:0.,class:"accidental",data:vec![("mb",mb.to_string()),("beat",beat_index.to_string())]});
+                    }
                     accidental_state.insert(state_key, sp.alter);
                 }
             }
@@ -2609,7 +2710,15 @@ fn draw_tuplet_marks(
     }
 }
 
+fn beam_join(beat:Option<&BeatModel>,same_group:bool)->bool{
+    match beat.and_then(|b|b.beam.as_deref()){
+        Some("Begin"|"Continue")=>true,
+        Some("End")=>false,
+        _=>same_group,
+    }
+}
 fn draw_beams(
+    voice:&[BeatModel],
     items: &mut Vec<Item>,
     spans: &[StemSpan],
     group_quarters: f64,
@@ -2636,7 +2745,7 @@ fn draw_beams(
         while j + 1 < spans.len()
             && spans[j + 1].beams > 0
             && spans[j + 1].beat == spans[j].beat + 1
-            && bucket(spans[j + 1].onset) == bucket(spans[i].onset)
+            && beam_join(voice.get(spans[j].beat),bucket(spans[j+1].onset)==bucket(spans[j].onset))
         {
             j += 1;
         }
@@ -2817,12 +2926,26 @@ fn draw_flags(items: &mut Vec<Item>, span: &StemSpan, space: f64, mb: usize, opt
     }
 }
 
-const FRET_EM: f64 = 1.35;
+// Wider string spacing should separate stacked frets without enlarging
+// the digits (and their white outlines) by the same amount.
+fn fret_size_mm(space: f64) -> f64 {
+    (1.35 * space).min(3.04)
+}
 
 // Estimated advances for the SVG sans-serif face. Include its white outline
 // in the occupied area, but keep slide endpoints relative to the ink.
+fn finger_label(n:&NoteModel)->String {
+    let mut label=String::new();
+    for (v,symbols) in [(&n.left_finger,"T1234"),(&n.right_finger,"pimac")] {
+        if let Some(i)=["P","I","M","A","C"].iter().position(|x|*x==v.trim()) {
+            label.push(symbols.as_bytes()[i] as char);
+        }
+    }
+    label
+}
+
 fn fret_width(n: &NoteModel, space: f64) -> f64 {
-    2.0 * fret_ink_half(n, space) + FRET_HALO_EM * FRET_EM * space
+    2.0 * fret_ink_half(n, space) + FRET_HALO_EM * fret_size_mm(space)
 }
 
 pub(crate) const FRET_HALO_EM: f64 = 0.13;
@@ -2835,19 +2958,36 @@ fn fret_ink_half(n: &NoteModel, space: f64) -> f64 {
         '?' => 0.611,
         _ => 0.556,
     }).sum();
-    em * space * FRET_EM * 0.5
+    em * fret_size_mm(space) * 0.5
+}
+
+/// Right edge of a centred TAB number, including its halo and finger labels.
+pub(super) fn bend_tail_offset(n: &NoteModel, space: f64) -> f64 {
+    fret_width(n, space) * 0.5 + (0.12 + 0.5 * finger_label(n).len() as f64) * space
 }
 
 /// A chord shares one centre. Keep a small gap between adjacent outlines.
 pub fn tab_slot_min_mm(beat: &BeatModel, space: f64) -> f64 {
-    if beat.rest || beat.notes.is_empty()
-        || (beat.slashed && !beat.notes.iter().any(|n| n.tie_destination))
-    {
+    if beat.rest || (beat.notes.is_empty() && !beat.dead_slapped) {
+        let rest = glyphs::rest_for_quarters(beat.nominal_quarters(), beat.dots);
+        return (glyphs::glyph(rest).advance + 0.65 + 0.6 * beat.dots.clamp(0, 2) as f64) * space;
+    }
+    if beat.notes.is_empty() || (beat.slashed && !beat.notes.iter().any(|n| n.tie_destination)) {
         return 1.2 * space;
     }
-    let widest = beat.notes.iter().map(|n| fret_width(n, space)).fold(0.0, f64::max);
-    let minimum = if beat.notes.iter().any(|n| n.bend.is_some()) { 3.2 * space } else { 0.0 };
-    (widest + 0.32 * space).max(minimum)
+    let widest = beat.notes.iter().map(|n| fret_width(n, space)+finger_label(n).len() as f64*space).fold(0.0, f64::max);
+    // The bend lives to the right of the centred fret, not above the whole slot.
+    let minimum = beat.notes.iter().filter(|n| n.bend.is_some())
+        .map(|n| 2.0 * (bend_tail_offset(n, space) + 1.55 * space))
+        .fold(0.0, f64::max);
+    let gap = if beat.notes.len() > 1 && beat.notes.iter().any(|n| n.accent.is_staccato()) {
+        1.1 // per-string dots sit to the left of the chord
+    } else if beat.notes.iter().any(|n| n.slide.is_some() || n.hopo_origin) {
+        0.95
+    } else {
+        0.52
+    };
+    (widest + gap * space).max(minimum)
 }
 
 /// Borrow only the missing width from other slots in the same measure.
@@ -2873,7 +3013,7 @@ fn fit_tab_slots(widths: &mut [f64], voice: &[BeatModel], space: f64) {
 }
 
 /// TAB line index for a 0-based-from-lowest string: the top line is the highest string.
-fn tab_line(string: i32, lines: usize) -> usize {
+pub(super) fn tab_line(string: i32, lines: usize) -> usize {
     let idx = string.max(0) as usize;
     lines.saturating_sub(1).saturating_sub(idx)
 }
@@ -3181,7 +3321,7 @@ fn notation_stem_directions(
             i += 1;
             continue;
         }
-        let bucket = (onsets[i] / group_q + 1e-9).floor() as i64;
+
         let mut indices = Vec::new();
         let mut j = i;
         while j < voice.len() {
@@ -3191,7 +3331,7 @@ fn notation_stem_directions(
                 break;
             }
             let bj_bucket = (onsets[j] / group_q + 1e-9).floor() as i64;
-            if bj_bucket != bucket { break; }
+            if j>i && !beam_join(voice.get(j-1),bj_bucket==(onsets[j-1]/group_q+1e-9).floor() as i64){break;}
             indices.push(j);
             j += 1;
         }
@@ -3310,7 +3450,7 @@ fn notation_has_beam_neighbor(
             && !bj.notes.is_empty()
             && nj < 4.0 - 1e-9
             && stems::beam_count(nj) > 0
-            && bucket(onsets[j]) == target
+            && beam_join(voice.get(j.min(i)),bucket(onsets[j]) == target)
     };
     (i > 0 && good(i - 1)) || (i + 1 < voice.len() && good(i + 1))
 }
@@ -3354,7 +3494,17 @@ fn notation_bar_metrics(
         };
         let notation_mm = width_spaces.max(0.8) * space;
         slots_mm.push(if opts.paired_tab {
-            notation_mm.max(tab_slot_min_mm(&voice[i], opts.tab_spacing_mm))
+            // Both staves centre their glyphs in the same slot. A flag or
+            // accidental must fit in its own half, including on the last beat.
+            let (left, right) = extents[i];
+            let gap = if i + 1 == voice.len() { 2.0 * NOTATION_END_GAP } else { NOTATION_BEAT_GAP };
+            let centered = (2.0 * left.max(right) + gap) * space;
+            let beat = &voice[i];
+            let flagged = stems::beam_count(beat.nominal_quarters()) > 0
+                && !beat.rest && !beat.notes.is_empty()
+                && !notation_has_beam_neighbor(voice, &onsets, i, group_q);
+            let flag_width = if flagged { 2.7 * opts.tab_spacing_mm } else { 0.0 };
+            centered.max(flag_width).max(tab_slot_min_mm(beat, opts.tab_spacing_mm))
         } else {
             notation_mm
         });
@@ -3540,6 +3690,15 @@ mod tests {
             notes: vec![NoteModel { fret: Some(fret), ghost, ..Default::default() }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn paired_last_flag_has_clearance_on_both_sides() {
+        let mut opts = RenderOptions::default();
+        opts.paired_tab = true;
+        let voice = [tab_test_beat(5, false)];
+        let metrics = notation_bar_metrics(&voice, Some("4/4"), "G2", &[40], 0, false, 0, 1.5, &opts);
+        assert!(metrics.slots_mm[0] >= 2.7 * opts.tab_spacing_mm);
     }
 
     #[test]
@@ -3856,7 +4015,7 @@ mod tests {
                     Some(points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max)),
                 _ => None,
             }).unwrap();
-            let (bend, height) = label("full");
+            let (bend, height) = label("1");
             assert!(vib < bend - height);
         }
     }
@@ -3916,7 +4075,7 @@ mod tests {
         // One quarter-note group: 16th (2 beams), 8th (1 beam), 16th (2 beams).
         let spans = [span(0, 10.0, 2, 0.0), span(1, 22.0, 1, 0.25), span(2, 34.0, 2, 0.5)];
         let mut items = Vec::new();
-        draw_beams(&mut items, &spans, 1.0, 1.5, 7, &RenderOptions::default(), true);
+        draw_beams(&[],&mut items, &spans, 1.0, 1.5, 7, &RenderOptions::default(), true);
         let beams: Vec<(usize, f64, f64)> = items.iter().filter_map(|item| {
             let Item::Rect { class: "beam", x, w, data, .. } = item else { return None };
             assert!(!data.iter().any(|(k, _)| *k == "partial"), "partial beam rewrite stays rolled back");

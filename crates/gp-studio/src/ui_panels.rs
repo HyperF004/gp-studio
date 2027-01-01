@@ -163,6 +163,10 @@ impl GpStudio {
             }
         });
         if let Some(path) = remove {
+            if self.current.as_ref().is_some_and(|d| d.info.path==path) {
+                if !self.confirm_tab_discard(){return}
+                self.shell.editor.reset_tab();
+            }
             self.library.retain(|d| d.path != path);
             crate::save_library(&self.library);
             if self.current.as_ref().map(|d| &d.info.path) == Some(&path) {
@@ -242,6 +246,12 @@ impl GpStudio {
             for &(col, heading) in columns {
                 cell(ui, col, &mut |ui| {
                     ui.label(RichText::new(heading).size(11.).color(TRACK_CONTROL));
+                    if col==0 && self.current.is_some() {
+                        let enabled=self.opening.is_none() && !self.shell.editor.busy();
+                        if ui.add_enabled(enabled,egui::Button::new(RichText::new("+ 新建音轨").size(11.).color(TRACK_CONTROL)).frame(false)).clicked(){
+                            self.shell.editor.open_track_dialog();
+                        }
+                    }
                 });
             }
             if dock {
@@ -264,6 +274,7 @@ impl GpStudio {
                     shared |= !guitar;
                     if dock && active {
                         let band = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 31.));
+                        if self.shell.editor.reveal_track(i) {ui.scroll_to_rect(band,None);}
                         ui.painter().rect_filled(band, 2., TRACK_ACTIVE);
                         ui.painter().rect_filled(Rect::from_min_size(band.min, Vec2::new(3., band.height())), 1., ACCENT);
                     }

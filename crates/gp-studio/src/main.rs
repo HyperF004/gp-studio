@@ -6,6 +6,10 @@
 //! resvg rasterises the Rust SVG pages, and RustySynth + cpal render a
 //! multi-timbral SoundFont mix. There is no HTTP server and no browser shell.
 
+mod chord_diagram;
+mod editor;
+mod mcp;
+mod mcp_protocol;
 mod audio;
 #[cfg(windows)]
 mod asio_input;
@@ -304,7 +308,7 @@ struct MixTrack {
     staff: StaffView,
     default_staff: StaffView,
     name: String,
-    notes: Vec<TrackNote>,
+    notes: std::sync::Arc<[TrackNote]>,
     program: u8,
     drum: bool,
     instrument: String,
@@ -361,6 +365,7 @@ impl MixTrack {
 }
 
 struct PreparedTrack {
+    diagrams: Vec<Vec<chord_diagram::Placement>>,
     height_mm: f64,
     bars: Vec<Vec<(usize, egui::Rect)>>,
     /// One slot per engraved row; `None` until that row's pixels have been
@@ -433,6 +438,7 @@ fn retire_view_textures(mut view: PreparedView, retired: &mut std::collections::
 }
 
 struct GpStudio {
+    mcp: mcp::Bridge,
     logo: egui::TextureHandle,
     library: Vec<DocInfo>,
     current: Option<LoadedDoc>,
@@ -580,6 +586,7 @@ impl GpStudio {
             recorder: Default::default(),
             shell: ui_shell::ShellState::default(),
             prefs,
+            mcp: Default::default(),
             prefs_dirty_at: None,
             render: view::RenderService::new(),
             loader: score::ScoreLoader::new(),
@@ -635,9 +642,10 @@ impl GpStudio {
     fn open_dialog(&mut self, ctx: &egui::Context) {
         let picked = rfd::FileDialog::new()
             .set_title("打开乐谱或音色预设")
-            .add_filter("乐谱与音色预设", &["gp", "gpx", "gpif", "gpfx"])
+            .add_filter("乐谱与音色预设", &["gp", "gpx", "gpif", "gpfx", "cho", "chordpro"])
             .add_filter("GP Studio 音色预设", &["gpfx"])
             .add_filter("Guitar Pro", &["gp", "gpx", "gpif"])
+            .add_filter("台湾谱", &["cho", "chordpro"])
             .pick_file();
         if let Some(path) = picked {
             self.open_path(ctx, &path);
@@ -648,12 +656,14 @@ impl GpStudio {
     /// the previous document (if any) keeps showing, so opening a big score
     /// no longer freezes the window. A second open supersedes the first.
     fn open_path(&mut self, _ctx: &egui::Context, path: &Path) {
+        if editor::chart_file(path) { self.open_chart(path);return; }
         if preset::is_preset(path) {
             self.open_preset(path, self.fx_track.unwrap_or(self.track));
             return;
         }
         self.pause();
         self.error = None;
+        if !self.confirm_tab_discard() {return}
         self.opening = Some(self.loader.submit(path.to_path_buf()));
     }
 
@@ -670,6 +680,7 @@ impl GpStudio {
                     self.voice = 0;
                     self.zoom = 1.0;
                     self.settings_open = false;
+                    self.shell.editor.reset_tab();
                     self.install_doc(ctx, doc);
                     self.restore_score_preferences();
                 }
@@ -687,7 +698,7 @@ impl GpStudio {
 
     fn install_doc(&mut self, ctx: &egui::Context, doc: LoadedDoc) {
         self.shell.reset_dock();
-        self.info_upsert(&doc.info);
+        if !self.shell.editor.is_new_score() { self.info_upsert(&doc.info); }
         let title = doc.info.title.clone();
         let names = doc.info.tracks.clone();
         self.mix = doc.tracks_audio.iter().enumerate().map(|(i, a)| {
@@ -702,6 +713,7 @@ impl GpStudio {
         self.fx_track = None;
         self.fx_selected_slot = None;
         self.fx_error = None;
+        self.mcp.revision += 1;
         self.current = Some(doc);
         self.clear_loop();
         self.playing = false;
@@ -752,7 +764,7 @@ impl GpStudio {
         if !self.mix.is_empty() {
             self.track = saved.active_track.unwrap_or(0).min(self.mix.len() - 1);
         } else { self.track = 0; }
-        self.voice = saved.voice.unwrap_or(0).min(1);
+        self.voice = saved.voice.unwrap_or(0).min(3);
         if let Some(z) = saved.zoom { if z.is_finite() { self.zoom = z.clamp(view::ZOOM_MIN, view::ZOOM_MAX); } }
         // Multi-track display is deliberately session-only and OFF by default.
         // Opening a score always starts in single-track mode: only the active
@@ -905,6 +917,7 @@ impl GpStudio {
         if self.pos >= total - 1e-6 {
             self.pos = 0.0;
         }
+        self.shell.editor.cancel_tail();
         self.playing = true;
         // Pausing clears everything that was queued inside the look-ahead
         // horizon. Rebuild the note cursors from the frozen position.
@@ -958,7 +971,8 @@ impl GpStudio {
             self.loop_bars = Some((first, last));
             self.pos = start;
             self.follow_key = None;
-            if self.playing { self.resync_mix(); } else { self.play(); }
+            self.playing = false;
+            self.resync_mix();
         }
     }
 
@@ -967,6 +981,7 @@ impl GpStudio {
     }
 
     fn seek_to(&mut self, t: f64) {
+        self.shell.editor.cancel_tail();
         if self.loop_bars.is_some() && self.loop_segment(t).is_none() {
             self.clear_loop();
         }
@@ -986,6 +1001,7 @@ impl GpStudio {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        if self.editor_keys(ctx) || ctx.egui_wants_keyboard_input() {return}
         let (ctrl_o, space, left, right, home, end) = ctx.input(|i| (
             i.modifiers.ctrl && i.key_pressed(egui::Key::O),
             i.key_pressed(egui::Key::Space),
@@ -1124,17 +1140,16 @@ impl GpStudio {
                     continue;
                 }
                 let at = rel_start.max(0.0);
-                let dur = (rel_end - at).max(0.05);
+                let dur = (rel_end - at).max(0.008);
                 let velocity = if track.drum {
                     (104.0 * track.volume).round().clamp(1.0, 127.0) as i32
                 } else {
                     100
                 };
-                // Explicit GP arpeggio always rolls the chord; pick-stroke hints
-                // steer a roll that is already active; otherwise alternate down/up.
+                // Explicit GP arpeggio always rolls the chord; explicit strokes also work with auto-strum off.
                 let explicit_arpeggio = note.pitches.iter().find_map(|p| p.arpeggio);
                 let explicit_pick = note.pitches.iter().find_map(|p| p.pick_stroke);
-                let strum_chord = !track.drum && is_strum_chord(note) && (explicit_arpeggio.is_some() || strum_track);
+                let strum_chord = !track.drum && is_strum_chord(note) && (explicit_arpeggio.is_some() || explicit_pick.is_some() || strum_track);
                 let downstroke = match (explicit_arpeggio, explicit_pick) {
                     (Some(gp_render::model::ArpeggioDirection::Down), _) => true,
                     (Some(gp_render::model::ArpeggioDirection::Up), _) => false,
@@ -1146,7 +1161,8 @@ impl GpStudio {
                     chord_ordinal += 1;
                     if let Some(slot) = self.strum_ordinals.get_mut(ti) { *slot = chord_ordinal; }
                     if let Some(slot) = self.strum_ordinal_for.get_mut(ti) { *slot = *next; }
-                    strum_pitch_plan(note, true, downstroke, self.strum_ms, speed, dur)
+                    let gap = if explicit_arpeggio.is_some() { self.strum_ms.max(18.0) } else { self.strum_ms };
+                    strum_pitch_plan(note, true, downstroke, gap, speed, dur)
                 } else {
                     Vec::new()
                 };
@@ -1186,6 +1202,9 @@ impl GpStudio {
                     let (pitch_delay, velocity_gain) = plan.get(pi).copied().unwrap_or((0.0, 1.0));
                     let pitch_at = at + pitch_delay;
                     let pitch_end = pitch_at + dur;
+                    if !pitch.dead{
+                        pitch.expression.schedule(&mut batch,note_ch,lane,pitch_at,pitch_end);
+                    }
                     let velocity = ((velocity as f32 * velocity_gain).round() as i32).clamp(1, 127);
                     if let Some(bend) = &pitch.bend {
                         schedule_bend_curve(&mut batch, note_ch, bend, pitch_at, pitch.beat_sec / speed, lane);
@@ -1325,6 +1344,7 @@ impl GpStudio {
         while let Some(msg) = self.render.try_recv() {
             let view::RenderMessage::Track { id, track, live, key, paper_width_pt, total_width_mm, height_mm, rows_count, result } = msg;
             if live {
+                if self.requested_layout.as_ref().is_none_or(|wanted|wanted.revision!=key.revision || wanted.chords!=key.chords || wanted.diagrams!=key.diagrams){continue}
                 // Streamed frames carry the focused track only. In stacked view
                 // keep the complete previous stack on screen until the final
                 // all-track revision is ready instead of blanking other staves.
@@ -1364,6 +1384,7 @@ impl GpStudio {
                 let staff_spans = crate::ui_shell::staff_spans_by_row(&rendered.timeline, rows_count);
                 let track_view = PreparedTrack {
                     height_mm,
+                    diagrams: rendered.rows.iter_mut().map(|r| std::mem::take(&mut r.diagrams)).collect(),
                     bars: rendered.rows.iter_mut().map(|r| std::mem::take(&mut r.bars)).collect(),
                     textures: (0..rows_count).map(|_| None).collect(),
                     atlas, atlas_rows,
@@ -1401,7 +1422,8 @@ impl GpStudio {
                     let n = rendered.rows.len();
                     target.tracks[track] = Some(PreparedTrack {
                         height_mm,
-                        bars: rendered.rows.iter_mut().map(|r| std::mem::take(&mut r.bars)).collect(),
+                        diagrams: rendered.rows.iter_mut().map(|r| std::mem::take(&mut r.diagrams)).collect(),
+                    bars: rendered.rows.iter_mut().map(|r| std::mem::take(&mut r.bars)).collect(),
                         textures: (0..n).map(|_| None).collect(),
                         atlas: Vec::new(),
                         atlas_rows: Vec::new(),
@@ -1574,6 +1596,7 @@ impl GpStudio {
     /// something actually changed. Called once per frame after all panels have
     /// reconciled their edits.
     fn remember_preferences(&mut self) {
+        if self.shell.editor.is_new_score() { return; }
         let Some(doc) = self.current.as_ref() else { return; };
         let key = preferences::score_key(&doc.info.path);
         let mut tracks = std::collections::BTreeMap::new();
@@ -1641,6 +1664,11 @@ impl eframe::App for GpStudio {
         if self.recorder.active() {
             self.recorder.poll();
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        self.poll_edit(&ctx);
+        self.poll_mcp(&ctx);
+        if ctx.input(|i|i.viewport().close_requested()) && !self.confirm_editor_close() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         self.handle_keys(&ctx);
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
@@ -1751,7 +1779,7 @@ mod bend_tests {
         let make = |name: &str, bend: Option<gp_render::model::BendData>, drum: bool| MixTrack {
             staff: StaffView::Auto, default_staff: StaffView::Tab,
             name: name.to_string(),
-            notes: vec![TrackNote { start: 0.0, dur: 0.5, pitches: vec![score::TrackPitch { guitar: Default::default(), midi: 60, velocity: 1.0, bend, beat_sec: 0.5, dead: false, vibrato: Default::default(), trill: None, tremolo: None, arpeggio: None, pick_stroke: None }] }],
+            notes: vec![TrackNote { start: 0.0, dur: 0.5, pitches: vec![score::TrackPitch {expression:Default::default(), guitar: Default::default(), midi: 60, velocity: 1.0, bend, beat_sec: 0.5, dead: false, vibrato: Default::default(), trill: None, tremolo: None, arpeggio: None, pick_stroke: None }] }].into(),
             program: 30, drum, instrument: "Guitar".into(), mute: false, solo: false, volume: 0.8, pan: 0.5, visible: false, bend_channel: None,
         };
         let mut mix = vec![make("Rhythm", None, false), make("Lead", Some(bend), false), make("Drumkit", None, true)];
@@ -1778,6 +1806,7 @@ mod bend_tests {
             start: 0.0,
             dur: 1.0,
             pitches: midis.iter().map(|&(midi, dead)| score::TrackPitch {
+                expression:Default::default(),
                 guitar: Default::default(), midi, velocity: 1.0, bend: None, beat_sec: 1.0, dead, vibrato: Default::default(), trill: None, tremolo: None, arpeggio: None, pick_stroke: None,
             }).collect(),
         }
@@ -1876,13 +1905,13 @@ mod bend_tests {
     /// and playback went silent while the playhead kept running. This drives
     /// `schedule_audio` frame by frame and requires the cursor to keep
     /// following the playhead well past the first window.
-    fn scheduling_fixture() -> GpStudio {
+    pub(super) fn scheduling_fixture() -> GpStudio {
         // 60 eighth notes at 0.5 s spacing = 30 s of music, one track.
         let notes: Vec<TrackNote> = (0..60)
             .map(|i| TrackNote {
                 start: i as f64 * 0.5,
                 dur: 0.45,
-                pitches: vec![score::TrackPitch { guitar: Default::default(), midi: 60, velocity: 1.0, bend: None, beat_sec: 0.5, dead: false, vibrato: Default::default(), trill: None, tremolo: None, arpeggio: None, pick_stroke: None }],
+                pitches: vec![score::TrackPitch {expression:Default::default(), guitar: Default::default(), midi: 60, velocity: 1.0, bend: None, beat_sec: 0.5, dead: false, vibrato: Default::default(), trill: None, tremolo: None, arpeggio: None, pick_stroke: None }],
             })
             .collect();
         // Real parsed layout (Score has private cache fields and no Default);
@@ -1892,6 +1921,7 @@ mod bend_tests {
         let loaded = gp_render::model::load_models_from_bytes(&fixture_data, "Empty.gp").expect("fixture parses");
         let layout = std::sync::Arc::new(loaded.layout);
         let doc = score::LoadedDoc {
+            source: Default::default(),
             info: score::DocInfo {
                 path: PathBuf::from("synthetic.gp"),
                 name: "synthetic.gp".into(),
@@ -1913,17 +1943,18 @@ mod bend_tests {
                 notes: Vec::new(),
             },
             pages: Vec::new(),
-            tracks_audio: vec![score::TrackAudio { notes: notes.clone(), program: 30, drum: false, instrument: "Guitar".into() }],
+            tracks_audio: vec![score::TrackAudio { notes: notes.clone().into(), program: 30, drum: false, instrument: "Guitar".into() }],
             layout,
             score_model: std::sync::Arc::new(gp_render::model::ScoreModel::default()),
         };
         GpStudio {
+            logo: egui::Context::default().load_texture("fixture", egui::ColorImage::filled([1,1],Color32::WHITE), Default::default()),
             library: Vec::new(),
             current: Some(doc),
             mix: vec![MixTrack {
                 staff: StaffView::Auto, default_staff: StaffView::Tab,
                 name: "Lead".into(),
-                notes,
+                notes: notes.into(),
                 program: 30,
                 drum: false,
                 instrument: "Guitar".into(),
@@ -1975,6 +2006,7 @@ mod bend_tests {
             recorder: Default::default(),
             shell: ui_shell::ShellState::default(),
             prefs: preferences::Preferences::default(),
+            mcp: Default::default(),
             prefs_dirty_at: None,
             render: view::RenderService::new(),
             loader: score::ScoreLoader::new(),
@@ -2521,10 +2553,13 @@ mod bend_tests {
         app.playing = false;
         app.current.as_mut().unwrap().timeline.bars = [0,1,2,1,2,3,4].into_iter()
             .enumerate().map(|(instance, mb)| gp_render::timeline::BarClock {
+            swing:false, holds:vec![],
                 mb, instance, pass: 1, start_sec: instance as f64 * 2.0,
                 seconds: 2.0, beats: 4, quarters: 4.0, unit: 1.0, time: None, bpm: 120.0,
             }).collect();
         app.select_loop(3, 1);
+        assert!(!app.playing && app.loop_on);
+        app.play();
         assert!(app.playing && app.loop_on);
         assert_eq!(app.loop_segments, [(2.0, 6.0), (10.0, 12.0)]);
         assert_eq!(app.pos, 2.0);
@@ -2543,7 +2578,7 @@ mod bend_tests {
         app.select_loop(1, 2);
         assert_eq!(app.loop_segments, [(2.0, 6.0)]);
         app.clear_loop();
-        assert!(app.playing && !app.loop_on);
+        assert!(!app.playing && !app.loop_on);
     }
 
     #[test]

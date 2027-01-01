@@ -55,6 +55,9 @@ impl Default for PedalSettings {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
+    pub show_chords: bool,
+    pub chord_diagrams: bool,
+    pub recognize_chords: bool,
     pub metro_volume: f32,
     /// Master switch for the vendored Facet physical-modeling engine.
     /// Off: every track, electric guitars included, plays through the
@@ -98,6 +101,9 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             metro_volume: 0.75,
+            show_chords: true,
+            chord_diagrams: true,
+            recognize_chords: false,
             facet_enabled: true,
             auto_mix: true,
             auto_mix_amount: 0.75,

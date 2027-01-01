@@ -147,6 +147,11 @@ pub struct MasterBarInfo {
     pub anacrusis: bool,
     pub section: bool,
     pub fermata: bool,
+    pub swing_eighths: bool,
+    pub holds: Vec<(Rat,String)>,
+    pub free_time: bool,
+    pub jump: Option<String>,
+    pub targets: Vec<String>,
     pub repeat_start: bool,
     pub repeat_end: bool,
     /// `<Repeat count="N">`: **total passes** of the section, not extra ones.
@@ -239,6 +244,10 @@ impl Score {
     ) -> Result<Score> {
         let root = gp_gpif::xml::parse(xml).context("parsing GPIF XML")?;
 
+        Self::from_dom(&root,members,source)
+    }
+
+    pub fn from_dom(root:&gp_gpif::Element,members:Option<&BTreeMap<String,Vec<u8>>>,source:&str)->Result<Score>{
         // ---- rhythms -------------------------------------------------------
         let mut rhythms = BTreeMap::new();
         let mut rhythm_values = BTreeMap::new();
@@ -367,7 +376,15 @@ impl Score {
                     bar_ids: ints(mb.child_text_ref("Bars")),
                     anacrusis: mb.child("Anacrusis").is_some(),
                     section: mb.child("Section").is_some(),
-                    fermata: mb.child("Fermata").is_some(),
+                    fermata: mb.child("Fermata").is_some() || mb.child("Fermatas").is_some(),
+                    swing_eighths: mb.child_text_ref("TripletFeel").is_some_and(|v|v.trim()=="Triplet8th"),
+                    free_time: mb.child("FreeTime").is_some(),
+                    jump: mb.child("Directions").and_then(|d|d.child_text("Jump")),
+                    targets: mb.child("Directions").into_iter().flat_map(|d|d.children_named("Target")).map(|v|v.text.trim().to_string()).collect(),
+                    holds: mb.child("Fermatas").into_iter().flat_map(|fs|fs.children_named("Fermata")).filter_map(|f|{
+                        let offset=Rat::parse(f.child_text_ref("Offset")?.trim())?;
+                        Some((offset.mul(Rat::from_i64(4)),f.child_text("Length").unwrap_or_else(||"1.5".into())))
+                    }).collect(),
                     repeat_start: repeat
                         .and_then(|r| r.attr("start"))
                         .map(|v| v.eq_ignore_ascii_case("true"))
@@ -410,7 +427,7 @@ impl Score {
             .and_then(|s| s.child_text_ref("ScoreSystemsDefaultLayout"))
             .map(|s| s.to_string());
         let mut systems_layout = Vec::new();
-        collect_ints_lists(&root, "SystemsLayout", &mut systems_layout);
+        collect_ints_lists(root, "SystemsLayout", &mut systems_layout);
 
         // ---- automations (visible tempo changes break a multirest run) -----
         // `<Automations>` is the second child of `<MasterTrack>`, **not** a child

@@ -128,6 +128,11 @@ struct Frame {
 
 /// Record the spans of every container, its children, and their ids.
 pub fn index(xml: &[u8]) -> Result<DocSpans> {
+    index_with_lists(xml, |_,_| Ok(()))
+}
+
+/// Feed object references to the edit pass while scanning spans, avoiding a second DOM.
+pub(crate) fn index_with_lists(xml:&[u8],mut list:impl FnMut(&str,&[u8])->Result<()>)->Result<DocSpans>{
     let mut reader = Reader::from_reader(xml);
     let mut spans = DocSpans::default();
     let mut stack: Vec<Frame> = Vec::new();
@@ -156,6 +161,10 @@ pub fn index(xml: &[u8]) -> Result<DocSpans> {
                 let frame = stack
                     .pop()
                     .ok_or_else(|| anyhow!("unbalanced end tag at byte {at}"))?;
+                if stack.len()==3 && matches!((stack[2].name.as_str(), frame.name.as_str()),
+                    ("MasterBar","Bars")|("Bar","Voices")|("Voice","Beats")|("Beat","Notes")){
+                    list(&frame.name,&xml[frame.start..end])?;
+                }
                 record(&mut spans, &mut stack, &frame.name, frame.id, (frame.start, end));
             }
             Event::Eof => break,

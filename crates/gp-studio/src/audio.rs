@@ -210,6 +210,10 @@ impl AudioEngine {
         self.with_state(|s| s.schedule_midi(0.0, channel, command, data1, data2));
     }
 
+    pub fn audition(&self, mut events: Vec<MidiBatchEvent>) {
+        self.with_state(|s| s.schedule_preview(&mut events));
+    }
+
     /// Queue many MIDI events in one lock. The queue is sorted once, keeping the
     /// original order for events on the same frame (so an old note-off still
     /// precedes the next attack on the same pitch).
@@ -564,6 +568,24 @@ impl AudioEngine {
             saved.and_then(|boards| boards.get(&i)).is_some_and(|board| board.geoff)
         }).collect();
         self.meter_lanes = (0..slots.len()).map(|i| self.lane_exists(i)).collect();
+    }
+
+    // Adding/undoing a track must not rebuild the other tracks' live pedal chains.
+    pub fn resize_score_lanes(&mut self, slots: &[bool]) {
+        let n = slots.len();
+        self.meters = (0..n+2).map(|_| StereoPeak::default()).collect();
+        self.with_state(|s| {
+            s.clear();
+            s.meters = Arc::clone(&self.meters);
+            s.lane_workers.truncate(n);
+            s.lanes.lock().unwrap_or_else(|p|p.into_inner()).truncate(n);
+            s.ensure_lanes(slots, &|_| None);
+        });
+        self.sampled_lanes.resize(n, false);
+        self.meter_lanes = (0..n).map(|i| self.lane_exists(i)).collect();
+        if self.linein_params().effect_track.is_some_and(|i|i != LIVE_BOARD && i >= n) {
+            self.linein_set_effect_track(None);
+        }
     }
 
     /// Number of lane slots (one per track; empty slots for non-guitar tracks).
@@ -1572,6 +1594,13 @@ impl AudioState {
     /// derived from the single epoch anchor, never from the current callback or
     /// wall-clock position, so an off and the next on of the same pitch keep
     /// their exact sample ordering no matter which UI frame queued them.
+    // The transport can be paused for minutes while the output callback keeps advancing.
+    fn schedule_preview(&mut self, events: &mut [MidiBatchEvent]) {
+        let now = self.rendered_frames.saturating_sub(self.epoch_frame) as f64 / self.sample_rate.max(1) as f64;
+        for event in events.iter_mut() { event.at_secs += now; }
+        self.schedule_batch(events);
+    }
+
     fn schedule_batch(&mut self, events: &[MidiBatchEvent]) {
         if self.source.is_none() { return; }
         let sr = self.sample_rate as f64;
@@ -2153,6 +2182,21 @@ mod tests {
     }
 
     #[test]
+    fn preview_sounds_after_long_pause_and_releases() {
+        let mut state = AudioState::new(48_000).unwrap();
+        state.rendered_frames = 48_000 * 120;
+        state.schedule_preview(&mut [
+            evt(0,0x90,64,96,0.,1),
+            evt(0,0x80,64,0,0.38,1),
+        ]);
+        let mut pcm = vec![0.0f32; 48_000];
+        state.fill(&mut pcm, 2);
+        assert!(pcm.iter().any(|x| x.abs() > 0.005));
+        assert!(state.queue.is_empty());
+        assert!(state.clicks.transport.is_none());
+    }
+
+    #[test]
     fn midi_queue_is_sorted_and_channel_messages_render_audio() {
         let mut state = AudioState::new(48_000).expect("synth with embedded bank");
         state.schedule_midi(0.02, 0, 0x90, 60, 110);
@@ -2560,7 +2604,7 @@ mod tests {
         let mut events = Vec::new();
         let mut id = 1u64;
         let mut e5_cells = Vec::new();
-        for n in &track.notes {
+        for n in track.notes.iter() {
             if n.start < base - 1e-9 || n.start >= base + 1.0 { continue; }
             let at = n.start - base;
             for p in &n.pitches {

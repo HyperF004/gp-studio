@@ -23,6 +23,7 @@ pub enum Icon {
     Trash,
     Reset,
     Metronome,
+    Pencil,
     Gear,
 }
 
@@ -124,6 +125,10 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, 
             line(painter, &[p(-3.2, -8.5), p(-8.6, 9.0), p(8.6, 9.0), p(3.2, -8.5), p(-3.2, -8.5)], stroke);
             painter.line_segment([p(0.0, 8.2), p(4.4, -6.8)], stroke);
             painter.circle_filled(p(3.15, -2.5), 2.1 * s, color);
+        }
+        Icon::Pencil => {
+            line(painter,&[p(-9.,9.),p(-8.,4.),p(5.,-9.),p(9.,-5.),p(-4.,8.),p(-9.,9.)],stroke);
+            line(painter,&[p(2.,-6.),p(6.,-2.)],stroke);
         }
         Icon::Gear => {
             // Flat cog: outlined ring, eight solid teeth and a hub.

@@ -112,8 +112,11 @@ pub struct Stop {
 /// This is one entry per instance, not per master bar: a repeated bar appears
 /// once per pass, each with its own `start_sec`. That is the whole reason the
 /// metronome keeps clicking through a repeat instead of falling silent.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BarClock {
+    pub swing:bool,
+    /// Quarter-note positions and extra held time in quarter units.
+    pub holds:Vec<(f64,f64)>,
     pub mb: usize,
     /// 1-based pass number (1 outside a repeat).
     pub pass: usize,
@@ -159,6 +162,15 @@ pub struct Timeline {
     pub notes: Vec<String>,
 }
 
+impl BarClock {
+    pub fn offset(&self,q:f64)->f64{
+        let q=q.max(0.).min(self.quarters);
+        let phase=q.fract();
+        let swing=if self.swing && q.floor()+1.<=self.quarters+1e-8 {phase.min(1.-phase)/3.}else{0.};
+        let extra:f64=self.holds.iter().filter(|(at,_)|q>*at+1e-8).map(|(_,extra)|extra).sum();
+        quarters_to_sec(q+swing+extra,self.bpm)
+    }
+}
 impl Timeline {
     pub fn duration_sec(&self) -> f64 {
         self.total_sec
@@ -213,9 +225,7 @@ impl Timeline {
     /// 246 irregular times instead of 128 even ones.
     ///
     /// `subdiv` is clicks per beat (1 = plain beats, 2 = eighths, 3 = triplets,
-    /// 4 = sixteenths); subdivisions are marked `sub` so the page can make
-    /// them quieter. Swing is not applied — which feel the file asks for is
-    /// `[未知]`.
+    /// 4 = sixteenths). Subdivisions follow the same clock as the notes.
     pub fn clicks(&self, subdiv: u32) -> Vec<(f64, &'static str)> {
         let div = subdiv.max(1);
         let mut out = Vec::new();
@@ -233,7 +243,7 @@ impl Timeline {
                 } else {
                     "sub"
                 };
-                out.push((bar.start_sec + span * (i as f64) / (n as f64), kind));
+                out.push((bar.start_sec + bar.offset(bar.quarters*i as f64/n as f64), kind));
             }
         }
         // A tempo-less or empty score still has to answer, and callers sort by
@@ -326,8 +336,15 @@ pub fn build_with(
                 .unwrap_or(4.0);
         }
         let beats = ((quarters / unit).round() as usize).max(1);
-        let seconds = quarters_to_sec(quarters, bpm);
+        let holds:Vec<_>=info.into_iter().flat_map(|m|&m.holds).filter_map(|(q,len)|{
+            let at=q.to_f64();
+            let amount=len.trim().parse::<f64>().ok()?;
+            if !(at>=0. && at<quarters && amount.is_finite()){return None}
+            Some((at,(amount-1.).clamp(0.1,4.)*unit.min(quarters-at)))
+        }).collect();
+        let seconds = quarters_to_sec(quarters+holds.iter().map(|x|x.1).sum::<f64>(), bpm);
         bars.push(BarClock {
+            swing:info.is_some_and(|m|m.swing_eighths),holds,
             mb,
             pass: step.pass,
             instance,
@@ -413,8 +430,8 @@ pub fn build_with(
         }
         for mark in &bar.marks {
             stops.push(Stop {
-                t_sec: bar_clock.start_sec + quarters_to_sec(mark.onset.to_f64(), bar_clock.bpm),
-                dur_sec: quarters_to_sec(mark.duration.to_f64(), bar_clock.bpm),
+                t_sec: bar_clock.start_sec + bar_clock.offset(mark.onset.to_f64()),
+                dur_sec: bar_clock.offset(mark.onset.to_f64()+mark.duration.to_f64())-bar_clock.offset(mark.onset.to_f64()),
                 mb: bar.mb,
                 beat: mark.beat,
                 pass: bar_clock.pass,
@@ -503,6 +520,33 @@ pub fn play_order(score: &gp_layout::Score) -> Vec<PlayStep> {
     let mbs = &score.master_bars;
     let mut out = Vec::with_capacity(mbs.len());
     emit_range(mbs, 0, mbs.len(), &mut out);
+    if mbs.iter().any(|m|m.jump.is_some()){
+        let mut performed=Vec::new();
+        let mut taken=std::collections::HashSet::new();
+        let mut pc=0;
+        let mut ending=None;
+        while let Some(step)=out.get(pc){
+            let m=&mbs[step.mb];
+            performed.push(step.clone());
+            pc+=1;
+            if ending==Some("Fine") && m.targets.iter().any(|s|s=="Fine"){break}
+            let Some(jump)=m.jump.as_deref() else{continue};
+            if jump=="DaCoda" && ending!=Some("Coda"){continue}
+            if !taken.insert(step.mb){continue}
+            let target=match jump{
+                "DaCoda"=>out.iter().position(|s|mbs[s.mb].targets.iter().any(|t|t=="Coda")),
+                s if s.starts_with("DaCapo")=>Some(0),
+                s if s.starts_with("DalSegno")=>out.iter().position(|s|mbs[s.mb].targets.iter().any(|t|t=="Segno")),
+                _=>None
+            };
+            if let Some(to)=target{
+                ending=if jump.ends_with("AlFine"){Some("Fine")}else if jump.ends_with("AlCoda"){Some("Coda")}else{None};
+                pc=to;
+            }
+            if performed.len()>out.len().saturating_mul(8){break}
+        }
+        return performed
+    }
     out
 }
 
@@ -566,6 +610,7 @@ fn emit_pass(
 /// nesting. Without the depth count an inner section's end would be mistaken for
 /// the outer one's and the outer section would silently shrink to the inner bars.
 fn matching_end(mbs: &[gp_layout::MasterBarInfo], start: usize, hi: usize) -> Option<usize> {
+    if mbs[start].repeat_end { return Some(start); }
     let mut depth = 0usize;
     for k in start + 1..hi {
         if mbs[k].repeat_start {

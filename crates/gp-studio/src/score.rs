@@ -75,6 +75,7 @@ pub struct PageTex {
 /// One sounding pitch plus the articulations needed by the playback scheduler.
 #[derive(Clone, Debug)]
 pub struct TrackPitch {
+    pub expression: expression::Envelope,
     pub guitar: crate::geoff::Articulation,
     pub midi: i32,
     /// Velocity scale (1.0 = normal pluck). Legato destinations, taps and palm
@@ -112,6 +113,7 @@ pub struct TrackNote {
 
 #[derive(Clone, Debug)]
 struct PitchEvent {
+    expression: expression::Envelope,
     guitar: crate::geoff::Articulation,
     start: f64,
     dur: f64,
@@ -129,13 +131,17 @@ struct PitchEvent {
 
 #[derive(Clone, Debug)]
 pub struct TrackAudio {
-    pub notes: Vec<TrackNote>,
+    pub notes: Arc<[TrackNote]>,
     pub program: u8,
     pub drum: bool,
     pub instrument: String,
 }
 
+mod draft;
+pub(crate) use draft::Draft;
+
 pub struct LoadedDoc {
+    pub source: Arc<Draft>,
     pub info: DocInfo,
     pub timeline: Timeline,
     #[allow(dead_code)]
@@ -348,14 +354,23 @@ fn guitar_dynamic(mark: Option<&str>) -> f32 {
     }
 }
 
+pub(crate) mod expression;
 fn build_track_audio(
     layout: &gp_layout::Score,
     model: &model::ScoreModel,
     timeline: &Timeline,
     names: &[String],
+    reuse: Option<&AudioReuse>,
 ) -> Vec<TrackAudio> {
+    let reuse = reuse.filter(|prev|prev.clock==timeline.bars && prev.tracks.len()==names.len());
     let mut result = Vec::with_capacity(names.len());
     for (ti, name) in names.iter().enumerate() {
+        if let Some(prev) = reuse {
+            if !gp_render::staff_slots_of_track(layout, ti).iter().any(|s|prev.touched.contains(s)){
+                result.push(prev.tracks[ti].clone());
+                continue;
+            }
+        }
         let track_meta = model.tracks.get(ti);
         let tab = track_meta.map(|t| t.tab).unwrap_or(false);
         let (mut program, mut drum) = default_track_instrument(name, tab);
@@ -400,13 +415,20 @@ fn build_track_audio(
                 let mut offsets: Vec<f64> = Vec::with_capacity(voice.len());
                 let mut relative = 0.0f64;
                 for beat in voice {
-                    offsets.push(relative);
-                    relative += beat.duration.to_f64() * 60.0 / clock.bpm;
+                    offsets.push(clock.offset(relative));
+                    relative += beat.duration.to_f64();
                 }
-                let bar_end = clock.start_sec + relative;
+                offsets.push(clock.offset(relative));
+                expression::grace_offsets(voice,&mut offsets);
+                let bar_end = clock.start_sec + offsets[voice.len()];
                 for (bi, beat) in voice.iter().enumerate() {
-                    let dur_sec = beat.duration.to_f64() * 60.0 / clock.bpm;
+                    let mut dur_sec = offsets[bi+1]-offsets[bi];
+                    if beat.performance.grace.is_some() { dur_sec = dur_sec.min(0.085); }
                     let quarter_sec = if beat.duration.to_f64() > 0.0 { dur_sec / beat.duration.to_f64() } else { 0.5 };
+                    let fx=&beat.performance;
+                    if !drum && fx.golpe.is_some() && dur_sec>0. {
+                        pitch_notes.push(expression::body_hit(clock.start_sec+offsets[bi],fx.golpe.as_deref()==Some("Thumb")));
+                    }
                     if beat.rest || dur_sec <= 0.0 {
                         continue;
                     }
@@ -419,6 +441,7 @@ fn build_track_audio(
                         let strings = tuning.len().min(3);
                         for string in 0..strings {
                             pitch_notes.push(PitchEvent {
+                                expression:Default::default(),
                                 start: beat_start, dur: dur_sec.min(0.12),
                                 pitch: tuning[string], velocity: 1.05, bend: None, beat_sec: dur_sec, dead: true,
                                 guitar: crate::geoff::Articulation::new(string as i32, false, false, true),
@@ -429,6 +452,7 @@ fn build_track_audio(
                     }
                     for n in &beat.notes {
                         let Some(pitch) = note_sounding_midi(n, &tuning, transposition, drum)
+                            .map(|m|m+if drum{0}else{fx.octave})
                             .filter(|m| (0..=127).contains(m))
                         else {
                             continue;
@@ -450,6 +474,7 @@ fn build_track_audio(
                                 .unwrap_or(45)
                                 .clamp(0, 127);
                             pitch_notes.push(PitchEvent {
+                                expression:Default::default(),
                                 start: beat_start,
                                 dur: dur_sec.clamp(0.055, 0.14),
                                 pitch: key,
@@ -500,7 +525,14 @@ fn build_track_audio(
                         // applied to each pitch independently so bends/taps can
                         // coexist with normal notes in a chord.
                         let guitar_track = !drum && matches!(program, 24..=31);
-                        let mut velocity = if guitar_track { guitar_dynamic(beat.dynamic.as_deref()) } else { 1.0 };
+                        let mut velocity = if !drum { guitar_dynamic(beat.dynamic.as_deref()) } else { 1.0 };
+                        if !drum{
+                            if fx.slap{velocity*=1.20;dur*=0.64}
+                            if fx.pop{velocity*=1.16;dur*=0.83}
+                            if fx.grace.is_some(){velocity*=0.72}
+                            if n.right_finger=="P"{velocity*=1.045}
+                            else if !n.right_finger.is_empty(){velocity*=0.96}
+                        }
                         if n.ghost {
                             // Ghost note: audible pitch, very soft attack.
                             velocity *= 0.32;
@@ -514,10 +546,10 @@ fn build_track_audio(
                         });
                         if palm_muted {
                             // P.M.: softer, damped chug rather than full ringing sustain.
-                            velocity *= 0.58;
+                            velocity *= if tapped && n.left_tapped { 0.58 * 0.9 } else { 0.58 };
                             dur = (dur * 0.70).max(0.06);
                         } else if tapped {
-                            velocity *= 0.90;
+                            velocity *= if n.left_tapped { 0.81 } else { 0.90 };
                         } else if slide_ms > 0. {
                             velocity *= 0.82;
                         } else if hopo_destination || beat_legato {
@@ -536,20 +568,20 @@ fn build_track_audio(
                         if n.accent.is_tenuto() { velocity *= 1.04; dur = dur.max(dur_sec); }
                         if n.accent.is_staccatissimo() { dur = (dur * 0.25).max(0.045); velocity *= 1.06; }
                         else if n.accent.is_staccato() { dur = (dur * 0.50).max(0.065); velocity *= 1.04; }
-                        let vibrato = if drum { model::Vibrato::None } else { n.vibrato };
+                        let vibrato = if drum { model::Vibrato::None } else if fx.bar_vibrato!=model::Vibrato::None{fx.bar_vibrato}else{ n.vibrato };
                         let trill = if drum || pitch == n.trill.unwrap_or(255) as i32 { None } else {
                             n.trill.map(|alternate| TrillPlay { alternate, step_sec: (quarter_sec * 0.25).clamp(0.035, 0.22) })
                         };
                         let tremolo = if drum || trill.is_some() { None } else {
                             beat.tremolo.map(|t| TremoloPlay { step_sec: (quarter_sec / t.strokes_per_quarter.max(1) as f64).clamp(0.012, 0.5) })
                         };
-                        let idx = pitch_notes.len();
-                        pitch_notes.push(PitchEvent {
+                        let event=PitchEvent {
+                            expression:Default::default(),
                             start: beat_start,
                             dur,
                             pitch,
                             velocity,
-                            bend: if drum { None } else { n.bend },
+                            bend: if drum { None } else { n.bend.or(fx.whammy) },
                             beat_sec: dur_sec,
                             dead: false,
                             guitar: crate::geoff::Articulation::new(n.string as i32, palm_muted, hopo_destination || beat_legato || tapped || slide_ms > 0., false)
@@ -560,7 +592,10 @@ fn build_track_audio(
                             tremolo,
                             arpeggio: beat.arpeggio,
                             pick_stroke: beat.pick_stroke,
-                        });
+                        };
+                        let idx=if drum{pitch_notes.push(event);pitch_notes.len()-1}else{
+                            expression::expand(&mut pitch_notes,event,n,voice,bi,&tuning,transposition)
+                        };
                         if n.tie_origin {
                             ties[vi].insert(pitch, idx);
                         } else {
@@ -571,11 +606,29 @@ fn build_track_audio(
             }
           }
         }
+        if let Some(track)=track_meta.filter(|t|!t.pedals.is_empty()&&!drum){
+            let mut pedal=Vec::new();
+            for bar in &timeline.bars{
+                if let Some(markers)=track.pedals.get(&bar.mb){
+                    for &(p,down) in markers{pedal.push((bar.start_sec+bar.offset(p*bar.quarters),down))}
+                }
+            }
+            pedal.sort_by(|a,b|a.0.total_cmp(&b.0));
+            for event in pitch_notes.iter_mut().filter(|e|!e.dead){
+                let end=event.start+event.dur;
+                let k=pedal.partition_point(|(t,_)|*t<end-1e-7);
+                if k>0&&pedal[k-1].1{
+                    let release=pedal[k..].iter().find(|(_,down)|!*down).map_or(timeline.total_sec,|p|p.0);
+                    event.dur=event.dur.max(release-event.start)
+                }
+            }
+        }
         // Re-group simultaneous pitches with the same lifetime into chord events,
         // preserving each pitch's articulation metadata.
         let mut grouped: std::collections::BTreeMap<(u64, u64), Vec<TrackPitch>> = std::collections::BTreeMap::new();
         for e in pitch_notes {
             let p = TrackPitch {
+                expression:e.expression,
                 midi: e.pitch,
                 velocity: e.velocity,
                 bend: e.bend,
@@ -600,7 +653,7 @@ fn build_track_audio(
             .collect();
         notes.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
         let instrument = if drum { "Drum Kit".to_string() } else { instrument_label(program).to_string() };
-        result.push(TrackAudio { notes, program, drum, instrument });
+        result.push(TrackAudio { notes:notes.into(), program, drum, instrument });
     }
     result
 }
@@ -653,9 +706,9 @@ fn rasterize(svg_text: &str) -> Result<(Vec<u8>, u32, u32)> {
 #[allow(dead_code)]
 pub fn load_document(ctx: &egui::Context, path: &Path, track: usize, voice: usize, staff: StaffView) -> Result<LoadedDoc> {
     let data = std::fs::read(path).with_context(|| format!("读取 {}", path.display()))?;
-    let ext = extension_of(path);
-    let format = detect_format(&data, &ext)?;
-    let loaded = model::load_models_from_bytes(&data, &path.display().to_string()).context("解析乐谱失败")?;
+    let source=Arc::new(Draft::open(data.into())?);
+    let format=source.format(path)?;
+    let loaded=source.models(path)?;
     let (layout, model) = (loaded.layout, loaded.model);
     let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "score.gp".into());
     let title = loaded.title.unwrap_or_else(|| Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.clone()));
@@ -701,10 +754,11 @@ pub fn load_document(ctx: &egui::Context, path: &Path, track: usize, voice: usiz
         anyhow::bail!("没有渲染出任何页面");
     }
     let timeline = gp_render::timeline::build_with(&layout, &pages_geom, Playback { track, voice })?;
-    let tracks_audio = build_track_audio(&layout, &model, &timeline, &tracks);
+    let tracks_audio = build_track_audio(&layout, &model, &timeline, &tracks, None);
     let layout = Arc::new(layout);
     let model = Arc::new(model);
     Ok(LoadedDoc {
+        source,
         info: DocInfo { path: path.to_path_buf(), name, title, artist, format, bars: layout.master_bars.len(), tracks },
         timeline,
         pages: pages_tex,
@@ -719,9 +773,28 @@ pub fn load_document(ctx: &egui::Context, path: &Path, track: usize, voice: usiz
 /// so opening a document never blocks on a fixed-resolution raster pass.
 pub fn load_score_for_app(path: &Path) -> Result<LoadedDoc> {
     let data = std::fs::read(path).with_context(|| format!("读取 {}", path.display()))?;
-    let ext = extension_of(path);
-    let format = detect_format(&data, &ext)?;
-    let loaded = model::load_models_from_bytes(&data, &path.display().to_string()).context("解析乐谱失败")?;
+    from_bytes(path, data.into())
+}
+
+pub fn from_bytes(path:&Path, data: Arc<[u8]>) -> Result<LoadedDoc> {
+    from_draft(path, Arc::new(Draft::open(data)?))
+}
+
+pub(crate) fn from_draft(path: &Path, source: Arc<Draft>) -> Result<LoadedDoc> {
+    from_revision(path,source,None)
+}
+
+/// Only local note edits may reuse other tracks. Adding the first note to
+/// an empty bar can move the shared clock, in which case all lanes rebuild.
+pub(crate) struct AudioReuse {
+    pub clock: Vec<gp_render::timeline::BarClock>,
+    pub tracks: Vec<TrackAudio>,
+    pub touched: Vec<usize>,
+}
+
+pub(crate) fn from_revision(path: &Path, source: Arc<Draft>, reuse:Option<AudioReuse>) -> Result<LoadedDoc> {
+    let format=source.format(path)?;
+    let loaded=source.models(path)?;
     let (layout, model) = (loaded.layout, loaded.model);
     let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "score.gp".into());
     let title = loaded.title.unwrap_or_else(|| Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.clone()));
@@ -735,10 +808,11 @@ pub fn load_score_for_app(path: &Path) -> Result<LoadedDoc> {
     // Empty pages still produce the complete musical clock (bars/order/tempo);
     // the visible stops are installed when the first track strip arrives.
     let timeline = gp_render::timeline::build_with(&layout, &[], Playback::default())?;
-    let tracks_audio = build_track_audio(&layout, &model, &timeline, &tracks);
+    let tracks_audio = build_track_audio(&layout, &model, &timeline, &tracks, reuse.as_ref());
     let layout = Arc::new(layout);
     let model = Arc::new(model);
     Ok(LoadedDoc {
+        source,
         info: DocInfo { path: path.to_path_buf(), name, title, artist, format, bars: layout.master_bars.len(), tracks },
         timeline,
         pages: Vec::new(),
@@ -876,7 +950,7 @@ mod tests {
         for t in &doc.tracks_audio {
             // Flatten to per-pitch intervals.
             let mut per: std::collections::HashMap<i32, Vec<(f64, f64)>> = std::collections::HashMap::new();
-            for n in &t.notes {
+            for n in t.notes.iter() {
                 for p in &n.pitches {
                     per.entry(p.midi).or_default().push((n.start, n.start + n.dur));
                 }

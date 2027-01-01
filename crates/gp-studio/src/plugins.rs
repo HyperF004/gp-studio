@@ -253,7 +253,7 @@ pub fn track_info(name: &str, audio: &TrackAudio) -> TrackInfo {
     let mut bend_count = 0usize;
     let mut pitch_min: Option<i32> = None;
     let mut pitch_max: Option<i32> = None;
-    for note in &audio.notes {
+    for note in audio.notes.iter() {
         for pitch in &note.pitches {
             note_count += 1;
             pitch_min = Some(pitch_min.map_or(pitch.midi, |m: i32| m.min(pitch.midi)));
@@ -350,7 +350,7 @@ mod tests {
     }
 
     fn pitch(midi: i32, bend: Option<gp_render::model::BendData>) -> TrackPitch {
-        TrackPitch { guitar: Default::default(), midi, velocity: 1.0, bend, beat_sec: 0.5, dead: false, vibrato: Default::default(), trill: None, tremolo: None, arpeggio: None, pick_stroke: None }
+        TrackPitch {expression:Default::default(), guitar: Default::default(), midi, velocity: 1.0, bend, beat_sec: 0.5, dead: false, vibrato: Default::default(), trill: None, tremolo: None, arpeggio: None, pick_stroke: None }
     }
 
     #[test]
@@ -368,7 +368,7 @@ mod tests {
             notes: vec![
                 TrackNote { start: 0.0, dur: 0.5, pitches: vec![pitch(40, None), pitch(52, None)] },
                 TrackNote { start: 0.5, dur: 0.5, pitches: vec![pitch(76, Some(bend))] },
-            ],
+            ].into(),
             program: 30,
             drum: false,
             instrument: "Distortion Guitar".to_string(),
@@ -390,7 +390,7 @@ mod tests {
 
     #[test]
     fn empty_track_reports_no_pitch_range() {
-        let audio = TrackAudio { notes: Vec::new(), program: 0, drum: true, instrument: "Drum Kit".into() };
+        let audio = TrackAudio { notes: Default::default(), program: 0, drum: true, instrument: "Drum Kit".into() };
         let info = track_info("Kit", &audio);
         assert_eq!(info.note_count, 0);
         assert_eq!(info.pitch_min, None);

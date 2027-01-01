@@ -18,6 +18,7 @@ use gp_render::timeline::{Playback, Timeline};
 use gp_render::{render_page, svg, RenderOptions, StaffChoice};
 
 use crate::score::StaffView;
+mod rows;
 
 /// Logical pixels per paper millimetre at 100 %. 100 % is the natural reading
 /// size; zooming in keeps glyphs larger and consequently fits fewer bars per
@@ -30,17 +31,17 @@ pub const TRACK_GUTTER_W: f32 = 86.0;
 
 /// Left paper margin of the responsive score; the system-start barline begins here.
 pub const MARGIN_X_MM: f64 = 7.0;
-const STRIP_TOP_MM: f64 = 9.6;
-const TAB_SPACE_MM: f64 = 2.25;
+const STRIP_TOP_MM: f64 = 10.8;
+pub(crate) const TAB_SPACE_MM: f64 = 2.52;
 const TAB_LINES: usize = 6;
-const STRIP_BOTTOM_MM: f64 = 10.6;
+const STRIP_BOTTOM_MM: f64 = 13.0;
 /// Top line to bottom line plus the annotation lane above and rhythm lane below.
 pub const STRIP_HEIGHT_MM: f64 = STRIP_TOP_MM + TAB_SPACE_MM * (TAB_LINES as f64 - 1.0) + STRIP_BOTTOM_MM;
 
 
 /// Natural millimetres of content per sqrt-of-duration weight. Dense bars get
 /// more room, empty bars compact, and changing the zoom changes line breaks.
-const NATURAL_MM_PER_WEIGHT: f64 = 6.5;
+const NATURAL_MM_PER_WEIGHT: f64 = 7.15;
 const BAR_FIXED_MM: f64 = 4.625;
 const SYSTEM_HEADER_MM: f64 = 4.041;
 const FIRST_SYSTEM_EXTRA_MM: f64 = 3.325;
@@ -66,6 +67,9 @@ pub fn zoom_preview_scale(rendered_zoom_milli: i32, target_zoom_milli: i32) -> f
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewKey {
+    pub diagrams: bool,
+    pub chords: gp_render::chords::Mode,
+    pub revision:usize,
     pub width_px: u32,
     pub zoom_milli: i32,
     pub staves: Vec<StaffView>,
@@ -89,13 +93,29 @@ pub struct LayoutPlan {
     pub weights: Vec<f64>,
 }
 
-fn time_quarters(time: Option<&str>) -> f64 {
+pub(crate) fn time_quarters(time: Option<&str>) -> f64 {
     let Some((num, den)) = time.and_then(|t| t.split_once('/')) else { return 4.0; };
     let (Ok(num), Ok(den)) = (num.trim().parse::<f64>(), den.trim().parse::<f64>()) else { return 4.0; };
     if num > 0.0 && den > 0.0 { num * 4.0 / den } else { 4.0 }
 }
 
-/// Use the larger of rhythmic space and TAB label space, shared across tracks.
+// Reserve room per beat. A whole-measure maximum lets a long note mask
+// the space needed by the short, labelled notes that follow it.
+fn beat_width_mm(beat: &gp_render::model::BeatModel, tab: bool) -> f64 {
+    let natural = beat.duration.to_f64().sqrt() * NATURAL_MM_PER_WEIGHT;
+    let ink = if tab {
+        let slot = gp_render::layout::tab_slot_min_mm(beat, TAB_SPACE_MM);
+        if beat.notes.is_empty() || beat.rest || beat.slashed { slot }
+        else { slot + if beat.notes.len() > 1 { 1.35 } else { 0.85 } }
+    } else {
+        let chord = if beat.notes.len() > 1 { 0.8 } else { 0.0 };
+        3.55 + chord + beat.dots.clamp(0, 2) as f64 * 0.85
+    };
+    let label = beat.lyric.chars().take(12).map(|c| if c.is_ascii() { 0.56 } else { 1.0 }).sum::<f64>();
+    natural.max(ink).max((label + 0.5) * 0.86 * if tab { TAB_SPACE_MM } else { 1.5 })
+}
+
+/// All visible tracks share the widest part's measure weight.
 pub fn rhythm_weights(score: &gp_layout::Score, model: &ScoreModel, voice: usize, focus: Option<usize>, staves: &[StaffView]) -> Vec<f64> {
     let n = score.master_bar_count();
     let slot_count = model.master_bars.first().map(|m| m.bar_ids.len()).unwrap_or_else(|| score.track_count().max(model.tracks.len()));
@@ -124,17 +144,12 @@ pub fn rhythm_weights(score: &gp_layout::Score, model: &ScoreModel, voice: usize
             }
             if let Some(bar) = model.bar_of(mb, slot) {
                 if let Some(beats) = bar.voices.get(voice) {
-                    let mut weight = 0.0_f64;
-                    let mut minimum_mm = 0.0;
-                    for beat in beats {
-                        let duration = beat.duration.to_f64();
-                        if duration <= 1e-9 { continue; }
-                        weight += duration.sqrt();
-                        if tab && bar.simile.is_none() {
-                            minimum_mm += gp_render::layout::tab_slot_min_mm(beat, TAB_SPACE_MM);
-                        }
-                    }
-                    weight = weight.max(minimum_mm / NATURAL_MM_PER_WEIGHT);
+                    let weight = beats.iter().filter(|b| b.duration.to_f64() > 1e-9)
+                        .map(|beat| if bar.simile.is_some() {
+                            beat.duration.to_f64().sqrt()
+                        } else {
+                            beat_width_mm(beat, tab) / NATURAL_MM_PER_WEIGHT
+                        }).sum::<f64>();
                     if weight > best { best = weight; }
                 }
             }
@@ -172,30 +187,39 @@ pub fn plan_layout(
     let total_width_mm = (paper_width_pt / (BASE_PX_PER_MM * zoom)) as f64;
     let body_mm = (total_width_mm - MARGIN_X_MM * 2.0).max(40.0);
     let weights = rhythm_weights(score, model, voice, focus, staves);
+    // Clef, key and time signatures share a column in paired notation.
+    let notation = model.tracks.iter().enumerate().any(|(i, track)| {
+        if focus.is_some_and(|t| t != i) { return false; }
+        match staves.get(i).copied().unwrap_or_default() {
+            StaffView::Tab => false,
+            StaffView::Auto => !track.tab,
+            _ => true,
+        }
+    });
     let mut slices = Vec::new();
     let mut start = 0usize;
     let mut used = 0.0f64;
     let mut count = 0usize;
     for (mb, weight) in weights.iter().enumerate() {
-        let mut natural = BAR_FIXED_MM + NATURAL_MM_PER_WEIGHT * weight;
-        if count == 0 {
-            natural += SYSTEM_HEADER_MM;
-            if mb == 0 { natural += FIRST_SYSTEM_EXTRA_MM; }
-        }
+        let natural = BAR_FIXED_MM + NATURAL_MM_PER_WEIGHT * weight;
+        let header = if notation {
+            let signs = model.master_bars.get(mb).map_or(0, |m| m.accidentals.unsigned_abs().min(7));
+            10.0 + signs as f64 * 1.65
+        } else { SYSTEM_HEADER_MM };
         if count > 0 && used + natural > body_mm + 1e-6 {
             slices.push((start, count));
             start = mb;
             count = 1;
-            used = BAR_FIXED_MM + SYSTEM_HEADER_MM + if mb == 0 { FIRST_SYSTEM_EXTRA_MM } else { 0.0 } + NATURAL_MM_PER_WEIGHT * weight;
+            used = header + natural;
         } else {
-            if count == 0 { start = mb; }
+            if count == 0 { used = header + FIRST_SYSTEM_EXTRA_MM; }
             used += natural;
             count += 1;
         }
     }
     if count > 0 { slices.push((start, count)); }
     LayoutPlan {
-        key: ViewKey { width_px, zoom_milli, staves: staves.to_vec(), voice, focus },
+        key: ViewKey { diagrams: false, chords: gp_render::chords::Mode::Off, revision: score as *const _ as usize, width_px, zoom_milli, staves: staves.to_vec(), voice, focus },
         paper_width_pt,
         width_px,
         total_width_mm,
@@ -214,8 +238,9 @@ pub fn target_paper_width(avail_w: f32, multi_track: bool) -> f32 {
 /// colour layout, plus the metadata needed to upload it as an egui texture.
 /// The pixel conversion runs on the engraver worker, never on the UI thread.
 pub struct RenderedRow {
+    pub diagrams: Vec<crate::chord_diagram::Placement>,
     pub bars: Vec<(usize, egui::Rect)>,
-    pub image: Option<egui::ColorImage>,
+    pub image: Option<Arc<egui::ColorImage>>,
 }
 
 /// Consecutive rows packed into one texture. `row_v` holds each row's
@@ -280,6 +305,7 @@ impl RenderService {
         let latest = Arc::new(AtomicU64::new(0));
         let worker_latest = Arc::clone(&latest);
         std::thread::Builder::new().name("gp-score-engraver".into()).spawn(move || {
+            let cache = rows::Cache::default();
             let mut job: Option<RenderRequest> = None;
             loop {
                 if job.is_none() {
@@ -289,7 +315,7 @@ impl RenderService {
                 while let Ok(newer) = job_rx.try_recv() { job = Some(newer); }
                 let Some(j) = job.take() else { continue; };
                 if j.id != worker_latest.load(Ordering::SeqCst) { continue; }
-                run_job(j, &result_tx, &worker_latest);
+                run_job(j, &result_tx, &worker_latest, &cache);
             }
         }).expect("spawn score engraver");
         Self { tx, rx, latest, next_id: 0 }
@@ -317,7 +343,7 @@ impl Default for RenderService {
     fn default() -> Self { Self::new() }
 }
 
-fn render_one_track(job: &RenderRequest, track: usize, style: &PageStyle) -> Result<(Vec<RenderedRow>, Timeline)> {
+fn render_one_track(job: &RenderRequest, track: usize, style: &PageStyle, cache: &rows::Cache, latest: &AtomicU64) -> Result<(Vec<RenderedRow>, Timeline)> {
     let n_rows = job.slices.len();
     type RowSlot = std::sync::Mutex<Option<Result<(gp_render::Page, RenderedRow), String>>>;
     let slots: Vec<RowSlot> = (0..n_rows).map(|_| std::sync::Mutex::new(None)).collect();
@@ -333,7 +359,7 @@ fn render_one_track(job: &RenderRequest, track: usize, style: &PageStyle) -> Res
             let slots = &slots;
             scope.spawn(move || loop {
                 let system_idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if system_idx >= n_rows { break; }
+                if system_idx >= n_rows || (!job.live && latest.load(Ordering::Relaxed) != job.id) { break; }
                 let result = (|| -> Result<(gp_render::Page, RenderedRow)> {
                     let mut opts = RenderOptions::default();
                     opts.track = track;
@@ -349,17 +375,20 @@ fn render_one_track(job: &RenderRequest, track: usize, style: &PageStyle) -> Res
                     opts.rhythm_justify = true;
                     opts.rhythm_weights = Some(weights.clone());
                     opts.stretch = 1.0;
-                    opts.first_system_top_mm = STRIP_TOP_MM;
+                    opts.chords = job.key.chords;
+                    opts.first_system_top_mm = style.margin_top_mm;
                     opts.tab_spacing_mm = TAB_SPACE_MM;
                     let mut page = if opts.staff == StaffChoice::Notation && !opts.drum_staff {
                         gp_render::render_grand_page(score, model, style, &opts)
                     } else {
                         render_page(score, model, style, &opts)
                     }.with_context(|| format!("排版音轨 {} 第 {} 行", track + 1, system_idx + 1))?;
+                    let diagrams = if job.key.diagrams && opts.chords != gp_render::chords::Mode::Off {
+                        crate::chord_diagram::collect(&mut page, model, track, score.staff_slot_of_track(track), opts.voice)
+                    } else { Vec::new() };
                     let svg_text = svg::to_svg(&page);
-                    let (rgba, width, height) = rasterize_exact(&svg_text, job.width_px)
+                    let image = cache.render(svg_text, job.width_px)
                         .with_context(|| format!("绘制音轨 {} 第 {} 行", track + 1, system_idx + 1))?;
-                    let image = egui::ColorImage::from_rgba_premultiplied([width as usize, height as usize], &rgba);
                     for sys in &mut page.systems { sys.page = system_idx; }
                     page.items.clear();
                     let mut bars = Vec::new();
@@ -372,7 +401,7 @@ fn render_one_track(job: &RenderRequest, track: usize, style: &PageStyle) -> Res
                             )));
                         }
                     }
-                    Ok((page, RenderedRow { image: Some(image), bars }))
+                    Ok((page, RenderedRow { image: Some(image), bars, diagrams }))
                 })();
                 *slots[system_idx].lock().unwrap_or_else(|p| p.into_inner()) = Some(result.map_err(|e| format!("{e:#}")));
             });
@@ -427,7 +456,7 @@ fn pack_live_atlas(rows: &mut [RenderedRow]) -> Vec<RenderedChunk> {
     chunks
 }
 
-fn run_job(job: RenderRequest, result_tx: &mpsc::Sender<RenderMessage>, latest: &AtomicU64) {
+fn run_job(job: RenderRequest, result_tx: &mpsc::Sender<RenderMessage>, latest: &AtomicU64, cache: &rows::Cache) {
     let alive = || latest.load(Ordering::SeqCst) == job.id;
     let n_rows = job.slices.len();
     if n_rows == 0 {
@@ -456,8 +485,22 @@ fn run_job(job: RenderRequest, result_tx: &mpsc::Sender<RenderMessage>, latest: 
             Some(StaffView::Notation) => job.score.tracks.get(track).map_or(0, |t| t.staves.saturating_sub(1)) as f64 * gp_render::GRAND_STAFF_SHIFT_MM,
             _ => 0.,
         };
-        style.page_h_mm = job.height_mm + extra;
-        let result = render_one_track(&job, track, &style);
+        let chord_lane = if job.key.chords == gp_render::chords::Mode::Off { 0. } else {
+            let track_model = job.model.tracks.get(track);
+            let any = gp_render::staff_slots_of_track(&job.score, track).into_iter().any(|slot| {
+                (0..job.model.master_bars.len()).any(|mb| {
+                    job.model.bar_of(mb, slot).and_then(|b| b.voices.get(job.voice)).is_some_and(|v|
+                        v.iter().any(|beat| track_model.is_some_and(|tr|
+                            gp_render::chords::name(beat,tr,slot,job.key.chords,false).is_some())))
+                })
+            });
+            if !any { 0. }
+            else if job.key.diagrams && track_model.is_some_and(|tr| tr.tuning.len()==6) { 19.0 }
+            else { 4.5 }
+        };
+        style.margin_top_mm = STRIP_TOP_MM + chord_lane;
+        style.page_h_mm = job.height_mm + extra + chord_lane;
+        let result = render_one_track(&job, track, &style, cache, latest);
         if !job.live && !alive() { return; }
         let failed = result.is_err();
         let result = result.map(|(mut rows, timeline)| {
@@ -617,6 +660,23 @@ mod tests {
         assert_eq!(plan(StaffView::Notation).slices, vec![(0, 2)]);
         assert_eq!(plan(StaffView::Tab).slices, vec![(0, 1), (1, 1)]);
         assert_eq!(plan(StaffView::Auto).weights, plan(StaffView::Tab).weights);
+    }
+
+    #[test]
+    fn short_tab_beats_keep_space_for_chords_and_fingerings() {
+        let mut beat = model::BeatModel {
+            duration: gp_layout::Rat::new(1, 4),
+            notes: vec![model::NoteModel { fret: Some(7), ..Default::default() }],
+            ..Default::default()
+        };
+        let single = beat_width_mm(&beat, true);
+        beat.notes[0].fret = Some(12);
+        let wide = beat_width_mm(&beat, true);
+        beat.notes.push(model::NoteModel { fret: Some(5), ..Default::default() });
+        let chord = beat_width_mm(&beat, true);
+        beat.notes[0].left_finger = "I".into();
+        assert!(single < wide && wide < chord && chord < beat_width_mm(&beat, true));
+        assert!(STRIP_BOTTOM_MM > 4.5 * TAB_SPACE_MM);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 [package]
+default-run = "gp-studio"
 name = "gp-studio"
 version.workspace = true
 edition.workspace = true
@@ -11,9 +12,11 @@ name = "gp-studio"
 path = "src/main.rs"
 
 [dependencies]
+getrandom = "0.4"
 gp-render = { path = "../gp-render" }
 gp-layout = { path = "../gp-layout" }
 gp-gpif = { path = "../gp-gpif" }
+gp-container = { path = "../gp-container" }
 gp-plugin-host = { path = "../gp-plugin-host" }
 gp-plugin-api = { path = "../gp-plugin-api" }
 gp-sound = { path = "../gp-sound" }

@@ -9,6 +9,9 @@ build="${CARGO_TARGET_DIR:-target}/$target/release"
 out=dist/GPStudio-WSL-win64
 mkdir -p "$out/assets"
 cp "$build/gp-studio.exe" "$out/GPStudio.exe"
+cp "$build/gp-studio-mcp.exe" "$out/"
+mkdir -p "$out/docs"
+cp docs/mcp.md "$out/docs/"
 for dll in libwinpthread-1.dll libstdc++-6.dll libgcc_s_seh-1.dll; do
     cp "$(x86_64-w64-mingw32-g++ -print-file-name="$dll")" "$out/"
 done
