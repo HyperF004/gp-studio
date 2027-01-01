@@ -541,6 +541,54 @@ fn rasterize_exact(svg_text: &str, target_width: u32) -> Result<(Vec<u8>, u32, u
 mod tests {
     use super::*;
     use gp_render::model;
+    #[test]
+    fn tab_rhythm_symbols_distinguish_long_values_syncopation_and_triplets() {
+        use gp_layout::Rat;
+        use gp_render::Item;
+        let (score, mut model) = model::load(std::path::Path::new("tests/fixtures/Empty.gp")).unwrap();
+        let id = model.master_bars[0].bar_ids[0];
+        let beat = |duration, triplet, string| model::BeatModel {
+            duration,
+            tuplet: if triplet { Some((3, 2)) } else { None },
+            notes: vec![model::NoteModel { string, fret: Some(1), ..Default::default() }],
+            ..Default::default()
+        };
+        let q = Rat::new(1, 1);
+        let voice = vec![
+            beat(Rat::new(2, 1), false, 5), beat(q, false, 5), beat(q, false, 5),
+            beat(q, false, 0), beat(Rat::new(1, 2), false, 0), beat(q, false, 0),
+            beat(Rat::new(1, 3), true, 0), beat(Rat::new(1, 3), true, 0),
+            beat(Rat::new(1, 3), true, 0), beat(Rat::new(4, 1), false, 0),
+        ];
+        model.bars.insert(id, model::BarModel { voices: vec![voice], ..Default::default() });
+        let mut style = PageStyle::a4_10mm();
+        style.page_w_mm = 148.;
+        style.page_h_mm = STRIP_HEIGHT_MM;
+        style.margin_top_mm = STRIP_TOP_MM;
+        style.margin_bottom_mm = 0.;
+        let opts = RenderOptions {
+            staff: StaffChoice::Tab, only_system: Some(0), system_slices: Some(vec![(0, 1)]),
+            rhythm_justify: true, tab_spacing_mm: TAB_SPACE_MM, first_system_top_mm: STRIP_TOP_MM,
+            ..Default::default()
+        };
+        let page = render_page(&score, &model, &style, &opts).unwrap();
+        let svg = svg::to_svg(&page);
+        assert!(svg.contains("class=\"tab-long-value\""));
+        assert_eq!(page.items.iter().filter(|i| matches!(i, Item::Glyph { class: "flag", .. })).count(), 1);
+        assert_eq!(page.items.iter().filter(|i| matches!(i, Item::Rect { class: "beam", .. })).count(), 1);
+        let stems: Vec<_> = page.items.iter().filter_map(|i| match i {
+            Item::Line { class: "stem", y1, y2, .. } => Some(y2-y1),
+            _ => None,
+        }).collect();
+        assert_eq!(stems.len(), 9);
+        assert!((stems[0] - TAB_SPACE_MM).abs() < 1e-6);
+        assert!(stems[1] > stems[0] * 2.);
+        assert_eq!(page.items.iter().filter(|i| matches!(i, Item::Ellipse { class: "tab-long-value", .. })).count(), 2);
+        assert_eq!(page.items.iter().filter(|i| matches!(i, Item::Polyline { class: "tuplet-bracket", .. })).count(), 2);
+        assert_eq!(page.items.iter().filter(|i| matches!(i, Item::Text { class: "tuplet", text, .. } if text=="3")).count(), 1);
+        assert!(page.items.iter().any(|i| matches!(i, Item::Glyph { class: "flag", data, .. } if data.iter().any(|(k,v)|*k=="beat" && v=="4"))));
+    }
+
 
     fn fixture() -> Option<(Arc<gp_layout::Score>, Arc<ScoreModel>)> {
         let path = std::path::Path::new(r"F:/guitar tab/Hana to Mizuame,Saishuu Densha.gp");

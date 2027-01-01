@@ -117,8 +117,11 @@ fn emit(s: &mut String, item: &Item) {
                 cy * PX_PER_MM,
                 rx * PX_PER_MM,
                 ry * PX_PER_MM,
-                if *filled { "#000" } else { "none" },
-                data_attr(data)
+                if *class == "tab-long-value" { "#fff" } else if *filled { "#000" } else { "none" },
+                if *class == "tab-long-value" {
+                    format!(" stroke=\"#000\" stroke-width=\"{:.4}\"{}", ry * 0.16 * PX_PER_MM, data_attr(data))
+                } else { data_attr(data) }
+
             ));
         }
         Item::Curve {
@@ -203,7 +206,7 @@ fn emit(s: &mut String, item: &Item) {
                     data_attr(data),
                     escape(text)
                 ));
-            } else if matches!(*class, "technique" | "let-ring" | "bend-label" | "chord-name" | "palm-mute" | "tab-clef") {
+            } else if matches!(*class, "tuplet" | "technique" | "let-ring" | "bend-label" | "chord-name" | "palm-mute" | "tab-clef") {
                 s.push_str(&format!(
                     "    <text class=\"{}\" x=\"{:.4}\" y=\"{:.4}\" font-family=\"Arial, Helvetica, sans-serif\" font-size=\"{:.4}\" font-weight=\"700\" text-anchor=\"{}\" fill=\"#000\"{}>{}</text>\n",
                     class,
