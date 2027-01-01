@@ -4,9 +4,9 @@ on:
     branches: [codex/publish-mac-v0.3.0]
 permissions:
   actions: read
-  contents: write
+  contents: read
 jobs:
-  publish:
+  windows:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -15,27 +15,28 @@ jobs:
       - run: |
           sudo apt-get update -qq
           sudo apt-get install -y xdelta3 nsis
-          gh api repos/HyperF004/gp-studio/releases/assets/984374216 -H 'Accept: application/octet-stream' > rebuild.zip
-          echo 'ed293a801eac09324b319a439de6cb150008401507e660425114ff49544ce6af  rebuild.zip' | sha256sum -c -
+          gh api repos/HyperF004/gp-studio/releases/assets/984676009 -H 'Accept: application/octet-stream' > rebuild.zip
+          echo '17e2ee89ed55b15df38f7fba4df5c85152aa4d687fc0e5dcc5f24d5da3a3cccf  rebuild.zip' | sha256sum -c -
           unzip rebuild.zip
           gh release download v0.3.0 -p GPStudio-0.3.0-win64-portable.zip
-          echo '1bd64a1b505fe1a59ae5b968ef93bb8a192bad8e7deded710bb3b20f09d77dd8  GPStudio-0.3.0-win64-portable.zip' | sha256sum -c -
+          echo 'f6931ac22e65f5baff68f29eba7458ecac5a5255ebb7da0229af9d2e0b5d4dc6  GPStudio-0.3.0-win64-portable.zip' | sha256sum -c -
           unzip -q GPStudio-0.3.0-win64-portable.zip
           for f in GPStudio.exe gp-studio-mcp.exe; do
             xdelta3 -B 180000000 -d -s "GPStudio/$f" "$f.delta" "$f"
             mv "$f" "GPStudio/$f"
           done
           cp README.md GPStudio/
-          cp mcp.md GPStudio/docs/
+          cp -r docs/. GPStudio/docs/
           test "$(find GPStudio -type f | wc -l)" = 32
           sha256sum -c files.txt
-          zip -q -r GPStudio-0.3.0-win64-portable-1318e1f.zip GPStudio
-          unzip -tq GPStudio-0.3.0-win64-portable-1318e1f.zip
+          zip -q -r GPStudio-0.3.0-win64-portable-8e552b5.zip GPStudio
+          unzip -tq GPStudio-0.3.0-win64-portable-8e552b5.zip
           makensis -V3 setup.nsi
-          7z t GPStudio-0.3.0-win64-setup-1318e1f.exe
-          sha256sum GPStudio*1318e1f.*
-          for f in GPStudio*1318e1f.*; do
-            if ! gh release view v0.3.0 --json assets --jq '.assets[].name' | grep -Fx "$f"; then
-              gh release upload v0.3.0 "$f"
-            fi
-          done
+          7z t GPStudio-0.3.0-win64-setup-8e552b5.exe
+          sha256sum GPStudio*8e552b5.*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-8e552b5
+          path: GPStudio*8e552b5.*
+          compression-level: 0
+          retention-days: 2
