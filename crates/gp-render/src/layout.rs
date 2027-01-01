@@ -2932,46 +2932,26 @@ fn beam_group_quarters(time: Option<&str>) -> f64 {
     }
 }
 
-/// Flags for a stem that is not beamed. Notation uses the real SMuFL flag
-/// glyphs from Bravura. Scale the isolated TAB eighth to clear the low string.
+/// Bravura supplies a single outline for each flag count. All TAB flags
+/// share the eighth's scale and the same stem attachment point.
 fn draw_flags(items: &mut Vec<Item>, span: &StemSpan, space: f64, mb: usize, opts: &RenderOptions, tab: bool) {
-    let style = &opts.stems;
-    if !tab || span.beams == 1 {
-        if let Some(code) = glyphs::flag_for(span.beams, span.direction.sign() < 0.0) {
-            items.push(Item::Glyph {
-                code,
-                // SMuFL flag origins sit on the stem tip; nudge half a stroke
-                // so the flag grows out of the centre of the stem line.
-                x: span.x - style.stroke_spaces * 0.5 * space,
-                y: span.y_end,
-                space_mm: if tab { 0.72 * space } else { space },
-                rotate_deg: 0.0,
-                class: "flag",
-                data: vec![
-                    ("mb", mb.to_string()),
-                    ("beat", span.beat.to_string()),
-                    ("level", span.beams.to_string()),
-                ],
-            });
-        }
-        return;
-    }
-    for k in 0..span.beams {
-        let y = span.y_end + span.direction.sign() * k as f64 * style.beam_gap_spaces * space;
-        // A small tapered hook, not a right-angled line. The sign follows the
-        // stem: an up-stem flag falls to the right; a down-stem flag rises.
-        items.push(Item::Curve {
-            x1: span.x,
-            y1: y,
-            x2: span.x + 1.15 * space,
-            y2: y + span.direction.sign() * 1.05 * space,
-            bulge_mm: span.direction.sign() * 0.34 * space,
-            thickness_mm: 0.48 * space,
+    // The upper curl reaches 3.25 glyph spaces above the origin. Drop
+    // the TAB outline below the lowest fret; its built-in stem still
+    // overlaps the drawn stem (even the eighth has 0.94 glyph spaces).
+    let origin_y = if tab { span.y_end + 0.46 * space } else { span.y_end };
+    let down = span.direction == stems::StemDirection::Down;
+    if let Some(code) = glyphs::flag_for(span.beams, down) {
+        items.push(Item::Glyph {
+            code,
+            x: span.x - opts.stems.stroke_spaces * 0.5 * space,
+            y: origin_y,
+            space_mm: if tab { 0.72 * space } else { space },
+            rotate_deg: 0.0,
             class: "flag",
             data: vec![
                 ("mb", mb.to_string()),
                 ("beat", span.beat.to_string()),
-                ("level", k.to_string()),
+                ("level", span.beams.to_string()),
             ],
         });
     }
