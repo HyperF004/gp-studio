@@ -195,7 +195,7 @@ impl GpStudio {
         let slots = self
             .mix
             .iter()
-            .map(|t| !t.drum && crate::facet::is_electric_guitar_program(t.program))
+            .map(|t| t.realistic)
             .collect::<Vec<_>>();
         self.audio.resize_score_lanes(&slots);
         self.retire_prepared();
@@ -280,6 +280,27 @@ mod tests {
         assert_eq!(app.mix.len(), 2);
         assert_eq!(app.track, 1);
     }
+    #[test]
+    fn rename_updates_score_and_mixer_and_undo() {
+        let ctx = egui::Context::default();
+        let mut app = crate::bend_tests::scheduling_fixture();
+        app.new_score(&ctx);
+        let original = app.mix[0].name.clone();
+        let change = |name: &str| Op::Edit(Target::default(), Change::RenameTrack {
+            track: 0, name: name.into(),
+        });
+        app.tab_op(change("  吉他 & <A>  "));
+        assert_eq!(app.mix[0].name, "吉他 & <A>");
+        assert_eq!(app.current.as_ref().unwrap().info.tracks[0], app.mix[0].name);
+        let bytes = app.current.as_ref().unwrap().source.export().unwrap();
+        let reopened = gp_render::model::load_models_from_bytes(&bytes, "renamed.gp").unwrap();
+        assert_eq!(reopened.layout.tracks[0].name.as_deref(), Some("吉他 & <A>"));
+        app.tab_op(Op::Undo);
+        assert_eq!(app.mix[0].name, original);
+        app.tab_op(Op::Redo);
+        assert_eq!(app.mix[0].name, "吉他 & <A>");
+    }
+
     #[test]
     fn new_tracks_render_and_roundtrip_with_distinct_tuning_and_sound() {
         let doc = blank::document().unwrap();

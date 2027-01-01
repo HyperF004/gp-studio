@@ -200,6 +200,28 @@ impl GpStudio {
         self.mixer_table(ui, None);
     }
 
+    fn set_track_source(&mut self, i: usize, realistic: bool) {
+        if realistic && !self.audio.lane_exists(i) {
+            let slots: Vec<_> = (0..self.mix.len()).map(|j| j == i).collect();
+            self.audio.resize_score_lanes(&slots);
+            if !self.audio.lane_exists(i) {
+                self.error = Some("无法初始化拟真吉他音源，请检查音频设备。".into());
+                return;
+            }
+        }
+        if realistic && !self.prefs.app.facet_enabled {
+            // Enabling the engine from one card must not switch other tracks.
+            for track in &mut self.mix {
+                track.realistic = false;
+            }
+            self.prefs.app.facet_enabled = true;
+            self.audio.set_facet_enabled(true);
+        }
+        self.mix[i].realistic = realistic;
+        self.prefs_dirty_at = Some(std::time::Instant::now());
+        self.shell.reset_mix = true;
+    }
+
     pub(crate) fn mixer_table(&mut self, ui: &mut Ui, list_height: Option<f32>) {
         let dock = list_height.is_some();
         use crate::ui_shell::dock::scale;
@@ -209,6 +231,9 @@ impl GpStudio {
         let mut select_track: Option<usize> = None;
         let mut open_fx = None;
         let mut change_source = None;
+        let mut mode = None;
+        let mut rename = None;
+        let editable = self.opening.is_none() && !self.shell.editor.busy();
         let mut toggle_visible: Option<usize> = None;
         // Identical widths keep controls aligned even with long instrument names.
         let widths = if dock {
@@ -270,7 +295,7 @@ impl GpStudio {
                 for (i, track) in self.mix.iter_mut().enumerate() {
                     let active = i == self.track;
                     let dim = !track.audible(any_solo);
-                    let guitar = self.prefs.app.facet_enabled && self.audio.meter_lanes.get(i) == Some(&true);
+                    let guitar = self.prefs.app.facet_enabled && track.realistic && self.audio.meter_lanes.get(i) == Some(&true);
                     shared |= !guitar;
                     if dock && active {
                         let band = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 31.));
@@ -366,10 +391,18 @@ impl GpStudio {
                                 }
                             };
                             if dock {
+                                field(0, "模式", &mut |ui| {
+                                    for (on, label) in [(true, "拟真"), (false, "MIDI")] {
+                                        let button = egui::Button::new(label).selected(guitar == on);
+                                        if ui.add_sized([86., 28.], button).clicked() && guitar != on {
+                                            mode = Some((i, on));
+                                        }
+                                    }
+                                });
                                 field(0, "谱面", &mut |ui| staff_control(ui, &mut track.staff));
                             }
                             field(1, "音源", &mut |ui| {
-                                if track.drum {
+                                if track.drum && !guitar {
                                     ui.label("鼓组");
                                 } else if guitar {
                                     let old = self.audio.uses_geoff(i);
@@ -395,6 +428,7 @@ impl GpStudio {
                                                 for (program, label) in *items {
                                                     if ui.selectable_value(&mut track.program, *program, *label).changed() {
                                                         track.instrument = (*label).to_string();
+                                                        track.realistic = false;
                                                         self.shell.reset_mix = true;
                                                     }
                                                 }
@@ -419,6 +453,7 @@ impl GpStudio {
                             // ComboBox owns egui's shared popup slot. Keep its parent independent.
                             if button.clicked() {
                                 self.shell.track_popup = (self.shell.track_popup != Some(i)).then_some(i);
+                                self.shell.track_name.clone_from(&track.name);
                             }
                             if self.shell.track_popup == Some(i) {
                                 let mut open = true;
@@ -436,7 +471,26 @@ impl GpStudio {
                                         workspace_style(ui);
                                         ui.set_width(248.);
                                         ui.spacing_mut().item_spacing.y = 10.;
-                                        ui.add(egui::Label::new(bold(&track.name, 13., TEXT)).truncate());
+                                        ui.horizontal(|ui| {
+                                            ui.add_sized([44., 24.], egui::Label::new(RichText::new("名称").color(MUTED)));
+                                            let name = &mut self.shell.track_name;
+                                            let response = ui.add_enabled(editable,
+                                                egui::TextEdit::singleline(name).id_salt(("track-name", i))
+                                                    .desired_width(170.).char_limit(64))
+                                                .on_hover_text("回车确认，Esc 取消，Ctrl+S 保存乐谱");
+                                            let save = response.has_focus() && ui.input(|s| s.modifiers.command && s.key_pressed(egui::Key::S));
+                                            if save {
+                                                response.surrender_focus();
+                                            }
+                                            if editable && (save || response.lost_focus()) {
+                                                if ui.input(|s| s.key_pressed(egui::Key::Escape)) || name.trim().is_empty() {
+                                                    name.clone_from(&track.name);
+                                                } else if name.trim() != track.name || save {
+                                                    *name = name.trim().to_owned();
+                                                    rename = Some((i, name.clone(), save));
+                                                }
+                                            }
+                                        });
                                         ui.separator();
                                         details(ui);
                                         if guitar && soft_button(ui, "打开效果器", Vec2::new(248., 30.), 12., true).clicked()
@@ -498,6 +552,12 @@ impl GpStudio {
         }
         if let Some(i) = toggle_visible {
             self.toggle_score_track(i);
+        }
+        if let Some((i, name, save)) = rename {
+            self.rename_track(ui.ctx(), i, name, save);
+        }
+        if let Some((i, on)) = mode {
+            self.set_track_source(i, on);
         }
         if let Some((i, on)) = change_source {
             self.audio.set_geoff(i, on);

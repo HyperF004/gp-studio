@@ -26,7 +26,7 @@ impl GpStudio {
             _ => return events,
         };
         let guitar =
-            self.prefs.app.facet_enabled && crate::facet::is_electric_guitar_program(track.program);
+            self.prefs.app.facet_enabled && track.realistic;
         let mut add = |pitch: i32, art: Articulation, short: bool, velocity: i32| {
             if !(0..=127).contains(&pitch) {
                 return;
@@ -36,7 +36,7 @@ impl GpStudio {
                 channel: if art.is_dead() {
                     crate::DEAD_NOTE_CHANNEL
                 } else {
-                    crate::channel_for(self.track, track.drum)
+                    crate::channel_for(self.track, track.drum && !guitar)
                 },
                 command: 0x90,
                 data1: pitch,

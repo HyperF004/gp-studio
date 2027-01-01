@@ -30,12 +30,28 @@ impl TrackSource {
     }
 }
 
-pub(super) fn add(source: &[u8], name: &str, instrument: TrackSource) -> Result<Vec<u8>> {
+fn valid_name(name: &str) -> Result<&str> {
     let name = name.trim();
     ensure!(
         !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control),
         "音轨名称应为 1 至 64 个可打印字符"
     );
+    Ok(name)
+}
+
+pub(super) fn rename(source: &[u8], track: usize, name: &str) -> Result<Vec<u8>> {
+    let name = valid_name(name)?;
+    let mut patch = Patch { source, index: span::index(source)?, edits: vec![] };
+    let (a, b) = patch.index.child("Tracks", track).context("找不到音轨")?;
+    let mut tr = xml::parse(&source[a..b])?;
+    set(&mut tr, "Name", name);
+    set(&mut tr, "ShortName", &name.chars().take(8).collect::<String>());
+    patch.store("Tracks", tr, true)?;
+    patch.finish()
+}
+
+pub(super) fn add(source: &[u8], name: &str, instrument: TrackSource) -> Result<Vec<u8>> {
+    let name = valid_name(name)?;
     let doc = crate::GpifDocument::parse(source)?;
     let (xml, report) = match instrument {
         TrackSource::Existing(i) => doc.insert_track(source, Some(i))?,

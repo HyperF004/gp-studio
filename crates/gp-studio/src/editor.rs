@@ -165,6 +165,15 @@ enum Op {
     Seek(f64),
 }
 impl GpStudio {
+    pub(crate) fn rename_track(&mut self, ctx: &egui::Context, track: usize, name: String, save: bool) {
+        if name != self.mix[track].name {
+            self.submit_edit(ctx, Op::Edit(Target::default(), Change::RenameTrack { track, name }));
+        }
+        if save {
+            self.submit_edit(ctx, Op::Save);
+        }
+    }
+
     pub(crate) fn new_score(&mut self, ctx: &egui::Context) {
         if !self.confirm_tab_discard() {
             return;
@@ -249,7 +258,13 @@ impl GpStudio {
             self.toggle_editor();
             return true;
         }
-        if self.shell.editor.is_new_score() && !self.shell.editor.open && cmd(Key::S) {
+        // The card must commit its text before Ctrl+S exports the draft.
+        if self.shell.track_popup.is_some() && ctx.text_edit_focused() && cmd(Key::S) {
+            return true;
+        }
+        if !self.shell.editor.open && cmd(Key::S)
+            && (self.shell.editor.is_new_score() || self.shell.editor.tab.changed() || self.shell.editor.busy())
+        {
             self.submit_edit(ctx, Op::Save);
             return true;
         }
@@ -712,6 +727,9 @@ impl GpStudio {
             Ok(v) => v,
             Err(e) => {
                 tab.status = format!("无法应用 · {e:#}");
+                if matches!(action, Op::Edit(_, Change::RenameTrack { .. })) {
+                    self.error = Some(tab.status.clone());
+                }
                 return;
             }
         };
@@ -830,7 +848,8 @@ impl GpStudio {
         if tracks_changed {
             self.sync_track_count(&doc);
         }
-        for (m, a) in self.mix.iter_mut().zip(&doc.tracks_audio) {
+        for ((m, a), name) in self.mix.iter_mut().zip(&doc.tracks_audio).zip(&doc.info.tracks) {
+            m.name.clone_from(name);
             m.notes = a.notes.clone();
         }
         crate::assign_bend_channels(&mut self.mix);
