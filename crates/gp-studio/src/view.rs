@@ -541,6 +541,48 @@ fn rasterize_exact(svg_text: &str, target_width: u32) -> Result<(Vec<u8>, u32, u
 mod tests {
     use super::*;
     use gp_render::model;
+
+    #[test]
+    fn tab_flags_share_one_typeface_and_scale() {
+        use gp_layout::Rat;
+        use gp_render::Item;
+        let (score, mut model) = model::load(std::path::Path::new("tests/fixtures/Empty.gp")).unwrap();
+        let id = model.master_bars[0].bar_ids[0];
+        use gp_render::glyphs::GlyphCode::*;
+        let voice = [5, 0].into_iter().flat_map(|string| {
+            [2, 4, 8, 16].into_iter().map(move |div| model::BeatModel {
+                duration: Rat::new(1, div),
+                beam: Some("End".into()),
+                notes: vec![model::NoteModel { string, fret: Some(12), ..Default::default() }],
+                ..Default::default()
+            })
+        }).collect();
+        model.bars.insert(id, model::BarModel { voices: vec![voice], ..Default::default() });
+        let mut style = PageStyle::a4_10mm();
+        style.page_w_mm = 110.;
+        style.page_h_mm = STRIP_HEIGHT_MM;
+        style.margin_top_mm = STRIP_TOP_MM;
+        style.margin_bottom_mm = 0.;
+        let opts = RenderOptions {
+            staff: StaffChoice::Tab, only_system: Some(0), system_slices: Some(vec![(0, 1)]),
+            rhythm_justify: true, tab_spacing_mm: TAB_SPACE_MM, first_system_top_mm: STRIP_TOP_MM,
+            ..Default::default()
+        };
+        let page = render_page(&score, &model, &style, &opts).unwrap();
+        let bottom = *page.systems[0].lines_mm.last().unwrap();
+        let flags: Vec<_> = page.items.iter().filter_map(|item| match item {
+            Item::Glyph { class: "flag", code, space_mm, y, .. } => {
+                assert!(y - 3.25 * space_mm > bottom + opts.tab_baseline_mm + 0.15 * TAB_SPACE_MM);
+                assert!(y - 0.94 * space_mm < bottom + 2.5 * TAB_SPACE_MM);
+                assert!((*space_mm - 0.72 * TAB_SPACE_MM).abs() < 1e-6);
+                Some(*code)
+            }
+            Item::Curve { class: "flag", .. } => panic!("unexpected hand-drawn flag"),
+            _ => None,
+        }).collect();
+        assert_eq!(flags, [Flag8Down, Flag16Down, Flag32Down, Flag64Down].repeat(2));
+    }
+
     #[test]
     fn tab_rhythm_symbols_distinguish_long_values_syncopation_and_triplets() {
         use gp_layout::Rat;
