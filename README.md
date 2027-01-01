@@ -4,7 +4,7 @@ GP Studio 可以在 Windows 和 macOS 上新建和编辑吉他谱、编写弹唱
 
 [下载 GP Studio](https://github.com/HyperF004/gp-studio/releases/latest) · [编辑 TAB](#编辑-tab) · [编写弹唱谱](#编写台湾弹唱谱) · [接入吉他并录音](#接入吉他并录音) · [开发指南](docs/development.md)
 
-![五线谱与 TAB 对照编辑，右侧为音符和指法工具](docs/screenshots/editor.png)
+![五线谱与 TAB 对照编辑，展示二分音符、16–8–16 和三连音](docs/screenshots/editor.png)
 
 ## 接入吉他并录音
 
@@ -64,7 +64,7 @@ GP Studio 可以在 Windows 和 macOS 上新建和编辑吉他谱、编写弹唱
 
 | 首页与最近乐谱（示例） | 吉他 TAB |
 | :---: | :---: |
-| ![最近乐谱列表和查看全部入口](docs/screenshots/home.png) | ![六线谱上的和弦与节奏](docs/screenshots/lead-guitar-tab.png) |
+| ![最近乐谱列表和查看全部入口](docs/screenshots/home.png) | ![六线谱上的横按指法、混合符梁和三连音](docs/screenshots/lead-guitar-tab.png) |
 
 ## 调整伴奏和吉他音色
 
