@@ -1,0 +1,20 @@
+name: Publish verified v0.3.0 Mac build
+on:
+  push:
+    branches: [codex/publish-mac-v0.3.0]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: HyperF004/gp-studio
+    steps:
+      - run: |
+          gh run download 53123651703 -n GPStudio-macOS
+          echo '25bdb56d00557e5a8902f70067c19171e61fc695dca412139d1f02b77c9c4f12  GPStudio-0.3.0-macOS-universal.zip' | sha256sum -c -
+          unzip -t GPStudio-0.3.0-macOS-universal.zip
+          test "$(gh release view v0.3.0 --json isDraft --jq .isDraft)" = true
+          gh release upload v0.3.0 GPStudio-0.3.0-macOS-universal.zip
