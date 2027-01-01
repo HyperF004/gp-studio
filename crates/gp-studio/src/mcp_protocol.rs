@@ -3,8 +3,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value as V};
 use std::path::PathBuf;
 pub fn endpoint() -> Result<PathBuf> {
-    let root = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_RUNTIME_DIR"))
+    let root = std::env::var_os("HOME").map(|p|PathBuf::from(p).join("Library/Application Support"))
         .context("No per-user runtime directory")?;
     Ok(PathBuf::from(root)
         .join("GPStudio")

@@ -74,7 +74,7 @@ fn main() {
     // `-fno-exceptions -fno-rtti` mirrors the engine's real-time assumptions.
     let mut build = cc::Build::new();
     build
-        .file("cxx/facet_shim.cpp")
+        .cpp(true).file("cxx/facet_shim.cpp")
         .include("cxx")
         .std("c++17")
         .flag("-O2")
@@ -109,13 +109,9 @@ fn main() {
         Ok(()) => {
             println!("cargo:rustc-cfg=facet_linked");
             // The shim is C++; the Rust link line needs the C++ runtime.
-            println!("cargo:rustc-link-lib=stdc++");
         }
         Err(e) => {
-            // Non-fatal: the facet module falls back to "source unavailable"
-            // and the SoundFont keeps playing. CI without a C++ compiler
-            // must still build the rest of the app.
-            println!("cargo:warning=facet shim not compiled ({e}); GP Studio will use the SoundFont only");
+            panic!("Facet build failed: {e}");
         }
     }
 }
