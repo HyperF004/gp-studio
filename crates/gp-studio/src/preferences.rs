@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TrackSettings {
+    pub realistic: Option<bool>,
     pub staff: crate::score::StaffView,
     pub program: u8,
     pub instrument: String,
@@ -19,7 +20,7 @@ pub struct TrackSettings {
 
 impl Default for TrackSettings {
     fn default() -> Self {
-        Self { staff: Default::default(), program: 0, instrument: String::new(), mute: false, solo: false, volume: 0.8, pan: 0.5 }
+        Self { realistic: None, staff: Default::default(), program: 0, instrument: String::new(), mute: false, solo: false, volume: 0.8, pan: 0.5 }
     }
 }
 
@@ -203,7 +204,7 @@ mod tests {
     fn score_settings_roundtrip_keeps_mixer_and_view_state() {
         let mut prefs = Preferences::default();
         let mut score = ScoreSettings { active_track: Some(2), zoom: Some(1.25), voice: Some(0), ..Default::default() };
-        score.tracks.insert(2, TrackSettings { staff: crate::score::StaffView::Dual, program: 30, instrument: "Distortion Guitar".into(), mute: true, solo: false, volume: 0.63, pan: 0.42 });
+        score.tracks.insert(2, TrackSettings { realistic: Some(false), staff: crate::score::StaffView::Dual, program: 30, instrument: "Distortion Guitar".into(), mute: true, solo: false, volume: 0.63, pan: 0.42 });
         prefs.scores.insert(score_key(Path::new(r"F:\tabs\demo.gp")), score.clone());
         let json = serde_json::to_string(&prefs).unwrap();
         let back: Preferences = serde_json::from_str(&json).unwrap();

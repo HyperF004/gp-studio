@@ -305,6 +305,7 @@ fn assign_bend_channels(mix: &mut [MixTrack]) {
 
 #[derive(Clone)]
 struct MixTrack {
+    realistic: bool,
     staff: StaffView,
     default_staff: StaffView,
     name: String,
@@ -332,6 +333,7 @@ impl MixTrack {
 
     fn from_audio(audio: &TrackAudio, old: Option<&MixTrack>) -> Self {
         let mut track = Self {
+            realistic: old.map_or_else(|| !audio.drum && facet::is_electric_guitar_program(audio.program), |t| t.realistic),
             staff: old.map_or(StaffView::Auto, |t| t.staff),
             default_staff: StaffView::instrument("", audio.program, audio.drum, ""),
             name: String::new(),
@@ -754,6 +756,7 @@ impl GpStudio {
                         ts.instrument.clone()
                     };
                 }
+                track.realistic = ts.realistic.unwrap_or_else(|| !track.drum && facet::is_electric_guitar_program(track.program));
                 track.staff = ts.staff;
                 track.mute = ts.mute;
                 track.solo = ts.solo;
@@ -776,10 +779,12 @@ impl GpStudio {
             if t.drum { t.program = 0; }
         }
         assign_bend_channels(&mut self.mix);
-        let slots: Vec<_> = self.mix.iter()
-            .map(|t| !t.drum && crate::facet::is_electric_guitar_program(t.program))
-            .collect();
-        self.audio.load_score_lanes(&slots, self.prefs.score_pedals.get(&key));
+        let slots: Vec<_> = self.mix.iter().map(|t| t.realistic).collect();
+        let boards = self.prefs.score_pedals.get(&key);
+        // Keep saved rigs available to LINE-IN even when playback uses MIDI.
+        let rigs: Vec<_> = slots.iter().enumerate()
+            .map(|(i, on)| *on || boards.is_some_and(|b| b.contains_key(&i))).collect();
+        self.audio.load_score_lanes(&rigs, boards);
         // LINE-IN defaults to the active guitar track's real effects lane so
         // plugging in an instrument works with the visible rig immediately.
         // The input panel can still switch to another lane or direct monitor.
@@ -866,7 +871,7 @@ impl GpStudio {
         push(&mut batch, DEAD_NOTE_CHANNEL, 0xB0, 91, 18, audio::LANE_NONE);
         push(&mut batch, DEAD_NOTE_CHANNEL, 0xB0, 93, 12, audio::LANE_NONE);
         for (i, t) in self.mix.iter().enumerate() {
-            if t.drum { continue; }
+            if t.drum && !(self.prefs.app.facet_enabled && t.realistic) { continue; }
             let primary = channel_for(i, false);
             let mut channels = vec![primary];
             if let Some(aux) = t.bend_channel {
@@ -878,7 +883,7 @@ impl GpStudio {
             // tracks (the lane engine ignores most, but ProgramChange
             // keeps the routing decision consistent if the user switches
             // the track's timbre back and forth).
-            let lane: u16 = if self.prefs.app.facet_enabled && crate::facet::is_electric_guitar_program(t.program) {
+            let lane: u16 = if self.prefs.app.facet_enabled && t.realistic {
                 i as u16
             } else {
                 audio::LANE_NONE
@@ -1104,16 +1109,17 @@ impl GpStudio {
             batch.push(audio::MidiBatchEvent { channel: ch, command, data1, data2, at_secs, note_id, lane });
         };
         for (ti, track) in self.mix.iter().enumerate() {
-            let sampled = self.current.as_ref().and_then(|doc| self.prefs.score_pedals.get(&preferences::score_key(&doc.info.path)))
-                .and_then(|boards| boards.get(&ti)).is_some_and(|board| board.geoff);
+            let guitar = self.prefs.app.facet_enabled && track.realistic;
+            let sampled = guitar && self.audio.uses_geoff(ti);
+            let drum = track.drum && !guitar;
             if self.next_note.len() <= ti { continue; }
             let next = &mut self.next_note[ti];
             if !self.sound || !track.audible(any_solo) {
                 while *next < track.notes.len() && track.notes[*next].start < horizon { *next += 1; }
                 continue;
             }
-            let ch = channel_for(ti, track.drum);
-            let strum_track = self.strum && !track.drum && is_strummable_program(track.program);
+            let ch = channel_for(ti, drum);
+            let strum_track = self.strum && !drum && (guitar || is_strummable_program(track.program));
             // Keep down/up alternation anchored to the song's chord sequence,
             // even when playback is resumed halfway through it.
             let mut chord_ordinal = if strum_track {
@@ -1141,7 +1147,7 @@ impl GpStudio {
                 }
                 let at = rel_start.max(0.0);
                 let dur = (rel_end - at).max(0.008);
-                let velocity = if track.drum {
+                let velocity = if drum {
                     (104.0 * track.volume).round().clamp(1.0, 127.0) as i32
                 } else {
                     100
@@ -1149,7 +1155,7 @@ impl GpStudio {
                 // Explicit GP arpeggio always rolls the chord; explicit strokes also work with auto-strum off.
                 let explicit_arpeggio = note.pitches.iter().find_map(|p| p.arpeggio);
                 let explicit_pick = note.pitches.iter().find_map(|p| p.pick_stroke);
-                let strum_chord = !track.drum && is_strum_chord(note) && (explicit_arpeggio.is_some() || explicit_pick.is_some() || strum_track);
+                let strum_chord = !drum && is_strum_chord(note) && (explicit_arpeggio.is_some() || explicit_pick.is_some() || strum_track);
                 let downstroke = match (explicit_arpeggio, explicit_pick) {
                     (Some(gp_render::model::ArpeggioDirection::Down), _) => true,
                     (Some(gp_render::model::ArpeggioDirection::Up), _) => false,
@@ -1168,8 +1174,7 @@ impl GpStudio {
                 };
                 for (pi, pitch) in note.pitches.iter().enumerate() {
                     let lane: u16 = if (!pitch.dead || sampled)
-                        && self.prefs.app.facet_enabled
-                        && crate::facet::is_electric_guitar_program(track.program)
+                        && guitar
                     {
                         ti as u16
                     } else {
@@ -1185,7 +1190,7 @@ impl GpStudio {
                     } else {
                         ch
                     };
-                    let velocity = if track.drum {
+                    let velocity = if drum {
                         velocity
                     } else if pitch.dead {
                         // Channel 15 is shared, so the source track's level is
@@ -1602,6 +1607,7 @@ impl GpStudio {
         let mut tracks = std::collections::BTreeMap::new();
         for (i, t) in self.mix.iter().enumerate() {
             tracks.insert(i, preferences::TrackSettings {
+                realistic: Some(t.realistic),
                 staff: t.staff,
                 program: t.program,
                 instrument: t.instrument.clone(),
@@ -1777,7 +1783,7 @@ mod bend_tests {
     fn bent_track_gets_a_dedicated_channel_away_from_other_tracks() {
         let bend = gp_render::model::BendData { origin: 0.0, middle: 100.0, dest: 100.0, origin_offset: 0.0, middle_offset1: 25.0, middle_offset2: 25.0, dest_offset: 100.0 };
         let make = |name: &str, bend: Option<gp_render::model::BendData>, drum: bool| MixTrack {
-            staff: StaffView::Auto, default_staff: StaffView::Tab,
+            realistic: true, staff: StaffView::Auto, default_staff: StaffView::Tab,
             name: name.to_string(),
             notes: vec![TrackNote { start: 0.0, dur: 0.5, pitches: vec![score::TrackPitch {expression:Default::default(), guitar: Default::default(), midi: 60, velocity: 1.0, bend, beat_sec: 0.5, dead: false, vibrato: Default::default(), trill: None, tremolo: None, arpeggio: None, pick_stroke: None }] }].into(),
             program: 30, drum, instrument: "Guitar".into(), mute: false, solo: false, volume: 0.8, pan: 0.5, visible: false, bend_channel: None,
@@ -1952,7 +1958,7 @@ mod bend_tests {
             library: Vec::new(),
             current: Some(doc),
             mix: vec![MixTrack {
-                staff: StaffView::Auto, default_staff: StaffView::Tab,
+                realistic: true, staff: StaffView::Auto, default_staff: StaffView::Tab,
                 name: "Lead".into(),
                 notes: notes.into(),
                 program: 30,
@@ -2364,11 +2370,19 @@ mod bend_tests {
             assert_eq!(app.audio.uses_geoff(0), geoff);
             assert_eq!(app.prefs.score_pedals[&key][&0].geoff, geoff);
         }
+        click(&mut app, "MIDI");
+        assert!(!app.mix[0].realistic);
+        app.mix[0].program = 25;
+        app.audio.load_score_lanes(&[false], None);
+        click(&mut app, "拟真");
+        assert!(app.mix[0].realistic && app.audio.lane_exists(0));
+        assert_eq!(app.mix[0].program, 25);
         click(&mut app, "TAB");
         click(&mut app, "五线谱 + TAB");
         assert_eq!(app.mix[0].display_staff(), StaffView::Dual);
         app.remember_preferences();
         assert_eq!(app.prefs.scores[&key].tracks[&0].staff, StaffView::Dual);
+        assert_eq!(app.prefs.scores[&key].tracks[&0].realistic, Some(true));
         click(&mut app, "···");
         assert_eq!(app.shell.track_popup, None);
     }

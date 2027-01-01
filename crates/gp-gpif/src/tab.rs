@@ -32,6 +32,7 @@ pub struct Target {
 }
 #[derive(Clone)]
 pub enum Change {
+    RenameTrack { track: usize, name: String },
     Pair(Box<Change>, Target, Box<Change>),
     Retune { track: usize, pitches: Vec<i32> },
     Put {
@@ -750,6 +751,9 @@ impl Patch<'_> {
     }
 }
 pub fn edit(source: &[u8], t: Target, action: Change) -> Result<Vec<u8>> {
+    if let Change::RenameTrack { track, name } = action {
+        return tracks::rename(source, track, &name);
+    }
     if let Change::Retune { track, pitches } = action {
         return tuning::apply(source, track, t.slot, &pitches);
     }
