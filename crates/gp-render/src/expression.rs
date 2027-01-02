@@ -18,24 +18,33 @@ pub(crate) fn draw_system(
     slot: usize,
     voice: usize,
     space: f64,
+    style: &gp_layout::StyleSheet,
 ) {
+    // GP8 stores the printed legend (e.g. "Arp.") separately from note sustain.
+    let label = match style.get("Global/Font/LetRing/text") {
+        Some(gp_layout::StyleValue::Str(text)) if !text.trim().is_empty() => text.trim(),
+        _ => "let ring",
+    };
     let beats = |mb| model.bar_of(mb, slot).and_then(|b| b.voices.get(voice));
     let mut run: Option<(&BeatMark, &BeatMark)> = None;
     let top = sys.top_mm;
+    let mut previous_wave: Option<(f64, Vibrato, f64)> = None;
     for bar in &sys.bars {
         if bar.marks.is_empty() {
+            previous_wave = None;
             if let Some((a, b)) = run.take() {
-                ring(items, a, b, top, space, false);
+                ring(items, a, b, top, space, false, label);
             }
         }
         for m in &bar.marks {
+            let previous = previous_wave.take();
             let Some(beat) = beats(m.mb).and_then(|v| v.get(m.beat)) else {
                 continue;
             };
             if rings(beat) {
                 run = Some((run.map_or(m, |r| r.0), m));
             } else if let Some((a, b)) = run.take() {
-                ring(items, a, b, top, space, false);
+                ring(items, a, b, top, space, false, label);
             }
             if m.rest
                 || m.x_end_mm <= m.x_mm
@@ -75,7 +84,16 @@ pub(crate) fn draw_system(
                 } else {
                     1.69
                 };
-                wave(items, m, top - lane * space, space, vib);
+                let y = top - lane * space;
+                // Touch the previous wave at its exact endpoint, including
+                // across barlines. Start a fresh run above the first fret.
+                let start = match previous {
+                    Some((py, kind, end)) if kind == vib && py == y => end,
+                    _ if m.centered => m.x_mm + width * 0.5,
+                    _ => m.x_mm,
+                };
+                wave(items, m, y, space, vib, start, m.x_end_mm);
+                previous_wave = Some((y, vib, m.x_end_mm));
             }
             // Lower strings need the outer arc when a chord has several bends.
             if m.centered { bends.sort_by_key(|(string, _)| *string); }
@@ -101,27 +119,23 @@ pub(crate) fn draw_system(
     }
     if let Some((a, b)) = run {
         let continues = beats(b.mb + 1).and_then(|v| v.first()).is_some_and(rings);
-        ring(items, a, b, top, space, continues);
+        ring(items, a, b, top, space, continues, label);
     }
 }
 
-fn wave(items: &mut Vec<Item>, m: &BeatMark, y: f64, s: f64, kind: Vibrato) {
+fn wave(items: &mut Vec<Item>, m: &BeatMark, y: f64, s: f64, kind: Vibrato, start: f64, end: f64) {
     let wide = kind == Vibrato::Wide;
     let amp = if wide { 0.235 } else { 0.135 } * s;
-    let w = ((m.x_end_mm - m.x_mm) * 0.88).min(6.5 * s);
-    let center = if m.centered {
-        (m.x_mm + m.x_end_mm) * 0.5
-    } else {
-        m.x_mm + w * 0.42
-    };
+    let w = end - start;
+    if w <= 0. { return; }
     let cycles = (w / (s * if wide { 1.02 } else { 0.84 }))
         .round()
-        .clamp(2., 9.) as usize;
+        .clamp(1., 256.) as usize;
     let points = (0..=cycles * 12)
         .map(|i| {
             let t = i as f64 / 12.;
             (
-                center + w * (t / cycles as f64 - 0.5),
+                start + w * t / cycles as f64,
                 y - amp * (t * std::f64::consts::TAU).sin(),
             )
         })
@@ -143,6 +157,7 @@ fn ring(
     top: f64,
     s: f64,
     continues: bool,
+    label: &str,
 ) {
     let x = first.x_mm;
     let end = last.x_end_mm;
@@ -151,13 +166,18 @@ fn ring(
     }
     let y = top - 3.62 * s;
     let data = tags(first);
-    let short = end - x < 3.6 * s;
+    let advance = if label == "let ring" {
+        3.18
+    } else {
+        0.35 + label.chars().map(|c| if c.is_ascii() { 0.49 } else { 0.85 }).sum::<f64>()
+    };
+    let short = end - x < (advance + 0.42) * s;
     let size = if short { 0.74 } else { 0.85 } * s;
     items.push(Item::Text {
         x: if short { (x + end) * 0.5 } else { x },
         y: y + size * 0.32,
         size_mm: size,
-        text: if short { "l.r." } else { "let ring" }.into(),
+        text: if short && label == "let ring" { "l.r." } else { label }.into(),
         anchor: if short { "middle" } else { "start" },
         class: "let-ring",
         data: data.clone(),
@@ -165,7 +185,7 @@ fn ring(
     if short {
         return;
     }
-    let start = x + 3.18 * s;
+    let start = x + advance * s;
     items.push(Item::DashedLine {
         x1: start,
         y1: y,
@@ -358,7 +378,7 @@ mod tests {
     fn wave_height_distinguishes_vibrato_without_drifting_past_slot() {
         let extent = |kind| {
             let mut items = vec![];
-            wave(&mut items, &mark(), 5., 2.25, kind);
+            wave(&mut items, &mark(), 5., 2.25, kind, 10., 25.);
             let Item::Polyline { points, .. } = &items[0] else {
                 panic!()
             };
@@ -395,7 +415,7 @@ mod tests {
             }],
         };
         let mut items = vec![];
-        draw_system(&mut items, &sys, &model, 0, 0, 2.5);
+        draw_system(&mut items, &sys, &model, 0, 0, 2.5, &Default::default());
         let path = items.iter().find_map(|item| match item {
             Item::Polyline { class: "bend", points, .. } => Some(points),
             _ => None,
@@ -469,6 +489,15 @@ mod tests {
         assert_eq!(interval(50.), "½");
         assert_eq!(interval(150.), "1½");
         assert_eq!(interval(200.), "2");
+    }
+
+    #[test]
+    fn custom_ring_label_survives_short_beats() {
+        for (label, expected) in [("Arp.", "Arp."), ("let ring", "l.r.")] {
+            let mut items = Vec::new();
+            ring(&mut items, &mark(), &mark(), 20., 6., false, label);
+            assert!(matches!(&items[0], Item::Text { text, .. } if text == expected));
+        }
     }
 
     #[test]

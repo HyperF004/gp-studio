@@ -323,6 +323,14 @@ impl AudioEngine {
         Ok(())
     }
 
+    pub fn set_score_delay(&self, lane: usize, track: &gp_render::model::TrackModel,
+                           timeline: &gp_render::timeline::Timeline, pos: f64, speed: f64) {
+        if let Some(engine) = self.lane_arc(lane) {
+            let plan = crate::score_delay::Delay::plan(track, timeline, pos, speed, self.pedal_sample_rate);
+            engine.lock().unwrap_or_else(|p| p.into_inner()).score_delay = plan;
+        }
+    }
+
     fn lane_arc(&self, lane: usize) -> Option<Arc<Mutex<crate::facet::LaneEngine>>> {
         if lane == LIVE_BOARD { return self.live_board.clone(); }
         self.lanes.lock().ok().and_then(|v| v.get(lane).and_then(|slot| slot.clone()))
