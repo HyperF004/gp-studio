@@ -328,6 +328,32 @@ pub const BARLINE_W_MM: f64 = 0.24;
 const END_BARLINE_W_MM: f64 = 0.50;
 const STAFF_LINE_W_MM: f64 = 0.08;
 
+// GPIF repeats the performance dynamic on every beat. Engrave only
+// transitions, including a return to mf, independent of page/row breaks.
+fn dynamic_marks(
+    model: &ScoreModel, slot: usize, voice: usize, start: usize, len: usize,
+) -> std::collections::BTreeMap<(usize, usize), &str> {
+    let beats = |mb| model.bar_of(mb, slot).and_then(|b| b.voices.get(voice));
+    let level = |b: &BeatModel| !b.rest && (!b.notes.is_empty() || b.dead_slapped);
+    let mut prev = (0..start).rev().find_map(|mb| {
+        beats(mb)?.iter().rev().filter(|b| level(b)).find_map(|b| b.dynamic.as_deref())
+    }).unwrap_or("MF");
+    let mut marks = std::collections::BTreeMap::new();
+    for mb in start..start + len {
+        let Some(bar) = beats(mb) else { continue };
+        for (bi, beat) in bar.iter().enumerate() {
+            if !level(beat) { continue; }
+            if let Some(value) = beat.dynamic.as_deref() {
+                if !value.eq_ignore_ascii_case(prev) {
+                    marks.insert((mb, bi), value);
+                    prev = value;
+                }
+            }
+        }
+    }
+    marks
+}
+
 /// Build one page.
 pub fn render_page(
     layout: &Score,
@@ -463,14 +489,20 @@ pub fn render_page(
             continue;
         }
 
+        let dynamics = if (opts.paired_tab && staff.tab)
+            || layout.stylesheet.f64("StandardNotation/hideDynamics") == Some(1.) {
+            Default::default()
+        } else {
+            dynamic_marks(model, slot, opts.voice, *start, *len)
+        };
+
         // Keep names on a common baseline. A plain TAB row needs less
         // clearance than a staff with bends, vibrato or a second text lane.
-        let chord_gap = if staff.tab && opts.chords != crate::chords::Mode::Off
+        let chord_gap = if dynamics.is_empty() && staff.tab && opts.chords != crate::chords::Mode::Off
             && (*start..(*start + *len).min(n_bars)).all(|mb| {
                 let plain = model.master_bars.get(mb).is_none_or(|m| m.section.is_empty() && m.marks.is_empty());
                 plain && model.bar_of(mb,slot).and_then(|b|b.voices.get(opts.voice)).is_none_or(|v|
                     v.iter().all(|b| b.annotations.is_empty() && b.text.is_empty() && b.pick_stroke.is_none()
-                        && b.dynamic.as_deref().is_none_or(|d|d=="MF")
                         && b.notes.iter().all(|n| n.bend.is_none() && !n.let_ring && n.vibrato==crate::model::Vibrato::None)))
             }) { 5.5 } else { 11.3 };
         // ---- horizontal: fixed sums, then the uniform content budget ----
@@ -917,8 +949,8 @@ pub fn render_page(
                                 }
                             }
                             if let Some(pick)=beat.pick_stroke{labels.push(match pick{crate::model::PickStroke::Up=>"V",crate::model::PickStroke::Down=>"Π"}.to_owned())}
-                            if let Some(v)=beat.dynamic.as_deref().filter(|v|*v!="MF"){
-                                if bi==0 || voice[bi-1].dynamic.as_deref()!=Some(v){labels.push(v.to_lowercase())}
+                            if let Some(v) = dynamics.get(&(mb, bi)) {
+                                labels.push(v.to_ascii_lowercase());
                             }
                             if !beat.text.is_empty() && !crate::chords::legacy(beat) {
                                 labels.push(beat.text.clone());
@@ -937,8 +969,13 @@ pub fn render_page(
                                     last_chord = Some(name);
                                 }
                             }
+                            // A chord can carry the same ornament on several strings.
+                            let mut unique = Vec::new();
+                            for label in labels {
+                                if !unique.contains(&label) { unique.push(label); }
+                            }
                             let lyric_offset = if staff.tab && beat.tuplet.is_some() { 5.0 } else { 4.5 };
-                            for (text,y,class) in [(labels.join(" "),line_ys[0]-space*2.6,"annotation"),
+                            for (text,y,class) in [(unique.join(" "),line_ys[0]-space*2.6,"annotation"),
                                 (beat.lyric.clone(),line_ys[line_ys.len()-1]+space*lyric_offset,"lyric")] {
                                 if !text.is_empty(){items.push(Item::Text{x,y,size_mm:space*0.86,text,anchor:"start",class,
                                     data:vec![("mb",mb.to_string()),("beat",bi.to_string()),("system",s.to_string())]})}
@@ -969,7 +1006,7 @@ pub fn render_page(
                             space,
                             staff,
                             opts,
-                            opts.page,
+                            mb == *start && bi == 0,
                             &bar_clef,
                             tuning,
                             transposition,
@@ -1074,7 +1111,7 @@ pub fn render_page(
         // lines there instead ([观测] systems 0-2 of in#1.svg carry exactly one
         // barline rect per bar, none at the body's left margin).
         if staff.tab || !opts.paired_tab {
-            crate::expression::draw_system(&mut items, &sys, model, slot, opts.voice, space);
+            crate::expression::draw_system(&mut items, &sys, model, slot, opts.voice, space, &layout.stylesheet);
         }
         systems.push(sys);
     }
@@ -1677,12 +1714,12 @@ fn draw_hopo_arcs(items: &mut Vec<Item>, starts: &[HopoPos], ends: &[HopoPos], s
 
 /// Draw the P.M. dashed bracket and its start label / end tick.
 #[allow(clippy::too_many_arguments)]
-fn draw_palm_mute(items: &mut Vec<Item>, beat: &BeatModel, mb: usize, beat_index: usize, x: f64, x_end: f64, line_ys: &[f64], space: f64) {
+fn draw_palm_mute(items: &mut Vec<Item>, beat: &BeatModel, system_start: bool, mb: usize, beat_index: usize, x: f64, x_end: f64, line_ys: &[f64], space: f64) {
     let Some(top) = line_ys.iter().cloned().fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.min(v)))) else { return; };
     let y = top - space * 1.65;
     let data = vec![("mb", mb.to_string()), ("beat", beat_index.to_string())];
     items.push(Item::DashedLine { x1: x, y1: y, x2: x_end, y2: y, width_mm: 0.22, class: "palm-mute-line", data: data.clone() });
-    if beat.palm_mute_start {
+    if beat.palm_mute_start || system_start {
         items.push(Item::Text {
             x: x + space * 0.20,
             y: y - space * 0.32,
@@ -1814,7 +1851,7 @@ fn draw_beat(
     space: f64,
     staff: Side,
     opts: &RenderOptions,
-    _page: usize,
+    system_start: bool,
     clef: &str,
     tuning: &[i32],
     transposition: i32,
@@ -1889,7 +1926,7 @@ fn draw_beat(
 
 
     if beat.notes.iter().any(|n| n.palm_muted) {
-        draw_palm_mute(items, beat, mb, beat_index, x, x_end, line_ys, space);
+        draw_palm_mute(items, beat, system_start, mb, beat_index, x, x_end, line_ys, space);
     }
 
     // Beat-wide techniques are printed once, above the beat rather than once
@@ -2018,6 +2055,7 @@ fn draw_beat(
     };
     let mut stem_span: Option<StemSpan> = None;
     let mut stem_drawn = false;
+    let mut tab_marks = Vec::new();
     for n in beat.notes.iter() {
         if staff.tab {
             let line = tab_line(n.string, line_ys.len());
@@ -2069,7 +2107,8 @@ fn draw_beat(
                 };
                 staccato_dot(items, cx, cy, space, system, mb, beat_index, n.string);
             }
-            if let Some(mark) = overhead_label(n) {
+            if let Some(mark) = overhead_label(n).filter(|mark| !tab_marks.contains(mark)) {
+                tab_marks.push(mark.clone());
                 let arc_base = y + baseline_shift - space * 1.34;
                 let label_y = tab_technique_lane(top_line, arc_base, tab_slur_bulge(space), space);
                 items.push(Item::Text {
@@ -4012,6 +4051,30 @@ mod tests {
     }
 
     #[test]
+    fn dynamics_follow_sounding_beats_across_rows() {
+        use crate::model::{BarModel, MasterBarModel};
+        let mut model = ScoreModel::default();
+        let note = |d: &str| BeatModel {
+            dynamic: Some(d.into()), notes: vec![NoteModel::default()], ..Default::default()
+        };
+        for (id, voice) in [
+            vec![note("F"), note("F")],
+            vec![BeatModel { rest: true, dynamic: Some("P".into()), ..Default::default() }],
+            vec![note("F"), note("MF"), note("MF"), note("PP")],
+        ].into_iter().enumerate() {
+            model.master_bars.push(MasterBarModel { bar_ids: vec![id as i64], ..Default::default() });
+            model.bars.insert(id as i64, BarModel { voices: vec![voice], ..Default::default() });
+        }
+        let all = dynamic_marks(&model, 0, 0, 0, 3);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[&(0, 0)], "F");
+        let row = dynamic_marks(&model, 0, 0, 2, 1);
+        assert_eq!(row.len(), 2);
+        assert_eq!(row[&(2, 1)], "MF");
+        assert_eq!(row[&(2, 3)], "PP");
+    }
+
+    #[test]
     fn paired_guitar_keeps_one_clear_technique_lane() {
         let path = std::path::Path::new(r"F:/guitar tab/Guitar Pro File/忘れてやらない.gp");
         if !path.exists() { return; }
@@ -4029,6 +4092,9 @@ mod tests {
             };
             render_grand_page(&layout, &model, &style, &opts).unwrap()
         };
+        let arp = render(67, 1);
+        assert!(arp.items.iter().any(|item| matches!(item,
+            Item::Text { class: "let-ring", text, .. } if text == "Arp.")));
         let page = render(36, 6);
         let sys = &page.systems[0];
         let lowest = sys.notes.iter().filter(|n| n.mb == 40 && n.y_mm < sys.lines_mm[5])
@@ -4049,6 +4115,23 @@ mod tests {
         assert_eq!(labels.len(), 1);
         assert!(labels[0] > page.systems[0].lines_mm[4]);
         let page = render(45, 5);
+        let tab = render_page(&layout, &model, &style, &RenderOptions {
+            track: 2, staff: StaffChoice::Tab, only_system: Some(0),
+            system_slices: Some(vec![(45, 5)]), ..Default::default()
+        }).unwrap();
+        for row in [&page, &tab] {
+            assert!(!row.items.iter().any(|i| matches!(i,
+                Item::Text { class: "annotation", text, .. }
+                if text.split_whitespace().any(|word| matches!(word, "f" | "mf")))));
+            let waves: Vec<_> = row.items.iter().filter_map(|i| match i {
+                Item::Polyline { class: "vibrato", points, data, .. }
+                    if data.iter().any(|(k, v)| *k == "mb" && v == "48") => Some(points),
+                _ => None,
+            }).collect();
+            assert_eq!(waves.len(), 2);
+            let (x, y) = *waves[0].last().unwrap();
+            assert!((x - waves[1][0].0).abs() < 1e-6 && (y - waves[1][0].1).abs() < 1e-6);
+        }
         for beat in ["0", "1"] {
             let label = |wanted: &str| page.items.iter().find_map(|item| match item {
                 Item::Text { text, y, size_mm, data, .. } if text == wanted
@@ -4078,7 +4161,7 @@ mod tests {
             let mut items = Vec::new();
             draw_beat(&mut items, &mut vec![], beat, 1, 0, 0, 10., 18., 0.,
                 &[10., 12., 14., 16., 18., 20.], 2., Side {tab:true, lines:6, space_mm:2.},
-                &RenderOptions::default(), 0, "G2", &[], 0, false, 0, None,
+                &RenderOptions::default(), true, "G2", &[], 0, false, 0, None,
                 &mut Default::default(), &mut vec![], &mut vec![], &mut vec![], &mut vec![]);
             items.into_iter().filter_map(|item| match item {
                 Item::Ellipse { class: "staccato-dot", cx, cy, rx, ry, filled, .. } => {

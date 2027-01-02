@@ -502,11 +502,41 @@ pub fn drum_note(element: Option<i32>, variation: Option<i32>) -> Option<i32> {
     Some(row[var.min(row.len() - 1)])
 }
 
+// RSE knobs are normalized, not milliseconds. Only follow presets with an
+// explicit time in the label and a digital delay in their effect chain.
+fn sound_delays(track: &Element) -> BTreeMap<usize, Vec<(f64, u32)>> {
+    let mut presets = BTreeMap::new();
+    for sound in track.child("Sounds").into_iter().flat_map(|s| s.children_named("Sound")) {
+        let Some(name) = sound.child_text_ref("Name") else { continue };
+        let chain = sound.child("RSE").and_then(|s| s.child("EffectChain"));
+        if !chain.is_some_and(|c| c.children_named("Effect")
+            .any(|e| e.attr("id") == Some("M12_DelayDigitalDelay"))) { continue; }
+        let label = sound.child_text_ref("Label").unwrap_or("").to_ascii_lowercase();
+        let Some((prefix, _)) = label.split_once("ms") else { continue };
+        let time = prefix.trim_end().rsplit(|c: char| !c.is_ascii_digit()).next()
+            .and_then(|s| s.parse::<u32>().ok()).filter(|ms| (10..=2000).contains(ms));
+        if let Some(ms) = time { presets.insert(name, ms); }
+    }
+    let mut changes = BTreeMap::<usize, Vec<(f64, u32)>>::new();
+    if presets.is_empty() { return changes; }
+    for a in track.child("Automations").into_iter().flat_map(|s| s.children_named("Automation")) {
+        if a.child_text_ref("Type") != Some("Sound") { continue; }
+        let Some(bar) = a.child_text_ref("Bar").and_then(|s| s.parse().ok()) else { continue };
+        let Some(pos) = a.child_text_ref("Position").and_then(|s| s.parse::<f64>().ok())
+            .filter(|p| p.is_finite() && *p >= 0.) else { continue };
+        let Some(name) = a.child_text_ref("Value").and_then(|v| v.split(';').nth(1)) else { continue };
+        changes.entry(bar).or_default().push((pos, presets.get(name).copied().unwrap_or(0)));
+    }
+    changes
+}
+
 /// One track: display name, tuning, and whether it looks like a stringed staff.
 #[derive(Clone, Debug, Default)]
 pub struct TrackModel {
     pub diagrams: BTreeMap<usize, BTreeMap<String,crate::chords::Shape>>,
     pub chords: BTreeMap<usize, BTreeMap<String,String>>,
+    /// Sound switches by bar: quarter-note offset and explicit delay in milliseconds (0 = off).
+    pub delays: BTreeMap<usize, Vec<(f64, u32)>>,
     pub pedals: BTreeMap<usize,Vec<(f64,bool)>>,
     pub capo: i32,
     pub instrument_type: String,
@@ -891,6 +921,7 @@ impl ScoreModel {
                     }
                 }
                 tracks.push(TrackModel {
+                    delays: sound_delays(t),
                     chords,
                     diagrams,
                     pedals,

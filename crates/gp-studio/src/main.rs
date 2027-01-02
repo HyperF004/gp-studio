@@ -16,6 +16,7 @@ mod asio_input;
 mod auto_mix;
 mod cabinet;
 mod facet;
+mod score_delay;
 mod fast_pedal;
 mod geoff;
 mod harmonics;
@@ -239,8 +240,8 @@ fn schedule_bend_curve(batch: &mut Vec<audio::MidiBatchEvent>, ch: i32, bend: &g
             continue;
         }
         let span = ((t - prev_t) as f64 / 100.0 * beat_sec).max(0.0);
-        let steps = if (v - prev_v).abs() < 0.01 { 1 } else { (span / 0.025).ceil().max(2.0) as usize };
-        let steps = steps.min(40);
+        let steps = if (v - prev_v).abs() < 0.01 { 1 } else { (span / 0.005).ceil().max(2.0) as usize };
+        let steps = steps.min(256);
         for i in 1..=steps {
             let f = i as f32 / steps as f32;
             let value = prev_v + (v - prev_v) * f;
@@ -252,31 +253,71 @@ fn schedule_bend_curve(batch: &mut Vec<audio::MidiBatchEvent>, ch: i32, bend: &g
     }
 }
 
-/// Left-hand vibrato as a smooth stream of pitch-wheel events. AlphaTab's GP
-/// defaults are a gentle +/-0.5 semitone wobble (5.3 Hz) and a wider +/-1
-/// semitone wobble (8 Hz); the wheel starts at centre, rises, dips, and returns.
-fn schedule_vibrato_curve(batch: &mut Vec<audio::MidiBatchEvent>, ch: i32, vibrato: gp_render::model::Vibrato, start_at: f64, end_at: f64, speed: f64, lane: u16) {
-    let (semitones, period) = match vibrato {
-        gp_render::model::Vibrato::Slight => (0.5_f64, 0.1875_f64),
-        gp_render::model::Vibrato::Wide => (1.0_f64, 0.125_f64),
+/// A fretted string tends to rise under finger pressure and relax back
+/// towards the fret. Keep the attack clear and let the wrist build speed.
+fn schedule_vibrato_curve(
+    batch: &mut Vec<audio::MidiBatchEvent>, ch: i32, vibrato: gp_render::model::Vibrato,
+    start_at: f64, end_at: f64, lane: u16, bend: Option<(&gp_render::model::BendData, f64)>,
+) {
+    use std::f64::consts::TAU;
+    let (depth, hz) = match vibrato {
+        gp_render::model::Vibrato::Slight => (0.24, 4.85),
+        gp_render::model::Vibrato::Wide => (0.54, 5.85),
         gp_render::model::Vibrato::None => return,
     };
-    let span = (end_at - start_at).max(0.0);
-    if span <= 0.0 { return; }
-    let period = (period / speed.max(0.1)).max(0.02);
-    let dt = period / 32.0;
-    let mut t = 0.0;
-    let mut emitted = 0usize;
-    while t < span - dt * 0.25 && emitted < 4096 {
-        // Let the attack settle, then ease finger pressure in and out.
-        let ramp = (t / (period * 0.85)).min((span - t) / (period * 0.24)).clamp(0., 1.);
-        let depth = ramp * ramp * (3. - 2. * ramp);
-        let percent = (depth * semitones * 50.0 * (std::f64::consts::TAU * t / period).sin()) as f32;
-        push_pitch_bend(batch, ch, percent, start_at + t, lane);
-        t += dt;
-        emitted += 1;
+    let span = end_at - start_at;
+    if span <= 0. { return; }
+    // Use the written bend as the moving reference pitch. Never run two
+    // competing wheel streams on the same channel.
+    let mut baseline = Vec::new();
+    if let Some((curve, beat)) = bend {
+        schedule_bend_curve(&mut baseline, ch, curve, start_at, beat, lane);
     }
-    push_pitch_bend(batch, ch, 0.0, end_at, lane);
+    let wheel = |e: &audio::MidiBatchEvent| {
+        ((e.data2 << 7 | e.data1) - 8192) as f64 * BEND_RANGE_SEMITONES as f64 / 8191.
+    };
+    let mut segment = 0;
+    let ease = |x: f64| {
+        let x = x.clamp(0., 1.);
+        x * x * (3. - 2. * x)
+    };
+    // Wrist motion follows real seconds even during slow practice. Bound
+    // event count for long ties without stopping halfway through a note.
+    let steps = (span * hz * 42.).ceil().clamp(1., 8192.) as usize;
+    let mut phase: f64 = 0.;
+    let dt = span / steps as f64;
+    let mut previous = None;
+    for i in 0..=steps {
+        let t = i as f64 * dt;
+        let at = if i == steps { end_at } else { start_at + t };
+        let mut base = 0.;
+        let mut room = 1.;
+        if !baseline.is_empty() {
+            while segment + 1 < baseline.len() && baseline[segment + 1].at_secs <= at {
+                segment += 1;
+            }
+            let left = &baseline[segment];
+            base = wheel(left);
+            if let Some(right) = baseline.get(segment + 1) {
+                let width = right.at_secs - left.at_secs;
+                let delta = wheel(right) - base;
+                base += delta * ((at - left.at_secs) / width).clamp(0., 1.);
+                room = 1. / (1. + (delta / width / 5.).powi(2));
+            }
+        }
+        let attack = ease((t - 0.052) / 0.195);
+        let release = ease((span - t) / 0.095);
+        let pressure = 0.92 + 0.055 * (TAU * 0.91 * t).sin() + 0.025 * (TAU * 1.73 * t).sin();
+        let wave = 0.42 - 0.58 * phase.cos();
+        let offset = wave * depth * pressure * attack * release * room;
+        let percent = ((base + offset) * 50.) as f32;
+        if i == steps || previous != Some(percent) {
+            push_pitch_bend(batch, ch, percent, at, lane);
+            previous = Some(percent);
+        }
+        let drift = 0.044 * (TAU * 0.72 * t).sin() + 0.022 * (TAU * 1.36 * t).sin();
+        phase += TAU * hz * dt * (0.86 + 0.14 * ease(t / 0.38) + drift);
+    }
 }
 
 fn assign_bend_channels(mix: &mut [MixTrack]) {
@@ -301,6 +342,24 @@ fn assign_bend_channels(mix: &mut [MixTrack]) {
             track.bend_channel = Some(primary);
         }
     }
+    // Give each track its first auxiliary channel before allocating extras.
+    for track in mix {
+        track.vibrato_channel = None;
+        if track.bend_channel.is_none() { continue; }
+        let mut bend = false;
+        let mut vibrato = false;
+        for pitch in track.notes.iter().flat_map(|n| &n.pitches) {
+            bend |= pitch.bend.is_some();
+            vibrato |= pitch.bend.is_none() && !pitch.dead && pitch.vibrato != gp_render::model::Vibrato::None;
+            if bend && vibrato {
+                if let Some(ch) = (0..16).find(|c| *c != 9 && *c != DEAD_NOTE_CHANNEL && !used.contains(c)) {
+                    used.push(ch);
+                    track.vibrato_channel = Some(ch);
+                }
+                break;
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -321,9 +380,26 @@ struct MixTrack {
     visible: bool,
     /// Auxiliary MIDI channel used only for bent pitches of this track.
     bend_channel: Option<i32>,
+    /// Separate GM wheel for a vibrating string alongside a bent string.
+    vibrato_channel: Option<i32>,
 }
 
 impl MixTrack {
+    fn pitch_channel(&self, p: &score::TrackPitch, primary: i32, isolated_lane: bool) -> i32 {
+        if p.dead { return DEAD_NOTE_CHANNEL; }
+        if p.bend.is_none() && p.vibrato == gp_render::model::Vibrato::None { return primary; }
+        // Facet and Geoff each own a private 16-channel engine per track.
+        // Reserve one wheel per physical string, skipping the dry channel.
+        if isolated_lane {
+            let string = i32::from(p.guitar.string());
+            return string + i32::from(string >= primary);
+        }
+        if p.bend.is_none() {
+            if let Some(ch) = self.vibrato_channel { return ch; }
+        }
+        self.bend_channel.unwrap_or(primary)
+    }
+
     fn display_staff(&self) -> StaffView {
         match (self.default_staff, self.staff) {
             (StaffView::Tab, s @ (StaffView::Tab | StaffView::Notation | StaffView::Dual)) => s,
@@ -346,7 +422,7 @@ impl MixTrack {
             volume: 0.8,
             pan: 0.5,
             visible: false,
-            bend_channel: None,
+            bend_channel: None, vibrato_channel: None,
         };
         if let Some(o) = old {
             track.program = o.program;
@@ -836,6 +912,15 @@ impl GpStudio {
         let end = self.loop_segment(self.pos).map_or(self.total(), |i| self.loop_segments[i].1);
         self.audio.restart_transport(self.playing.then_some((self.pos, self.epoch_speed, end)),
             self.metro, self.prefs.app.metro_volume);
+        if self.playing && self.prefs.app.facet_enabled {
+            if let Some(doc) = &self.current {
+                for (i, track) in doc.score_model.tracks.iter().enumerate() {
+                    if !track.delays.is_empty() && self.mix.get(i).is_some_and(|m| m.realistic) {
+                        self.audio.set_score_delay(i, track, &doc.timeline, self.pos, self.epoch_speed);
+                    }
+                }
+            }
+        }
     }
 
     /// Push the current track programs, volumes and pans into the MIDI engine.
@@ -879,6 +964,7 @@ impl GpStudio {
                     channels.push(aux);
                 }
             }
+            channels.extend(t.vibrato_channel);
             // Facet lane mirrors of the same state for electric-guitar
             // tracks (the lane engine ignores most, but ProgramChange
             // keeps the routing decision consistent if the user switches
@@ -1180,16 +1266,8 @@ impl GpStudio {
                     } else {
                         audio::LANE_NONE
                     };
-                    // Dead notes use the dedicated damped-string channel. Bent
-                    // pitches live on the track's auxiliary channel so a channel-wide
-                    // wheel movement never detunes held chord tones.
-                    let note_ch = if pitch.dead {
-                        DEAD_NOTE_CHANNEL
-                    } else if pitch.bend.is_some() || pitch.vibrato != gp_render::model::Vibrato::None {
-                        track.bend_channel.unwrap_or(ch)
-                    } else {
-                        ch
-                    };
+                    let isolated = lane != audio::LANE_NONE && self.audio.meter_lanes.get(ti) == Some(&true);
+                    let note_ch = track.pitch_channel(pitch, ch, isolated);
                     let velocity = if drum {
                         velocity
                     } else if pitch.dead {
@@ -1211,13 +1289,13 @@ impl GpStudio {
                         pitch.expression.schedule(&mut batch,note_ch,lane,pitch_at,pitch_end);
                     }
                     let velocity = ((velocity as f32 * velocity_gain).round() as i32).clamp(1, 127);
-                    if let Some(bend) = &pitch.bend {
+                    let vibrato = pitch.vibrato != gp_render::model::Vibrato::None && !pitch.dead && pitch.trill.is_none();
+                    let modulated = pitch.bend.is_some() || vibrato;
+                    if vibrato {
+                        schedule_vibrato_curve(&mut batch, note_ch, pitch.vibrato, pitch_at, pitch_end,
+                            lane, pitch.bend.as_ref().map(|b| (b, pitch.beat_sec / speed)));
+                    } else if let Some(bend) = &pitch.bend {
                         schedule_bend_curve(&mut batch, note_ch, bend, pitch_at, pitch.beat_sec / speed, lane);
-                    }
-                    let modulated = pitch.bend.is_some()
-                        || (pitch.vibrato != gp_render::model::Vibrato::None && !pitch.dead && pitch.trill.is_none());
-                    if pitch.vibrato != gp_render::model::Vibrato::None && pitch.bend.is_none() && !pitch.dead && pitch.trill.is_none() {
-                        schedule_vibrato_curve(&mut batch, note_ch, pitch.vibrato, pitch_at, pitch_end, speed, lane);
                     }
                     // Every fresh segment gets its own identity. Trill returns and
                     // tremolo repetitions use that identity to release only the
@@ -1763,20 +1841,65 @@ mod bend_tests {
             (wheel as f32 - 8192.0) / 8191.0 * BEND_RANGE_SEMITONES
         };
         let mut slight = Vec::new();
-        schedule_vibrato_curve(&mut slight, 5, gp_render::model::Vibrato::Slight, 1.0, 1.5, 1.0, audio::LANE_NONE);
-        assert!(slight.len() > 40, "smooth 5.3 Hz vibrato stream");
+        schedule_vibrato_curve(&mut slight, 5, gp_render::model::Vibrato::Slight, 1.0, 1.5, audio::LANE_NONE, None);
+        assert!(slight.len() > 40, "smooth vibrato stream");
         assert!(slight.windows(2).all(|w| w[0].at_secs <= w[1].at_secs));
         assert!((slight[0].at_secs - 1.0).abs() < 1e-9 && (raw(&slight[0]) - 8192).abs() < 20);
         let first_cycle_peak = slight.iter().take(10).map(|e| semitones(e).abs()).fold(0.0f32, f32::max);
         assert!(first_cycle_peak < 0.15, "vibrato should ease in after the attack");
         let peak = slight.iter().map(|e| semitones(e).abs()).fold(0.0f32, f32::max);
-        assert!((peak - 0.5).abs() < 0.02, "slight vibrato is about +/-0.5 semitone, got {peak}");
+        assert!((0.17..=0.25).contains(&peak), "slight depth {peak}");
         let mut wide = Vec::new();
-        schedule_vibrato_curve(&mut wide, 5, gp_render::model::Vibrato::Wide, 1.0, 1.5, 1.0, audio::LANE_NONE);
+        schedule_vibrato_curve(&mut wide, 5, gp_render::model::Vibrato::Wide, 1.0, 1.5, audio::LANE_NONE, None);
         let wide_peak = wide.iter().map(|e| semitones(e).abs()).fold(0.0f32, f32::max);
-        assert!((wide_peak - 1.0).abs() < 0.03, "wide vibrato reaches +/-1 semitone, got {wide_peak}");
+        assert!((0.39..=0.55).contains(&wide_peak), "wide depth {wide_peak}");
         assert!(wide.len() > slight.len(), "wide vibrato uses the faster cycle");
         assert_eq!(raw(wide.last().unwrap()), 8192, "releases to centre");
+    }
+
+    #[test]
+    fn vibrato_keeps_short_attacks_clear_and_follows_a_held_bend() {
+        use gp_render::model::{BendData, Vibrato};
+        let mut events = Vec::new();
+        schedule_vibrato_curve(&mut events, 1, Vibrato::Wide, 0., 0.09, 0, None);
+        assert!(events.iter().all(|e| (raw(e) - 8192).abs() < 5));
+        events.clear();
+        let bend = BendData { origin: 0., middle: 100., dest: 100., origin_offset: 0.,
+            middle_offset1: 30., middle_offset2: 30., dest_offset: 100. };
+        schedule_vibrato_curve(&mut events, 1, Vibrato::Slight, 0., 1., 0, Some((&bend, 0.5)));
+        let held = raw(events.last().unwrap());
+        assert!((held - 9557).abs() <= 1);
+        assert!(events.iter().any(|e| e.at_secs > 0.55 && raw(e) > held + 100));
+        assert!(events.iter().filter(|e| e.at_secs > 0.25).all(|e| raw(e) >= held - 30));
+    }
+
+    #[test]
+    fn simultaneous_bend_and_vibrato_have_independent_wheels() {
+        use gp_render::model::{BendData, Vibrato};
+        let mut app = scheduling_fixture();
+        let note = &mut std::sync::Arc::make_mut(&mut app.mix[0].notes)[0];
+        let mut pushed = note.pitches[0].clone();
+        pushed.guitar = geoff::Articulation::new(4, false, false, false);
+        pushed.bend = Some(BendData { origin: 0., middle: 50., dest: 100.,
+            origin_offset: 0., middle_offset1: 12., middle_offset2: 12., dest_offset: 29. });
+        note.pitches[0].vibrato = Vibrato::Slight;
+        note.pitches[0].guitar = geoff::Articulation::new(5, false, false, false);
+        note.pitches.push(pushed);
+        assign_bend_channels(&mut app.mix);
+        let track = &app.mix[0];
+        let pitches = &track.notes[0].pitches;
+        for isolated in [false, true] {
+            let vib = track.pitch_channel(&pitches[0], 0, isolated);
+            let bend = track.pitch_channel(&pitches[1], 0, isolated);
+            assert_ne!(vib, bend);
+            assert_ne!(vib, 0);
+            assert_ne!(bend, 0);
+        }
+        for primary in 0..15 {
+            let a = track.pitch_channel(&pitches[0], primary, true);
+            let b = track.pitch_channel(&pitches[1], primary, true);
+            assert!(a != b && a != primary && b != primary);
+        }
     }
 
     #[test]
@@ -1786,7 +1909,7 @@ mod bend_tests {
             realistic: true, staff: StaffView::Auto, default_staff: StaffView::Tab,
             name: name.to_string(),
             notes: vec![TrackNote { start: 0.0, dur: 0.5, pitches: vec![score::TrackPitch {expression:Default::default(), guitar: Default::default(), midi: 60, velocity: 1.0, bend, beat_sec: 0.5, dead: false, vibrato: Default::default(), trill: None, tremolo: None, arpeggio: None, pick_stroke: None }] }].into(),
-            program: 30, drum, instrument: "Guitar".into(), mute: false, solo: false, volume: 0.8, pan: 0.5, visible: false, bend_channel: None,
+            program: 30, drum, instrument: "Guitar".into(), mute: false, solo: false, volume: 0.8, pan: 0.5, visible: false, bend_channel: None, vibrato_channel: None,
         };
         let mut mix = vec![make("Rhythm", None, false), make("Lead", Some(bend), false), make("Drumkit", None, true)];
         assign_bend_channels(&mut mix);
@@ -1969,7 +2092,7 @@ mod bend_tests {
                 volume: 0.8,
                 pan: 0.5,
                 visible: true,
-                bend_channel: None,
+                bend_channel: None, vibrato_channel: None,
             }],
             track: 0,
             voice: 0,

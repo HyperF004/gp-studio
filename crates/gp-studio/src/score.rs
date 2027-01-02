@@ -400,6 +400,9 @@ fn build_track_audio(
           // Ties must stay independent for each hand, so start a fresh map per staff.
           let mut ties: Vec<std::collections::HashMap<(i32, i32), usize>> = Vec::new();
           // The source and destination can straddle a barline.
+          // Each vibrating string survives barlines, but only while the marked
+          // passage continues in the same staff and voice.
+          let mut ringing = std::collections::HashMap::<(usize, i32), usize>::new();
           let mut slides = std::collections::HashMap::new();
           for (instance, step) in timeline.order.iter().enumerate() {
             let Some(clock) = timeline.bars.get(instance) else { continue; };
@@ -420,7 +423,7 @@ fn build_track_audio(
                 }
                 offsets.push(clock.offset(relative));
                 expression::grace_offsets(voice,&mut offsets);
-                let bar_end = clock.start_sec + offsets[voice.len()];
+
                 for (bi, beat) in voice.iter().enumerate() {
                     let mut dur_sec = offsets[bi+1]-offsets[bi];
                     if beat.performance.grace.is_some() { dur_sec = dur_sec.min(0.085); }
@@ -429,10 +432,23 @@ fn build_track_audio(
                     if !drum && fx.golpe.is_some() && dur_sec>0. {
                         pitch_notes.push(expression::body_hit(clock.start_sec+offsets[bi],fx.golpe.as_deref()==Some("Thumb")));
                     }
+                    let beat_start = clock.start_sec + offsets[bi];
+                    if !ringing.is_empty() {
+                        let continues = !beat.rest && !beat.dead_slapped && beat.notes.iter().any(|n| n.let_ring);
+                        ringing.retain(|&(v, string), idx| {
+                            if v != vi { return true; }
+                            let old = &mut pitch_notes[*idx];
+                            if !continues || old.start + old.dur < beat_start - 1e-5
+                                || beat.notes.iter().any(|n| n.string == string) {
+                                return false;
+                            }
+                            old.dur = old.dur.max(beat_start + dur_sec - old.start);
+                            true
+                        });
+                    }
                     if beat.rest || dur_sec <= 0.0 {
                         continue;
                     }
-                    let beat_start = clock.start_sec + offsets[bi];
                     // A GP slap can live on a beat with no <Notes> reference at
                     // all (just <DeadSlapped/>). Turn that notation-only event
                     // into a damped three-low-string body hit so it is audible
@@ -491,6 +507,8 @@ fn build_track_audio(
                         }
                         // Two strings can sustain the same pitch independently.
                         let tie_key = (pitch, n.string);
+                        let sustain = n.let_ring && !drum && n.string >= 0 && !n.palm_muted
+                            && !n.accent.is_staccato() && !n.accent.is_staccatissimo();
                         if n.tie_destination {
                             // Continue an already sounding note: no second attack.
                             if let Some(&idx) = ties[vi].get(&tie_key) {
@@ -499,6 +517,7 @@ fn build_track_audio(
                                 if end > sounding_until {
                                     pitch_notes[idx].dur = end - pitch_notes[idx].start;
                                 }
+                                if sustain { ringing.insert((vi, n.string), idx); }
                                 if !n.tie_origin {
                                     ties[vi].remove(&tie_key);
                                 }
@@ -507,22 +526,6 @@ fn build_track_audio(
                             // Orphan destination (missing origin): play as a normal note.
                         }
                         let mut dur = dur_sec * n.relative_duration.unwrap_or(1.0) as f64;
-                        // Guitar Pro's Let Ring: keep the note sounding until the
-                        // next note on the same string in this voice, or the bar end.
-                        if n.let_ring && !drum {
-                            let mut ring_end = bar_end;
-                            'ring: for bj in (bi + 1)..voice.len() {
-                                for future in &voice[bj].notes {
-                                    if future.string == n.string && !future.ghost {
-                                        ring_end = clock.start_sec + offsets[bj];
-                                        break 'ring;
-                                    }
-                                }
-                            }
-                            if ring_end > beat_start + dur {
-                                dur = ring_end - beat_start;
-                            }
-                        }
                         // Technique-sensitive attack and lifetime. These are
                         // applied to each pitch independently so bends/taps can
                         // coexist with normal notes in a chord.
@@ -598,6 +601,7 @@ fn build_track_audio(
                         let idx=if drum{pitch_notes.push(event);pitch_notes.len()-1}else{
                             expression::expand(&mut pitch_notes,event,n,voice,bi,&tuning,transposition)
                         };
+                        if sustain { ringing.insert((vi, n.string), idx); }
                         if n.tie_origin {
                             ties[vi].insert(tie_key, idx);
                         } else {

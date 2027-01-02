@@ -142,6 +142,7 @@ struct Voice {
     sample: &'static Sample,
     pos: f64,
     step: f64,
+    wheel: f64,
     glide_from: f64,
     glide_left: f32,
     glide_speed: f32,
@@ -222,6 +223,7 @@ impl Player {
                 let trim = if sample.kind >= 5 && !art.is_tapped() { 0.23 } else { 0.20 };
                 self.voices[i]=Some(Voice {
                     sample,pos:0.,step:48000./rate as f64*2f64.powf(shift as f64/12.),
+                    wheel:self.bend[channel as usize],
                     glide_from:0., glide_left:0., glide_speed:0.,
                     attack:if kind >= 5 {0.} else {1.}, attack_step:1./(rate*0.002),
                     gain:sample.gain * trim *(0.0397+0.9603*amp),channel:channel as usize,
@@ -243,6 +245,9 @@ impl Player {
     }
 
     pub fn process(&mut self, events:&[MidiEvent], left:&mut [f32], right:&mut [f32], rate:f32) {
+        // Interpolate control-rate wheel changes at audio rate. A released
+        // string keeps its own pitch when the next attack resets the channel.
+        let follow = 1. - (-1. / (rate as f64 * 0.0025)).exp();
         let mut next=0;
         for (frame,(l,r)) in left.iter_mut().zip(right).enumerate() {
             while next<events.len() && events[next].sample_offset as usize<=frame {
@@ -257,7 +262,10 @@ impl Player {
                 if i+1>=pcm.len() || v.fade<=0. { *slot=None; continue; }
                 sum+=(pcm[i]+(pcm[i+1]-pcm[i])*v.pos.fract() as f32)*v.gain*v.fade*v.attack;
                 v.attack = (v.attack + v.attack_step).min(1.);
-                v.pos+=v.playback_step()*(1.+self.bend[v.channel]);
+                if v.decay == 0. {
+                    v.wheel += (self.bend[v.channel] - v.wheel) * follow;
+                }
+                v.pos+=v.playback_step()*(1.+v.wheel);
                 if v.glide_left > 0. { v.glide_left = (v.glide_left - v.glide_speed).max(0.); }
                 if v.dead && v.pos>960. {v.decay=v.decay.max(1./(rate*0.03));}
                 v.fade-=v.decay;

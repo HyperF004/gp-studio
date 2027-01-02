@@ -281,6 +281,7 @@ impl Default for FacetParams {
 /// value", so once the lane's last held note releases the bus fades out
 /// over the global `release_ms`; a fresh note-on cancels the fade.
 pub struct LaneEngine {
+    pub(crate) score_delay: crate::score_delay::Delay,
     expression:lane_expression::LaneExpression,
     pub geoff: Option<crate::geoff::Player>,
     /// Modal harmonic source shared by the Facet and sampled-guitar paths.
@@ -421,6 +422,7 @@ impl GraphicEq {
 impl LaneEngine {
     pub fn new(facet: FacetSource, pedals: crate::pedalhost::PedalChain) -> Self {
         Self {
+            score_delay: Default::default(),
             cabinet: crate::cabinet::Cabinet::new(facet.sample_rate, Default::default())
                 .expect("built-in cabinet"),
             geoff: None,
@@ -472,7 +474,7 @@ impl LaneEngine {
         // 150 ms minimum lets nonlinear circuit states settle even when a
         // module declares a zero tail; the declared tail covers delay/reverb.
         let pedals = if self.pedals.is_empty() { 0. } else { self.pedals.tail_seconds().max(0.15) };
-        ((pedals + self.cabinet.tail()) * rate.max(1.0)).ceil() as u32
+        ((pedals + self.cabinet.tail()) * rate.max(1.0)).ceil() as u32 + self.score_delay.tail()
     }
 
     /// Render one audio block for this lane, run the pedal chain, apply the
@@ -583,6 +585,7 @@ impl LaneEngine {
                 self.pedals.process_block(&mut self.scratch_l[..frames], &mut self.scratch_r[..frames]);
                 self.cabinet.process(&mut self.scratch_l[..frames], &mut self.scratch_r[..frames]);
                 if !self.mute_tail {
+                    self.score_delay.process(context, &mut self.scratch_l[..frames], &mut self.scratch_r[..frames]);
                     for i in 0..frames {
                         let fade = (remaining.saturating_sub(i as u32) as f32 / (rate * 0.02)).min(1.0);
                         self.scratch_l[i] *= fade;
@@ -734,6 +737,11 @@ impl LaneEngine {
             }
         }
         self.cabinet.process(&mut self.scratch_l[..frames], &mut self.scratch_r[..frames]);
+        if !has_line {
+            self.score_delay.process(context, &mut self.scratch_l[..frames], &mut self.scratch_r[..frames]);
+        } else {
+            self.score_delay.clear_history();
+        }
         // The gate closed during this block: stop the strings now and start
         // draining the chain so the lane can suspend once it is silent.
         if self.gate_left == 0 && self.held_notes == 0 && !has_line {
@@ -778,6 +786,7 @@ impl LaneEngine {
         self.overtones.reset();
         self.pick_noise.reset();
         self.steel_string.reset();
+        self.score_delay.reset();
         self.expression=Default::default();
         self.cabinet.reset();
         self.tighten_l.reset();
