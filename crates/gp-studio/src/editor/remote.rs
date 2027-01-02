@@ -26,6 +26,7 @@ impl GpStudio {
                 ensure!(s.starts_with("已保存"), "{s}");
                 return Ok(false);
             }
+            "batch_edit" | "replace_measures" => Op::Bulk(a.clone()),
             "history" => {
                 if a["action"] == "undo" {
                     Op::Undo
@@ -247,4 +248,297 @@ fn operation(d: &score::LoadedDoc, a: &V) -> Result<Op> {
         _ => bail!("Unknown action"),
     };
     Ok(Op::Edit(t, c))
+}
+
+use super::{tab, LoadedDoc, Snapshot};
+use std::path::Path;
+use tab::bulk;
+
+fn number(v: &V, k: &str, default: u64) -> u64 {
+    v[k].as_u64().unwrap_or(default)
+}
+fn string(v: &V, k: &str) -> String {
+    v[k].as_str().unwrap_or_default().into()
+}
+
+// The shared protocol validator checks primitive types, ranges and required fields.
+fn write_range(d: &LoadedDoc, source: &Snapshot, a: &V, track: usize) -> Result<Snapshot> {
+    let tr = d.score_model.tracks.get(track).context("Unknown track")?;
+    ensure!(
+        !tr.percussion && !tr.tuning.is_empty(),
+        "Expected string track"
+    );
+    let slot = *gp_render::staff_slots_of_track(&d.layout, track)
+        .first()
+        .context("No staff")?;
+    let target = Target {
+        slot,
+        measure: index(a, "measure"),
+        voice: index(a, "voice"),
+        ..Default::default()
+    };
+    let measures = a["measures"].as_array().context("Expected measures")?;
+    let end = target.measure + measures.len();
+    ensure!(end <= d.info.bars, "Range exceeds score");
+    for (i, incoming) in [(target.measure, true), (end - 1, false)] {
+        if let Some(v) = d
+            .score_model
+            .bar_of(i, slot)
+            .and_then(|b| b.voices.get(target.voice))
+        {
+            let event = if incoming { v.first() } else { v.last() };
+            ensure!(
+                !event.is_some_and(|e| e.notes.iter().any(|n| if incoming {
+                    n.tie_destination
+                } else {
+                    n.tie_origin
+                })),
+                "Include both ends of existing ties"
+            );
+        }
+    }
+    let mut dynamic = "MF".to_owned();
+    let mut bars = Vec::new();
+    let mut total = 0;
+    for m in measures {
+        let mut beats = vec![];
+        for b in m["beats"].as_array().unwrap() {
+            if let Some(v) = b["dynamic"].as_str() {
+                dynamic = v.into();
+            }
+            total += b["notes"].as_array().unwrap().len().max(1);
+            ensure!(total <= 32768, "Maximum 32768 notes/rests");
+            let mut notes = vec![];
+            for n in b["notes"].as_array().unwrap() {
+                let on = |k: &str| n[k] == true;
+                let fingers = Fingers {
+                    left: string(n, "left"),
+                    right: string(n, "right"),
+                    muted: on("muted"),
+                    palm: on("palm"),
+                    ring: on("ring"),
+                    tap: on("tap"),
+                    hopo: on("hopo"),
+                    vibrato: on("vibrato"),
+                    short: on("short"),
+                };
+                notes.push(bulk::Note {
+                    string: tr
+                        .tuning
+                        .len()
+                        .checked_sub(number(n, "string", 1) as usize)
+                        .context("Unknown string")?,
+                    fret: number(n, "fret", 0) as i32,
+                    fingers,
+                    slide: number(n, "slide", 0) as u8,
+                    bend: n
+                        .get("bend")
+                        .map(|b| serde_json::from_value(b.clone()))
+                        .transpose()?,
+                    tie: on("tie"),
+                });
+            }
+            beats.push(bulk::Beat {
+                notes,
+                value: number(b, "denominator", 4).trailing_zeros() as usize,
+                dots: number(b, "dots", 0) as u8,
+                tuplet: b
+                    .get("tuplet")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()?,
+                dynamic: dynamic.clone(),
+                text: string(b, "text"),
+                lyrics: string(b, "lyrics"),
+            });
+        }
+        bars.push(beats);
+    }
+    let opens = tr
+        .tuning
+        .iter()
+        .map(|p| p.saturating_add(tr.capo))
+        .collect::<Vec<_>>();
+    let offset = if tr.transposition != 0 {
+        -tr.transposition.clamp(-48, 48)
+    } else {
+        12
+    };
+    let xml = bulk::replace(&source.xml, target, &opens, offset, bars)?;
+    Ok(source.revised(xml))
+}
+
+pub(super) fn bulk_edit(path: &Path, source: Snapshot, args: &V) -> Result<LoadedDoc> {
+    let mut d = score::from_draft(path, source)?;
+    let start = std::time::Instant::now();
+    if let Some(ops) = args["operations"].as_array() {
+        for (i, a) in ops.iter().enumerate() {
+            ensure!(
+                start.elapsed().as_secs() < 150,
+                "Batch timed out. Use replace_measures"
+            );
+            let apply = || {
+                let Op::Edit(t, c) = operation(&d, a)? else {
+                    bail!("Expected edit")
+                };
+                super::revise(path, &d.source, t, c)
+            };
+            d = apply().with_context(|| format!("Operation {}", i + 1))?;
+        }
+        Ok(d)
+    } else {
+        score::from_draft(
+            path,
+            write_range(&d, &d.source, args, index(args, "track"))?,
+        )
+    }
+}
+
+fn import(a: &V) -> Result<LoadedDoc> {
+    let tracks = a["tracks"].as_array().context("Expected tracks")?;
+    let count = tracks[0]["measures"].as_array().unwrap().len();
+    let mut total = 0;
+    for tr in tracks {
+        let ms = tr["measures"].as_array().unwrap();
+        ensure!(ms.len() == count, "Tracks must have equal measure counts");
+        for m in ms {
+            for b in m["beats"].as_array().unwrap() {
+                total += b["notes"].as_array().unwrap().len().max(1);
+            }
+        }
+    }
+    ensure!(total <= 32768, "Maximum 32768 notes/rests");
+    let template = super::blank::document()?;
+    let mut source = template.source;
+    let time = (
+        number(a, "numerator", 4) as u8,
+        number(a, "denominator", 4) as u8,
+    );
+    for (i, tr) in tracks.iter().enumerate() {
+        let tuning = tr["tuning"].as_array();
+        let program = number(
+            tr,
+            "program",
+            if tuning.is_some_and(|t| t.len() < 6) {
+                33
+            } else if tuning.is_some_and(|t| t.len() == 7) {
+                27
+            } else {
+                25
+            },
+        ) as u8;
+        let strings = tuning.map_or(if program >= 32 { 4 } else { 6 }, Vec::len);
+        let instrument = tab::TrackSource::Strings { program, strings };
+        ensure!(
+            instrument.tuning().is_some(),
+            "Unsupported program/string count on track {}",
+            i + 1
+        );
+        let name = string(tr, "name");
+        if i == 0 {
+            source = source.revised(bulk::prepare(
+                &source.xml,
+                &string(a, "title"),
+                &name,
+                instrument,
+                count,
+                time,
+            )?);
+        } else {
+            source = super::patch(
+                &source,
+                Target::default(),
+                Change::AddTrack { name, instrument },
+            )?;
+        }
+        if let Some(t) = tuning {
+            source = super::patch(
+                &source,
+                Target {
+                    slot: i,
+                    ..Default::default()
+                },
+                Change::Retune {
+                    track: i,
+                    pitches: serde_json::from_value(V::Array(t.clone()))?,
+                },
+            )?;
+        }
+    }
+    source = super::patch(
+        &source,
+        Target::default(),
+        Change::Tempo(Some(number(a, "bpm", 120) as u16)),
+    )?;
+    let path = Path::new("未命名.gp");
+    let d = score::from_draft(path, source.clone())?;
+    for (i, tr) in tracks.iter().enumerate() {
+        source = write_range(&d, &source, tr, i)
+            .map_err(|e| anyhow::anyhow!("Track {}: {e:#}", i + 1))?;
+    }
+    score::from_draft(path, source)
+}
+
+fn score_path(a: &V) -> Result<&Path> {
+    let raw = a["path"].as_str().context("Expected path")?;
+    let path = Path::new(raw);
+    ensure!(
+        path.is_absolute() && matches!(score::extension_of(path).as_str(), "gp" | "gpif"),
+        "Use an absolute .gp or .gpif path"
+    );
+    #[cfg(windows)]
+    ensure!(
+        matches!(path.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)))
+            && !raw[2..].contains(':'),
+        "Expected drive path"
+    );
+    Ok(path)
+}
+impl GpStudio {
+    pub(crate) fn prepare_document(importing: bool, a: &V) -> Result<LoadedDoc> {
+        if importing {
+            return import(a);
+        }
+        let path = score_path(a)?;
+        ensure!(path.is_file(), "Score file not found");
+        score::load_score_for_app(path)
+    }
+    pub(crate) fn accept_document(&mut self, ctx: &egui::Context, importing: bool, doc: LoadedDoc) {
+        if importing {
+            self.install_new(ctx, doc);
+            self.shell.editor.tab.imported = true;
+            self.shell.editor.tab.unsaved = true;
+        } else {
+            self.pause();
+            self.error = None;
+            self.track = 0;
+            self.voice = 0;
+            self.zoom = 1.;
+            self.settings_open = false;
+            self.shell.editor.reset_tab();
+            self.install_doc(ctx, doc);
+            self.restore_score_preferences();
+        }
+    }
+    pub(crate) fn remote_save(&mut self, a: &V) -> Result<()> {
+        let path = score_path(a)?;
+        ensure!(!self.shell.editor.chart_visible(), "Switch to score first");
+        let doc = self.current.as_mut().context("No score")?;
+        ensure!(
+            score::extension_of(&doc.info.path) == score::extension_of(path),
+            "Keep original extension"
+        );
+        super::new_file(path, &doc.source.export()?)?;
+        let tab = &mut self.shell.editor.tab;
+        tab.saved = Some(doc.source.clone());
+        tab.unsaved = false;
+        tab.status = format!("已保存 · {}", path.display());
+        if tab.fresh {
+            tab.fresh = false;
+            doc.info.path = path.to_owned();
+            doc.info.name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let info = doc.info.clone();
+            self.info_upsert(&info);
+        }
+        Ok(())
+    }
 }

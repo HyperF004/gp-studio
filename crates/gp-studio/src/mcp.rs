@@ -56,8 +56,8 @@ fn serve(
 ) -> Result<V> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut line = String::new();
-    BufReader::new(stream.take(16384)).read_line(&mut line)?;
-    ensure!(line.ends_with('\n'), "Incomplete request");
+    BufReader::new(stream.take(crate::mcp_protocol::MAX_REQUEST as u64)).read_line(&mut line)?;
+    ensure!(line.ends_with('\n'), "Incomplete request or over 8 MiB");
     let v: V = serde_json::from_str(&line)?;
     ensure!(v["token"] == token, "Invalid session");
     let (reply, rx) = mpsc::channel();
@@ -133,6 +133,11 @@ impl Session {
         })
     }
 }
+struct Loading {
+    revision: u64,
+    importing: bool,
+    result: Receiver<Result<crate::score::LoadedDoc>>,
+}
 #[derive(Default)]
 pub(crate) struct Bridge {
     session: Option<Session>,
@@ -141,6 +146,7 @@ pub(crate) struct Bridge {
     last: String,
     pub revision: u64,
     pending: Option<Reply>,
+    loading: Option<Loading>,
 }
 impl Bridge {
     pub fn panel(&mut self, ui: &mut egui::Ui) {
@@ -169,7 +175,7 @@ impl Bridge {
         ui.label(
             "只读模式可查看当前乐谱与设置。开启编辑后，同一系统用户下的本地程序也能操作此窗口。",
         );
-        ui.label("保存需要在本窗口选择新文件。断开连接不会撤销已开始的操作。");
+        ui.label("允许修改后可按路径打开乐谱或另存新文件，不能覆盖已有文件。断开连接不会撤销已开始的操作。");
         if !self.error.is_empty() {
             ui.colored_label(egui::Color32::LIGHT_RED, &self.error);
         }
@@ -208,6 +214,29 @@ impl GpStudio {
         format!("{}-{}", std::process::id(), self.mcp.revision)
     }
     pub(crate) fn poll_mcp(&mut self, ctx: &egui::Context) {
+        if let Some(task) = &self.mcp.loading {
+            let doc = match task.result.try_recv() {
+                Ok(v) => v,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(_) => Err(anyhow::anyhow!("Score loader stopped")),
+            };
+            let task = self.mcp.loading.take().unwrap();
+            let result = doc.and_then(|doc| {
+                ensure!(
+                    self.mcp.write
+                        && self.mcp.revision == task.revision
+                        && self.opening.is_none()
+                        && !self.shell.editor.dirty(),
+                    "Window changed during load"
+                );
+                self.accept_document(ctx, task.importing, doc);
+                Ok(self.status())
+            });
+            if let Some(tx) = self.mcp.pending.take() {
+                let _ = tx.send(result);
+            }
+            return;
+        }
         if self.mcp.pending.is_some() && !self.shell.editor.busy() {
             self.finish_mcp_edit(Some("操作已取消".into()));
         }
@@ -249,7 +278,7 @@ impl GpStudio {
  let model=doc.and_then(|d|d.score_model.tracks.get(i));
  json!({"track":i+1,"name":t.name,"staff":t.display_staff(),"active":self.track==i,"volume":t.volume,"pan":t.pan,"mute":t.mute,"solo":t.solo,"tuning":model.map(|m|&m.tuning),"capo":model.map(|m|m.capo)})
  }).collect();
-        json!({"revision":self.revision(),"write":self.mcp.write,"busy":self.opening.is_some()||self.shell.editor.busy(),"dirty":self.shell.editor.dirty(),"title":doc.map(|d|&d.info.title),"measures":doc.map(|d|d.info.bars),"tracks":tracks,"settings":self.settings(),"playing":self.playing,"seconds":self.pos,"duration":self.total()})
+        json!({"revision":self.revision(),"write":self.mcp.write,"busy":self.mcp.loading.is_some()||self.opening.is_some()||self.shell.editor.busy(),"dirty":self.shell.editor.dirty(),"title":doc.map(|d|&d.info.title),"measures":doc.map(|d|d.info.bars),"tracks":tracks,"settings":self.settings(),"playing":self.playing,"seconds":self.pos,"duration":self.total()})
     }
     fn command(&mut self, ctx: &egui::Context, name: &str, a: &V) -> Result<Option<V>> {
         let read = validate(name, a)?;
@@ -261,7 +290,10 @@ impl GpStudio {
             return Ok(Some(self.status()));
         }
         ensure!(
-            self.opening.is_none() && !self.shell.editor.busy() && self.mcp.pending.is_none(),
+            self.mcp.loading.is_none()
+                && self.opening.is_none()
+                && !self.shell.editor.busy()
+                && self.mcp.pending.is_none(),
             "编辑器正忙，请稍后重试"
         );
         if a.get("revision").is_some() {
@@ -353,6 +385,24 @@ impl GpStudio {
                     bail!("{e}")
                 }
             }
+            "save_score" => self.remote_save(a)?,
+            "import_score" | "open_score" => {
+                ensure!(!self.shell.editor.dirty(), "Save current edits first");
+                let (tx, result) = mpsc::channel();
+                let importing = name == "import_score";
+                let args = a.clone();
+                let ctx = ctx.clone();
+                self.mcp.loading = Some(Loading {
+                    revision: self.mcp.revision,
+                    importing,
+                    result,
+                });
+                std::thread::spawn(move || {
+                    let _ = tx.send(Self::prepare_document(importing, &args));
+                    ctx.request_repaint();
+                });
+                return Ok(None);
+            }
             "read_measures" => return Ok(Some(self.read_measures(a)?)),
             _ => {
                 if self.remote_edit(ctx, name, a)? {
@@ -375,7 +425,7 @@ impl GpStudio {
         for i in start..(start + a["count"].as_u64().unwrap_or(1) as usize).min(d.info.bars) {
             let bar = d.score_model.bar_of(i, slot).context("Unknown measure")?;
             let beats:Vec<_>=bar.voices.get(voice).into_iter().flatten().enumerate().map(|(j,b)|{
- let notes:Vec<_>=b.notes.iter().map(|n|json!({"string":if n.string>=0{tr.tuning.len().checked_sub(n.string as usize)}else{None},"fret":n.fret,"midi":n.midi,"left":n.left_finger,"right":n.right_finger,"muted":n.dead,"palm":n.palm_muted,"ring":n.let_ring,"tap":n.tapped,"vibrato":n.vibrato!=gp_render::model::Vibrato::None,"short":n.accent.is_staccato(),"tie_in":n.tie_destination,"tie_out":n.tie_origin,"bend_percent":n.bend.map(|b|b.dest)})).collect();
+ let notes:Vec<_>=b.notes.iter().map(|n|json!({"string":if n.string>=0{tr.tuning.len().checked_sub(n.string as usize)}else{None},"fret":n.fret,"midi":n.midi,"left":n.left_finger,"right":n.right_finger,"muted":n.dead,"palm":n.palm_muted,"ring":n.let_ring,"tap":n.tapped,"vibrato":n.vibrato!=gp_render::model::Vibrato::None,"short":n.accent.is_staccato(),"tie_in":n.tie_destination,"tie_out":n.tie_origin,"bend_percent":n.bend.map(|b|b.dest),"bend":n.bend.map(|b|[b.origin,b.middle,b.dest]),"hopo":n.hopo_origin,"slide":n.slide.map(|s|u8::from(s.shift) | (u8::from(s.legato)<<1) | (u8::from(s.out_downwards)<<2) | (u8::from(s.out_upwards)<<3) | (u8::from(s.into_from_below)<<4) | (u8::from(s.into_from_above)<<5) | (u8::from(s.out_downwards_scrape)<<6) | (u8::from(s.out_upwards_scrape)<<7))})).collect();
  json!({"beat":j+1,"duration":b.duration.to_f64(),"rest":b.rest,"dots":b.dots,"tuplet":b.tuplet,"text":b.text,"lyric":b.lyric,"chord_id":b.chord_id,"notes":notes})
  }).collect();
             let meter = crate::editor::meter(d, i, slot, voice).map(
@@ -393,6 +443,120 @@ pub(crate) fn index(a: &V, k: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bulk_roundtrip() {
+        let mut app = crate::bend_tests::scheduling_fixture();
+        let ctx = egui::Context::default();
+        let beat = json!({"denominator":4,"notes":[{"string":1,"fret":3}]});
+        let mut bars = vec![json!({"beats":vec![beat.clone();4]}); 359];
+        bars[0]["beats"][0]["notes"][0] = json!({"string":1,"fret":3,"tie":true});
+        bars[1]["beats"][0]["notes"][0] = json!({"string":1,"fret":3,"bend":[0,100,0],"slide":16});
+        let args = json!({"revision":app.revision(),"title":"A & B","tracks":[{"name":"Guitar","tuning":[38,45,50,55,59,64],"measures":bars},{"name":"Bass","program":33,"measures":vec![json!({"beats":[{"denominator":1,"notes":[]}]});359]}]});
+        assert!(app.command(&ctx, "import_score", &args).is_err());
+        app.mcp.write = true;
+        let endpoint = std::env::temp_dir().join(format!("gp-bulk-{}.json", std::process::id()));
+        app.mcp.session = Some(Session::start_at(ctx.clone(), endpoint.clone()).unwrap());
+        let conn: V = serde_json::from_slice(&fs::read(endpoint).unwrap()).unwrap();
+        let send = std::thread::spawn(move || {
+            let mut stream =
+                TcpStream::connect(("127.0.0.1", conn["port"].as_u64().unwrap() as u16)).unwrap();
+            writeln!(
+                stream,
+                "{}",
+                json!({"token":conn["token"],"name":"import_score","args":args})
+            )
+            .unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            serde_json::from_str::<V>(&line).unwrap()
+        });
+        let start = Instant::now();
+        while !send.is_finished() {
+            assert!(start.elapsed().as_secs() < 30);
+            app.poll_mcp(&ctx);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let reply = send.join().unwrap();
+        assert!(reply.get("error").is_none(), "{reply}");
+        let v = &reply["result"];
+        assert_eq!(v["title"], "A & B");
+        assert_eq!(v["measures"], 359);
+        assert_eq!(v["dirty"], true);
+        assert_eq!(v["tracks"][0]["tuning"][0], 38);
+        assert_eq!(v["tracks"][1]["tuning"][0], 28);
+        let path = std::env::temp_dir().join(format!(
+            "gp-bulk-{}-{}.gp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let file = json!({"path":path,"revision":app.revision()});
+        assert!(app.command(&ctx, "open_score", &file).is_err());
+        app.command(&ctx, "save_score", &file).unwrap();
+        assert!(app.command(&ctx, "save_score", &file).is_err());
+        run(&ctx, &mut app, "open_score", &file);
+        fs::remove_file(path).unwrap();
+        let d = app.current.as_ref().unwrap();
+        gp_gpif::structure::check_consistency(
+            &gp_gpif::GpifDocument::parse(&d.source.xml).unwrap(),
+            "import",
+        )
+        .unwrap();
+        let count: usize = (0..359)
+            .map(|i| {
+                d.score_model.bar_of(i, 0).unwrap().voices[0]
+                    .iter()
+                    .map(|b| b.notes.len())
+                    .sum::<usize>()
+            })
+            .sum();
+        assert_eq!(count, 1436);
+        let n = &d.score_model.bar_of(1, 0).unwrap().voices[0][0].notes[0];
+        assert!(n.slide.unwrap().into_from_below);
+        assert_eq!(n.bend.unwrap().middle, 100.);
+        let v = app.read_measures(&json!({"track":1,"measure":1})).unwrap();
+        assert_eq!(v["measures"][0]["beats"][0]["notes"][0]["tie_out"], true);
+    }
+
+    #[test]
+    fn bulk_undo_and_rollback() {
+        let mut app = crate::bend_tests::scheduling_fixture();
+        let ctx = egui::Context::default();
+        app.mcp.write = true;
+        app.command(&ctx, "new_score", &json!({"revision":app.revision()}))
+            .unwrap();
+        let rev = app.revision();
+        let mut args = json!({"revision":rev,"operations":[{"track":1,"action":"insert_bar","measure":4},{"action":"put","track":1,"measure":5,"beat":1,"string":7,"fret":5}]});
+        app.command(&ctx, "batch_edit", &args).unwrap();
+        while app.shell.editor.busy() {
+            app.poll_edit(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.revision(), rev);
+        assert_eq!(app.status()["measures"], 4);
+        args["operations"][1]["string"] = json!(1);
+        run(&ctx, &mut app, "batch_edit", &args);
+        assert!(app.command(&ctx, "batch_edit", &args).is_err());
+        let bar = json!({"beats":[{"denominator":1,"notes":[{"string":2,"fret":4},{"string":3,"fret":2}]}]});
+        let replacement =
+            json!({"revision":app.revision(),"track":1,"measure":4,"measures":[bar,bar]});
+        run(&ctx, &mut app, "replace_measures", &replacement);
+        let read = || app.read_measures(&json!({"track":1,"measure":5})).unwrap();
+        assert_eq!(
+            read()["measures"][0]["beats"][0]["notes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        for expected in [5, 4] {
+            let undo = json!({"revision":app.revision(),"action":"undo"});
+            run(&ctx, &mut app, "history", &undo);
+            assert_eq!(app.status()["measures"], expected);
+        }
+    }
     use super::*;
     #[test]
     fn permissions_revision_and_settings() {
@@ -421,7 +585,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         app.mcp.pending = Some(tx);
         let start = Instant::now();
-        while app.shell.editor.busy() {
+        while app.shell.editor.busy() || app.mcp.loading.is_some() {
+            if app.mcp.loading.is_some() {
+                app.poll_mcp(ctx);
+            }
             assert!(start.elapsed().as_secs() < 10);
             app.poll_edit(ctx);
             std::thread::sleep(Duration::from_millis(2))

@@ -145,6 +145,7 @@ pub(super) fn build(
     let mut undo = Vec::new();
     let mut consumed = 0;
     let result = (|| {
+        if let Op::Bulk(args) = &action { return super::remote::bulk_edit(path, source, args); }
         if let Some((target, change, _)) = action.patch() {
             source = super::patch(&source, target, change)?;
             for (target, change, merge) in tail {

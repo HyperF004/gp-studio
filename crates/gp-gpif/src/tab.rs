@@ -4,6 +4,7 @@ use crate::{span, xml, Element, Id, Pitch};
 use anyhow::{ensure, Context, Result};
 
 mod ranges;
+pub mod bulk;
 mod tracks;
 mod tuning;
 pub use tracks::TrackSource;
