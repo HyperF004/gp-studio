@@ -41,11 +41,19 @@ fn valid_name(name: &str) -> Result<&str> {
 
 pub(super) fn rename(source: &[u8], track: usize, name: &str) -> Result<Vec<u8>> {
     let name = valid_name(name)?;
-    let mut patch = Patch { source, index: span::index(source)?, edits: vec![] };
+    let mut patch = Patch {
+        source,
+        index: span::index(source)?,
+        edits: vec![],
+    };
     let (a, b) = patch.index.child("Tracks", track).context("找不到音轨")?;
     let mut tr = xml::parse(&source[a..b])?;
     set(&mut tr, "Name", name);
-    set(&mut tr, "ShortName", &name.chars().take(8).collect::<String>());
+    set(
+        &mut tr,
+        "ShortName",
+        &name.chars().take(8).collect::<String>(),
+    );
     patch.store("Tracks", tr, true)?;
     patch.finish()
 }
@@ -57,12 +65,31 @@ pub(super) fn add(source: &[u8], name: &str, instrument: TrackSource) -> Result<
         TrackSource::Existing(i) => doc.insert_track(source, Some(i))?,
         TrackSource::Strings { .. } => doc.insert_default_track(source)?,
     };
+    let id = report.new_track_id.context("缺少新音轨 ID")?;
+    configure(
+        &xml,
+        name,
+        instrument,
+        id,
+        doc.tracks.len(),
+        report.new_bar_ids,
+    )
+}
+
+pub(super) fn configure(
+    xml: &[u8],
+    name: &str,
+    instrument: TrackSource,
+    id: Id,
+    slot: usize,
+    bars: Vec<Id>,
+) -> Result<Vec<u8>> {
+    let name = valid_name(name)?;
     let mut patch = Patch {
-        index: span::index(&xml)?,
-        source: &xml,
+        index: span::index(xml)?,
+        source: xml,
         edits: Vec::new(),
     };
-    let id = report.new_track_id.context("缺少新音轨 ID")?;
     let mut tr = patch.get("Tracks", id)?;
     set(&mut tr, "Name", name);
     set(
@@ -88,7 +115,7 @@ pub(super) fn add(source: &[u8], name: &str, instrument: TrackSource) -> Result<
             .child("GeneralMidi")
             .and_then(|e| e.attr("table"))
             .is_some_and(|v| v.eq_ignore_ascii_case("Percussion"));
-    let slot = doc.tracks.len();
+
     let channel = if drum {
         9
     } else {
@@ -159,7 +186,7 @@ pub(super) fn add(source: &[u8], name: &str, instrument: TrackSource) -> Result<
             set(&mut tr, "AudioEngineState", "MIDI");
         }
         if bass {
-            for bar in report.new_bar_ids {
+            for bar in bars {
                 let mut el = patch.get("Bars", bar)?;
                 set(&mut el, "Clef", "F4");
                 patch.store("Bars", el, true)?;

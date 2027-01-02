@@ -61,6 +61,7 @@ struct Tab {
     queued: std::collections::VecDeque<Op>,
     unsaved: bool,
     fresh: bool,
+    imported: bool,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     saved: Option<Snapshot>,
@@ -156,6 +157,7 @@ fn patch(source: &score::Draft, target: Target, action: Change) -> Result<Snapsh
     Ok(source.revised(revised))
 }
 enum Op {
+    Bulk(serde_json::Value),
     Edit(Target, Change),
     Fret(Target, Change, bool),
     Undo,
@@ -179,31 +181,32 @@ impl GpStudio {
             return;
         }
         match blank::document() {
-            Ok(doc) => {
-                self.pause();
-                self.opening = None;
-                self.error = None;
-                self.settings_open = false;
-                self.track = 0;
-                self.voice = 0;
-                self.zoom = 1.3;
-                self.shell.linein_open = false;
-                self.shell.editor.reset_tab();
-                self.shell.editor.open = true;
-                self.shell.editor.tab.fresh = true;
-                let slots = doc
-                    .tracks_audio
-                    .iter()
-                    .map(|a| !a.drum && crate::facet::is_electric_guitar_program(a.program))
-                    .collect::<Vec<_>>();
-                self.audio.load_score_lanes(&slots, None);
-                if self.audio.linein_params().effect_track != Some(crate::audio::LIVE_BOARD) {
-                    self.audio.linein_set_effect_track(None);
-                }
-                self.install_doc(ctx, doc);
-            }
+            Ok(doc) => self.install_new(ctx, doc),
             Err(e) => self.error = Some(format!("无法新建乐谱 · {e:#}")),
         }
+    }
+    fn install_new(&mut self,ctx:&egui::Context,doc:LoadedDoc) {
+        self.pause();
+        self.opening = None;
+        self.error = None;
+        self.settings_open = false;
+        self.track = 0;
+        self.voice = 0;
+        self.zoom = 1.3;
+        self.shell.linein_open = false;
+        self.shell.editor.reset_tab();
+        self.shell.editor.open = true;
+        self.shell.editor.tab.fresh = true;
+        let slots = doc
+            .tracks_audio
+            .iter()
+            .map(|a| !a.drum && crate::facet::is_electric_guitar_program(a.program))
+            .collect::<Vec<_>>();
+        self.audio.load_score_lanes(&slots, None);
+        if self.audio.linein_params().effect_track != Some(crate::audio::LIVE_BOARD) {
+            self.audio.linein_set_effect_track(None);
+        }
+        self.install_doc(ctx, doc);
     }
     pub(crate) fn confirm_tab_discard(&self) -> bool {
         (!self.shell.editor.tab.changed() && self.shell.editor.tab.pending.is_none())
@@ -499,7 +502,7 @@ impl GpStudio {
             return;
         };
         let source = match &action {
-            Op::Edit(..) | Op::Fret(..) => current.source.clone(),
+            Op::Bulk(_) | Op::Edit(..) | Op::Fret(..) => current.source.clone(),
             Op::Undo => {
                 if let Some(data) = tab.undo.last() {
                     data.clone()
@@ -711,7 +714,7 @@ impl GpStudio {
                 };
                 score::from_draft(&current.info.path, bytes.clone())
             }
-            Op::Voice(_) | Op::Seek(_) => return,
+            Op::Bulk(_) | Op::Voice(_) | Op::Seek(_) => return,
         };
         self.apply_edit(action, result, Vec::new())
     }
@@ -838,7 +841,7 @@ impl GpStudio {
         {
             tab.undo.remove(0);
         }
-        tab.unsaved = tab
+        tab.unsaved = (tab.fresh && tab.imported) || tab
             .saved
             .as_ref()
             .is_some_and(|s| !Arc::ptr_eq(s, &doc.source));
@@ -904,7 +907,7 @@ impl Tab {
         Some(merge)
     }
     fn changed(&self) -> bool {
-        self.saved.is_some() && self.unsaved
+        self.unsaved
     }
 }
 #[cfg(test)]

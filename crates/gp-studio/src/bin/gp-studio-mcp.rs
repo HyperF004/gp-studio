@@ -22,11 +22,14 @@ fn call(p: &V) -> Result<V> {
             .context("GP Studio 未连接，请重新启用 MCP")?;
     stream.set_read_timeout(Some(Duration::from_secs(180)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    writeln!(
-        stream,
-        "{}",
-        json!({"token":session["token"],"name":name,"args":args})
-    )?;
+    let mut request =
+        serde_json::to_vec(&json!({"token":session["token"],"name":name,"args":args}))?;
+    request.push(b'\n');
+    ensure!(
+        request.len() <= protocol::MAX_REQUEST,
+        "Request exceeds 8 MiB"
+    );
+    stream.write_all(&request)?;
     let mut line = String::new();
     BufReader::new(stream.take(8 << 20)).read_line(&mut line)?;
     let v: V = serde_json::from_str(&line).context("连接中断，请重新查询当前状态")?;
@@ -96,7 +99,7 @@ mod tests {
         );
         let list = request("tools/list");
         assert_eq!(list["id"], "client-1");
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
         assert!(reply(json!({"method":"notifications/initialized","jsonrpc":"2.0"})).is_none());
         assert_eq!(request("unknown")["error"]["code"], -32601);
     }
