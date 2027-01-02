@@ -1,28 +1,41 @@
-name: Stage verified GP Studio v0.3.0 packages
+name: Verify and package v0.3.0 Windows refresh
 on:
   push:
     branches: [codex/publish-mac-v0.3.0]
 permissions:
   actions: read
-  contents: write
+  contents: read
 jobs:
-  stage:
+  windows:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: HyperF004/gp-studio
     steps:
       - run: |
-          gh run download 53282701212 -n Windows-c1f9fd1
-          gh run download 53282579269 -n GPStudio-macOS
-          mv GPStudio-0.3.0-macOS-universal.zip GPStudio-0.3.0-macOS-universal-c1f9fd1.zip
-          echo '673b3d80ba7994aee08d3531578a0b59a03efa53ea0df1f163c581cb897f4d50  GPStudio-0.3.0-win64-portable-c1f9fd1.zip' | sha256sum -c -
-          echo 'b536088479c70befcac569ceb44250a2378917456a7b433b4da18220c147829c  GPStudio-0.3.0-win64-setup-c1f9fd1.exe' | sha256sum -c -
-          echo 'e992fda13727744d30064fbeb94ea7b50882d30057282f2520a57ad14b32859d  GPStudio-0.3.0-macOS-universal-c1f9fd1.zip' | sha256sum -c -
-          unzip -tq GPStudio-0.3.0-macOS-universal-c1f9fd1.zip
-          test "$(gh api repos/HyperF004/gp-studio/releases/tags/v0.3.0 --jq .id)" = 506348726
-          for f in GPStudio*c1f9fd1.*; do
-            if ! gh release view v0.3.0 --json assets --jq '.assets[].name' | grep -Fx "$f"; then
-              gh release upload v0.3.0 "$f"
-            fi
+          sudo apt-get update -qq
+          sudo apt-get install -y xdelta3 nsis
+          gh api repos/HyperF004/gp-studio/releases/assets/990392691 -H 'Accept: application/octet-stream' > rebuild.zip
+          echo 'db1473141ee5cd6e49dc7d8af5ecf21c9e3f86b8d746597f373bc180b8b991aa  rebuild.zip' | sha256sum -c -
+          unzip rebuild.zip
+          gh release download v0.3.0 -p GPStudio-0.3.0-win64-portable.zip
+          echo '673b3d80ba7994aee08d3531578a0b59a03efa53ea0df1f163c581cb897f4d50  GPStudio-0.3.0-win64-portable.zip' | sha256sum -c -
+          unzip -q GPStudio-0.3.0-win64-portable.zip
+          for f in GPStudio.exe gp-studio-mcp.exe; do
+            xdelta3 -B 180000000 -d -s "GPStudio/$f" "$f.delta" "$f"
+            mv "$f" "GPStudio/$f"
           done
+          test "$(find GPStudio -type f | wc -l)" = 32
+          cp mcp.md GPStudio/docs/mcp.md
+          sha256sum -c files.txt
+          zip -q -r GPStudio-0.3.0-win64-portable-b91382d.zip GPStudio
+          unzip -tq GPStudio-0.3.0-win64-portable-b91382d.zip
+          makensis -V3 setup.nsi
+          7z t GPStudio-0.3.0-win64-setup-b91382d.exe
+          sha256sum GPStudio*b91382d.*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-b91382d
+          path: GPStudio*b91382d.*
+          compression-level: 0
+          retention-days: 2
